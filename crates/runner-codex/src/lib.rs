@@ -17,7 +17,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub use mellifer_core::remote::Remote;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -47,9 +50,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Everything needed to start one turn.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    /// The `codex` binary. Defaults to `codex` on `PATH`.
+    /// The `codex` binary. Defaults to `codex` on `PATH` (on the box's
+    /// `PATH` when `remote` is set).
     pub codex_bin: PathBuf,
+    /// Where the turn works (a path on the box when `remote` is set).
     pub cwd: PathBuf,
+    /// Run `codex app-server` on a box over the user's `ssh`, with the
+    /// JSON-RPC conversation going through the ssh channel.
+    pub remote: Option<Remote>,
     pub prompt: String,
     /// Resume this thread instead of starting a new one.
     pub resume: Option<String>,
@@ -73,6 +81,7 @@ impl RunConfig {
         Self {
             codex_bin: PathBuf::from("codex"),
             cwd: cwd.into(),
+            remote: None,
             prompt: prompt.into(),
             resume: None,
             model: None,
@@ -108,12 +117,37 @@ impl RunConfig {
     }
 }
 
+/// What we know about a run on a box: the pid its wrapper printed.
+#[derive(Debug, Default)]
+struct RemoteState {
+    pid: Option<u32>,
+    pgid: Option<u32>,
+}
+
+/// Run `ssh args…` in the background and reap it.
+fn spawn_ssh(r: &Remote, args: Vec<String>) {
+    let child = std::process::Command::new(&r.ssh_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut c) = child {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    }
+}
+
+type RemoteHandle = Option<(Remote, Arc<Mutex<RemoteState>>)>;
+
 /// Stops a run from anywhere: asks for `turn/interrupt`, and the run SIGINTs
 /// the process group if the server hasn't exited after `stop_grace`.
 #[derive(Debug, Clone)]
 pub struct Stopper {
     pid: u32,
     tx: mpsc::UnboundedSender<()>,
+    remote: RemoteHandle,
 }
 
 impl Stopper {
@@ -125,12 +159,28 @@ impl Stopper {
         Ok(())
     }
 
-    /// SIGINT the whole process group the run started.
+    /// SIGINT the whole process group the run started. On a box: SIGINT
+    /// to the wrapper's process group there (or the server's pid), never SIGTERM.
     pub fn stop_group(&self) -> Result<()> {
+        if let Some((r, st)) = &self.remote {
+            let st = st.lock().unwrap_or_else(|p| p.into_inner());
+            match (st.pgid, st.pid) {
+                (Some(g), _) => spawn_ssh(r, r.stop_group_args(g)),
+                (None, Some(p)) => spawn_ssh(r, r.stop_args(p)),
+                (None, None) => {}
+            }
+        }
         match killpg(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
             Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The server's pid on the box, once its wrapper printed it.
+    pub fn remote_pid(&self) -> Option<u32> {
+        self.remote
+            .as_ref()
+            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.pid))
     }
 }
 
@@ -257,14 +307,31 @@ pub struct Run {
     turn_id: Option<String>,
     out: Outcome,
     pid: u32,
+    remote: RemoteHandle,
 }
 
 impl Run {
     pub fn spawn(cfg: &RunConfig) -> Result<Run> {
-        let bin = cfg.codex_bin.display().to_string();
-        let mut child = Command::new(&cfg.codex_bin)
-            .arg("app-server")
-            .current_dir(&cfg.cwd)
+        let remote = cfg.remote.as_ref().map(|r| Remote {
+            cwd: cfg.cwd.to_string_lossy().into_owned(),
+            ..r.clone()
+        });
+        let (program, args, dir) = match &remote {
+            None => (
+                cfg.codex_bin.clone(),
+                vec!["app-server".to_string()],
+                cfg.cwd.clone(),
+            ),
+            Some(r) => (
+                r.ssh_bin.clone(),
+                r.wrap(&cfg.codex_bin.to_string_lossy(), &["app-server".into()]),
+                PathBuf::from("/"),
+            ),
+        };
+        let bin = program.display().to_string();
+        let mut child = Command::new(&program)
+            .args(&args)
+            .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -273,7 +340,9 @@ impl Run {
             .kill_on_drop(false)
             .spawn()
             .map_err(|source| match source.kind() {
-                std::io::ErrorKind::NotFound => Error::NotInstalled { bin: bin.clone() },
+                std::io::ErrorKind::NotFound if remote.is_none() => {
+                    Error::NotInstalled { bin: bin.clone() }
+                }
                 _ => Error::Spawn {
                     bin: bin.clone(),
                     source,
@@ -318,6 +387,7 @@ impl Run {
                 ..Default::default()
             },
             pid,
+            remote: remote.map(|r| (r, Arc::new(Mutex::new(RemoteState::default())))),
         };
         run.request(
             Pending::Initialize,
@@ -339,6 +409,31 @@ impl Run {
         Stopper {
             pid: self.pid,
             tx: self.stop_tx.clone(),
+            remote: self.remote.clone(),
+        }
+    }
+
+    /// The server's pid on the box, once known.
+    pub fn remote_pid(&self) -> Option<u32> {
+        self.stopper().remote_pid()
+    }
+
+    /// On a box, the wrapper's first line is its pid. True if `line` was it.
+    fn take_pid_line(&mut self, line: &str) -> bool {
+        let Some((_, st)) = &self.remote else {
+            return false;
+        };
+        let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.pid.is_some() {
+            return false;
+        }
+        match mellifer_core::remote::parse_pid_line(line) {
+            Some((pid, pgid)) => {
+                st.pid = Some(pid);
+                st.pgid = pgid;
+                true
+            }
+            None => false,
         }
     }
 
@@ -613,7 +708,7 @@ impl Run {
                     let Some(line) = line? else {
                         return Ok(None);
                     };
-                    if line.trim().is_empty() {
+                    if line.trim().is_empty() || self.take_pid_line(&line) {
                         continue;
                     }
                     if let Some(ev) = self.on_line(&line)? {

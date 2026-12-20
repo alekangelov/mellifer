@@ -6,11 +6,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use mellifer_core::{Agent, CheckIn, Crew, Goal, GoalStatus, Run, RunKind, usd};
+use mellifer_core::{Agent, CheckIn, Crew, Goal, GoalStatus, Run, RunKind, RunMode, usd};
 use mellifer_protocol::{
+    BoxAddParams, BoxForwardParams, BoxHealth, BoxNameParams, BoxUnforwardParams, BoxView,
     ChatListParams, ChatSendParams, Client, ClientError, CrewAddParams, CrewInfo, CrewUpdateParams,
-    EventView, GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams, RunParams,
-    StatusResult, TargetParams, method,
+    EventView, ForwardView, GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams,
+    RunParams, StatusInfo, TargetParams, method,
 };
 use serde_json::Value;
 
@@ -80,6 +81,9 @@ enum Cmd {
     /// Manage crews.
     #[command(subcommand)]
     Crew(CrewCmd),
+    /// Machines crews can run workers on, over your own ssh.
+    #[command(subcommand, name = "box")]
+    Box(BoxCmd),
     /// Start, stop or check the daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
@@ -111,6 +115,13 @@ enum CrewCmd {
         /// always plans on claude.
         #[arg(long, value_parser = parse_agent)]
         agent: Option<Agent>,
+        /// Boxes for this crew's workers, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        boxes: Option<Vec<String>>,
+        /// Where workers run: local (default), box, or overflow (this Mac
+        /// first, then the boxes).
+        #[arg(long = "run", value_parser = parse_run_mode)]
+        run_mode: Option<RunMode>,
     },
     /// List crews.
     List,
@@ -130,12 +141,107 @@ enum CrewCmd {
         /// claude or codex.
         #[arg(long, value_parser = parse_agent)]
         agent: Option<Agent>,
+        /// Boxes for this crew's workers, comma-separated ("" clears them).
+        #[arg(long, value_delimiter = ',')]
+        boxes: Option<Vec<String>>,
+        /// local, box or overflow.
+        #[arg(long = "run", value_parser = parse_run_mode)]
+        run_mode: Option<RunMode>,
     },
+}
+
+fn parse_run_mode(s: &str) -> Result<RunMode, String> {
+    RunMode::parse(&s.to_ascii_lowercase())
+        .ok_or_else(|| format!("unknown run mode {s:?}: use local, box or overflow"))
+}
+
+/// `3000` → (3000, 3000); `3000:8080` → remote 3000 at local 8080.
+fn parse_ports(s: &str) -> Result<(u16, u16), String> {
+    let port = |p: &str| {
+        p.trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("bad port {p:?}"))
+    };
+    match s.split_once(':') {
+        Some((r, l)) => Ok((port(r)?, port(l)?)),
+        None => {
+            let p = port(s)?;
+            Ok((p, p))
+        }
+    }
+}
+
+fn print_box(b: &BoxView) {
+    let health = match b.health {
+        BoxHealth::Ok => "ok",
+        BoxHealth::Failing => "failing",
+        BoxHealth::Unknown => "unchecked",
+    };
+    let latency = b
+        .latency_ms
+        .map(|l| format!("{l} ms"))
+        .unwrap_or_else(|| "-".into());
+    println!(
+        "{:<12} {:<28} {:<9} {:>7}  {} running",
+        b.name, b.destination, health, latency, b.running
+    );
+    if let Some(c) = &b.check {
+        let tool = |name: &str, v: &Option<String>| {
+            format!("{name} {}", v.as_deref().unwrap_or("missing"))
+        };
+        println!(
+            "             {} · {} · {}  (checked {} ago)",
+            tool("git", &c.git),
+            tool("claude", &c.claude),
+            tool("codex", &c.codex),
+            ago(c.at)
+        );
+        if let Some(e) = &c.error {
+            println!("             {e}");
+        }
+    }
+    for f in &b.forwards {
+        print_forward(f);
+    }
+}
+
+fn print_forward(f: &ForwardView) {
+    println!(
+        "             port {} → 127.0.0.1:{}",
+        f.remote_port, f.local_port
+    );
 }
 
 fn parse_agent(s: &str) -> Result<Agent, String> {
     Agent::parse(&s.to_ascii_lowercase())
         .ok_or_else(|| format!("unknown agent {s:?}: use claude or codex"))
+}
+
+#[derive(Subcommand)]
+enum BoxCmd {
+    /// Add a box you can `ssh` to (checks ssh, git, claude and codex there).
+    Add {
+        /// Short name: lowercase letters, digits and '-'.
+        name: String,
+        /// What you'd type after `ssh`: an alias, user@host or ssh://user@host:port.
+        destination: String,
+    },
+    /// Boxes with health, latency, running work and forwarded ports.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a box (it must have no runs going).
+    #[command(alias = "remove")]
+    Rm { name: String },
+    /// Check a box again.
+    Check { name: String },
+    /// Reach a port on the box at 127.0.0.1 here: <port> or <remote>:<local>.
+    Forward { name: String, port: String },
+    /// Stop forwarding a local port.
+    Unforward { name: String, local_port: u16 },
 }
 
 #[derive(Subcommand)]
@@ -217,7 +323,8 @@ fn ago(at: i64) -> String {
     }
 }
 
-fn print_status(st: &StatusResult) {
+fn print_status(info: &StatusInfo) {
+    let st = &info.status;
     println!(
         "● {}  {} working  {} queued  {} need you  {} today{}",
         st.hostname,
@@ -237,12 +344,24 @@ fn print_status(st: &StatusResult) {
         );
     }
     for c in &st.crews {
-        println!("\n{}  {}", c.crew.name, c.crew.repo.display());
+        let placement = info
+            .crew_boxes
+            .get(&c.crew.id)
+            .filter(|b| b.run_mode != RunMode::Local)
+            .map(|b| format!("  (workers: {} on {})", b.run_mode, b.boxes.join(", ")))
+            .unwrap_or_default();
+        println!("\n{}  {}{placement}", c.crew.name, c.crew.repo.display());
         if c.goals.is_empty() {
             println!("  no goals today");
         }
         for g in &c.goals {
-            print_goal(&g.goal, &g.runs);
+            print_goal(&g.goal, &g.runs, info);
+        }
+    }
+    if !info.boxes.is_empty() {
+        println!();
+        for b in &info.boxes {
+            print_box(b);
         }
     }
 }
@@ -256,7 +375,7 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-fn print_goal(g: &Goal, runs: &[Run]) {
+fn print_goal(g: &Goal, runs: &[Run], info: &StatusInfo) {
     println!(
         "  #{} {}  [{}]  {} of {}{}",
         g.id,
@@ -279,8 +398,12 @@ fn print_goal(g: &Goal, runs: &[Run]) {
             RunKind::Lead => "lead".to_string(),
             RunKind::Worker => r.branch.clone().unwrap_or_else(|| r.title.clone()),
         };
+        let place = info
+            .run_box(r.id)
+            .map(|b| format!("  on {b}"))
+            .unwrap_or_default();
         println!(
-            "     run {:<4} {:<44} {:<10} {}",
+            "     run {:<4} {:<44} {:<10} {}{place}",
             r.id,
             name,
             r.status.label(),
@@ -456,6 +579,8 @@ fn crew_for_cwd(c: &mut Client) -> Res<String> {
             default_budget_usd: None,
             model: None,
             agent: None,
+            boxes: None,
+            run_mode: None,
         },
     )?;
     let added = added.crew;
@@ -507,7 +632,7 @@ fn run(cli: Cli) -> Res<()> {
             );
         }
         Cmd::Status { json } => {
-            let st: StatusResult = client()?.call(method::STATUS, ())?;
+            let st: StatusInfo = client()?.call(method::STATUS, ())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
@@ -610,6 +735,8 @@ fn run(cli: Cli) -> Res<()> {
             checkin,
             model,
             agent,
+            boxes,
+            run_mode,
         }) => {
             let repo =
                 std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
@@ -624,6 +751,8 @@ fn run(cli: Cli) -> Res<()> {
                     default_budget_usd: budget,
                     model,
                     agent,
+                    boxes,
+                    run_mode,
                 },
             )?;
             let c = info.crew;
@@ -641,9 +770,20 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Crew(CrewCmd::List) => {
             let crews: Vec<CrewInfo> = client()?.call(method::CREW_LIST, ())?;
-            for CrewInfo { crew: c, agent } in crews {
+            for CrewInfo {
+                crew: c,
+                agent,
+                boxes,
+                run_mode,
+            } in crews
+            {
+                let place = if run_mode == RunMode::Local {
+                    String::new()
+                } else {
+                    format!("  run {run_mode} on {}", boxes.join(","))
+                };
                 println!(
-                    "{:<12} {}  {agent}  parallel {}  budget {}  test {}",
+                    "{:<12} {}  {agent}  parallel {}  budget {}  test {}{place}",
                     c.name,
                     c.repo.display(),
                     c.max_parallel,
@@ -660,7 +800,16 @@ fn run(cli: Cli) -> Res<()> {
             checkin,
             model,
             agent,
+            boxes,
+            run_mode,
         }) => {
+            // `--boxes ""` clears the list.
+            let boxes = boxes.map(|b| {
+                b.into_iter()
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect::<Vec<_>>()
+            });
             let c: CrewInfo = client()?.call(
                 method::CREW_UPDATE,
                 CrewUpdateParams {
@@ -671,9 +820,75 @@ fn run(cli: Cli) -> Res<()> {
                     default_budget_usd: budget,
                     model,
                     agent,
+                    boxes,
+                    run_mode,
                 },
             )?;
-            println!("Updated {} ({} workers).", c.crew.name, c.agent);
+            let place = if c.run_mode == RunMode::Local {
+                "on this Mac".to_string()
+            } else {
+                format!("run {} on {}", c.run_mode, c.boxes.join(", "))
+            };
+            println!("Updated {} ({} workers, {place}).", c.crew.name, c.agent);
+        }
+        Cmd::Box(BoxCmd::Add { name, destination }) => {
+            let b: BoxView = client()?.call(method::BOX_ADD, BoxAddParams { name, destination })?;
+            print_box(&b);
+            if b.health != BoxHealth::Ok {
+                println!(
+                    "\nIt takes no work until a check passes. Make sure `ssh {}` works without \
+                     a prompt and that git and claude are installed there (sign in by running \
+                     `claude` on the box once), then: mellifer box check {}",
+                    b.destination, b.name
+                );
+            }
+        }
+        Cmd::Box(BoxCmd::List { json }) => {
+            let boxes: Vec<BoxView> = client()?.call(method::BOX_LIST, ())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&boxes)?);
+            } else if boxes.is_empty() {
+                println!("No boxes. Add one: mellifer box add <name> <ssh-destination>");
+            }
+            if !json {
+                for b in &boxes {
+                    print_box(b);
+                }
+            }
+        }
+        Cmd::Box(BoxCmd::Rm { name }) => {
+            let _: bool =
+                client()?.call(method::BOX_REMOVE, BoxNameParams { name: name.clone() })?;
+            println!("Removed box {name}.");
+        }
+        Cmd::Box(BoxCmd::Check { name }) => {
+            let b: BoxView = client()?.call(method::BOX_CHECK, BoxNameParams { name })?;
+            print_box(&b);
+        }
+        Cmd::Box(BoxCmd::Forward { name, port }) => {
+            let (remote_port, local_port) = parse_ports(&port)?;
+            let f: ForwardView = client()?.call(
+                method::BOX_FORWARD,
+                BoxForwardParams {
+                    name,
+                    remote_port,
+                    local_port: Some(local_port),
+                },
+            )?;
+            println!(
+                "Port {} on {} is at http://127.0.0.1:{}",
+                f.remote_port, f.box_name, f.local_port
+            );
+        }
+        Cmd::Box(BoxCmd::Unforward { name, local_port }) => {
+            let f: ForwardView = client()?.call(
+                method::BOX_UNFORWARD,
+                BoxUnforwardParams { name, local_port },
+            )?;
+            println!(
+                "Stopped forwarding 127.0.0.1:{} ({}:{}).",
+                f.local_port, f.box_name, f.remote_port
+            );
         }
         Cmd::Daemon(DaemonCmd::Start) => match Client::connect_default() {
             Ok(_) => println!("melliferd is already running."),
@@ -715,6 +930,32 @@ fn target(m: &str, goal: Option<String>, crew: Option<String>, verb: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ports_and_modes() {
+        assert_eq!(parse_ports("3000"), Ok((3000, 3000)));
+        assert_eq!(parse_ports("3000:8080"), Ok((3000, 8080)));
+        assert!(parse_ports("0").is_err());
+        assert!(parse_ports("x:1").is_err());
+        assert!(parse_ports("70000").is_err());
+        assert_eq!(parse_run_mode("Overflow"), Ok(RunMode::Overflow));
+        assert!(parse_run_mode("cloud").is_err());
+        let cli = Cli::try_parse_from([
+            "mellifer", "crew", "set", "web", "--boxes", "a,b", "--run", "overflow",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Crew(CrewCmd::Set {
+                boxes, run_mode, ..
+            }) => {
+                assert_eq!(boxes, Some(vec!["a".to_string(), "b".to_string()]));
+                assert_eq!(run_mode, Some(RunMode::Overflow));
+            }
+            _ => panic!("wrong command"),
+        }
+        assert!(Cli::try_parse_from(["mellifer", "box", "add", "hz1", "root@h"]).is_ok());
+        assert!(Cli::try_parse_from(["mellifer", "box", "forward", "hz1", "3000:8080"]).is_ok());
+    }
 
     #[test]
     fn event_lines() {

@@ -46,7 +46,7 @@ pub async fn accept_loop(d: Daemon, l: UnixListener) {
 }
 
 /// Handle one raw line; `None` for a notification (no id) that needs no reply.
-pub fn handle_line(d: &Daemon, line: &str) -> Option<Response> {
+pub async fn handle_line(d: &Daemon, line: &str) -> Option<Response> {
     let req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => {
@@ -63,7 +63,7 @@ pub fn handle_line(d: &Daemon, line: &str) -> Option<Response> {
         ));
     }
     let id = req.id.clone();
-    let resp = api::handle(d, &req.method, req.params);
+    let resp = api::handle_async(d, &req.method, req.params).await;
     id.map(|id| match resp {
         Ok(v) => Response::ok(id, v),
         Err(e) => Response::err(id, e),
@@ -77,7 +77,7 @@ async fn serve_conn(d: Daemon, s: UnixStream) {
         if line.trim().is_empty() {
             continue;
         }
-        let Some(resp) = handle_line(&d, &line) else {
+        let Some(resp) = handle_line(&d, &line).await else {
             continue;
         };
         let Ok(mut out) = serde_json::to_string(&resp) else {

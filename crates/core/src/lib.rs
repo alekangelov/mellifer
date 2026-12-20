@@ -3,6 +3,7 @@
 
 pub mod command;
 pub mod plan;
+pub mod remote;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use command::{ChatCommand, GoalTarget, parse_chat};
 pub use plan::{LeadPlan, PlanTask, lead_prompt, lead_schema};
+pub use remote::{BoxCheck, BoxHost, RunMode};
 
 pub type Id = i64;
 

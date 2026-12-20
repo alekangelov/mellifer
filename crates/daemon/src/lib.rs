@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod awake;
+pub mod boxes;
 pub mod exec;
 pub mod launchd;
 pub mod lifecycle;
@@ -43,6 +44,8 @@ pub struct Config {
     pub codex_bin: PathBuf,
     /// The user's own `gh`. `MELLIFER_GH` overrides.
     pub gh_bin: PathBuf,
+    /// The user's own `ssh`, for boxes. `MELLIFER_SSH` overrides (tests use a fake).
+    pub ssh_bin: PathBuf,
     /// Runs at once across all crews.
     pub max_live: usize,
     /// How often the scheduler wakes without being poked.
@@ -65,6 +68,7 @@ impl Config {
             claude_bin: bin_from_env("MELLIFER_CLAUDE", "claude"),
             codex_bin: bin_from_env("MELLIFER_CODEX", "codex"),
             gh_bin: bin_from_env("MELLIFER_GH", "gh"),
+            ssh_bin: bin_from_env("MELLIFER_SSH", "ssh"),
             max_live: 6,
             tick: Duration::from_secs(5),
             keep_awake: cfg!(target_os = "macos"),
@@ -95,6 +99,9 @@ pub(crate) struct LiveRun {
     pub stopper: Option<Stopper>,
     /// Set by pause/stop so the end of the run is recorded as `stopped`.
     pub stop_requested: bool,
+    pub crew_id: Id,
+    /// The box it runs on; `None` for this Mac.
+    pub box_name: Option<String>,
 }
 
 pub(crate) struct Inner {
@@ -106,6 +113,14 @@ pub(crate) struct Inner {
     pub awake: Mutex<awake::KeepAwake>,
     /// Goals being merged right now.
     pub merging: Mutex<std::collections::HashSet<Id>>,
+    /// Boxes being health-checked right now.
+    pub checking: Mutex<std::collections::HashSet<String>>,
+    /// Port forwards through box ControlMasters.
+    pub forwards: Mutex<Vec<mellifer_protocol::ForwardView>>,
+    /// Round-robin cursor per crew over its boxes.
+    pub box_cursor: Mutex<HashMap<Id, usize>>,
+    /// Crews told that their workers wait for a healthy box.
+    pub box_waiting: Mutex<std::collections::HashSet<Id>>,
 }
 
 /// Cheap handle to the daemon's shared state.
@@ -133,6 +148,10 @@ impl Daemon {
                 shutdown: tx,
                 awake: Mutex::new(awake::KeepAwake::default()),
                 merging: Mutex::new(Default::default()),
+                checking: Mutex::new(Default::default()),
+                forwards: Mutex::new(Vec::new()),
+                box_cursor: Mutex::new(HashMap::new()),
+                box_waiting: Mutex::new(Default::default()),
             }),
         })
     }
@@ -170,6 +189,11 @@ impl Daemon {
         let listener = server::bind(&self.inner.cfg.socket)?;
         let srv = tokio::spawn(server::accept_loop(self.clone(), listener));
         let sched = tokio::spawn(lifecycle::scheduler(self.clone()));
+        // Runs a previous daemon left on boxes get SIGINT.
+        tokio::spawn({
+            let d = self.clone();
+            async move { boxes::stop_orphans(&d).await }
+        });
         let mut rx = self.shutdown_requested();
         while !*rx.borrow() {
             if rx.changed().await.is_err() {

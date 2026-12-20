@@ -43,6 +43,7 @@ fn fake_claude(dir: &Path, lead_cost: f64) -> PathBuf {
         &path,
         &format!(
             r#"#!/bin/sh
+[ "$1" = "--version" ] && {{ echo "9.9.9 (fake claude)"; exit 0; }}
 prompt=""; schema=0; resume=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -93,7 +94,7 @@ fn codex_fixture(name: &str) -> PathBuf {
 /// `fixtures` in turn: the first run gets the first, the next run the next.
 fn fake_codex(dir: &Path, fixtures: &[&str]) {
     let mut body = String::from(
-        "#!/bin/sh\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 0.0.0 (fake)'; exit 0; }\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
     );
     for (i, f) in fixtures.iter().enumerate() {
         body.push_str(&format!(
@@ -105,6 +106,25 @@ fn fake_codex(dir: &Path, fixtures: &[&str]) {
     }
     body.push_str("esac\necho 'fake codex: no more fixtures' >&2\nexit 9\n");
     write_exe(&dir.join("codex"), &body);
+}
+
+/// A fake `ssh` (tests/fixtures/ssh/fake_ssh.sh) whose "box" is
+/// `<dir>/boxhome`, with `<dir>` (the fake claude and codex) on its PATH.
+fn fake_ssh(dir: &Path) -> PathBuf {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ssh/fake_ssh.sh");
+    let path = dir.join("ssh");
+    write_exe(
+        &path,
+        &format!(
+            "#!/bin/sh\nFAKE_SSH_HOME='{home}' FAKE_SSH_PATH='{bin}' FAKE_SSH_LOG='{log}' exec '{fx}' \"$@\"\n",
+            home = dir.join("boxhome").display(),
+            bin = dir.display(),
+            log = dir.join("ssh.log").display(),
+            fx = fixture.display(),
+        ),
+    );
+    path
 }
 
 fn set_plan(dir: &Path, titles: &[&str]) {
@@ -152,6 +172,7 @@ fn setup_with(lead_cost: f64, test_cmd: &str, agent: &str) -> Env {
             dir.join("gh-args").display()
         ),
     );
+    let ssh = fake_ssh(&dir);
     let home = dir.join("home");
     let cfg = Config {
         socket: home.join("d.sock"),
@@ -160,6 +181,7 @@ fn setup_with(lead_cost: f64, test_cmd: &str, agent: &str) -> Env {
         claude_bin: claude,
         codex_bin: dir.join("codex"),
         gh_bin: gh,
+        ssh_bin: ssh,
         max_live: 6,
         tick: Duration::from_millis(50),
         keep_awake: false,
@@ -601,4 +623,401 @@ async fn missing_codex_fails_with_a_clear_check_in() {
     );
     e.d.request_shutdown();
     srv.await.unwrap();
+}
+
+// ---- boxes: the fake ssh runs "remote" commands locally in <dir>/boxhome ----
+
+async fn acall(d: &Daemon, m: &str, p: Value) -> Value {
+    api::handle_async(d, m, p)
+        .await
+        .unwrap_or_else(|e| panic!("{m} failed: {}", e.message))
+}
+
+fn ssh_log(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("ssh.log")).unwrap_or_default()
+}
+
+fn status_info(d: &Daemon) -> mellifer_protocol::StatusInfo {
+    serde_json::from_value(call(d, method::STATUS, Value::Null)).unwrap()
+}
+
+/// Worktrees left on the fake box.
+fn box_worktrees(dir: &Path) -> Vec<String> {
+    let root = dir.join("boxhome/.mellifer/worktrees");
+    let mut out = Vec::new();
+    for crew in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        for wt in std::fs::read_dir(crew.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            out.push(wt.file_name().to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overflow_runs_extra_workers_on_a_box_and_merges_them() {
+    let e = setup(0.1, "ls *.txt && echo proof-ok");
+    set_plan(&e.dir, &["alpha task", "beta task", "gamma task"]);
+    let b = acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "hz1", "destination": "root@box.example"}),
+    )
+    .await;
+    assert_eq!(b["health"], "ok", "{b}");
+    assert!(b["latency_ms"].is_u64());
+    assert_eq!(b["check"]["claude"], "9.9.9 (fake claude)");
+    let crew = call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["hz1"], "run_mode": "overflow", "max_parallel": 1}),
+    );
+    assert_eq!(crew["run_mode"], "overflow");
+    assert_eq!(crew["boxes"], json!(["hz1"]));
+
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "Three files, some remote"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+
+    let st = status_info(&e.d);
+    let runs = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    let workers: Vec<_> = runs.iter().filter(|r| r.kind == RunKind::Worker).collect();
+    assert_eq!(workers.len(), 3);
+    assert!(workers.iter().all(|r| r.status == RunStatus::Succeeded));
+    let lead = runs.iter().find(|r| r.kind == RunKind::Lead).unwrap();
+    assert_eq!(st.run_box(lead.id), None, "the lead plans on the Mac");
+    let on_box: Vec<_> = workers
+        .iter()
+        .filter(|r| st.run_box(r.id) == Some("hz1"))
+        .collect();
+    assert!(!on_box.is_empty(), "nothing overflowed to the box");
+    assert!(on_box.len() < 3, "the Mac took its slot first");
+    // The remote worker ran in a worktree on the box.
+    for r in &on_box {
+        let wt = r.worktree.clone().unwrap();
+        assert!(
+            wt.starts_with(e.dir.join("boxhome/.mellifer/worktrees")),
+            "{}",
+            wt.display()
+        );
+    }
+    assert_eq!(st.boxes[0].name, "hz1");
+    assert_eq!(st.crew_boxes.values().next().unwrap().boxes, ["hz1"]);
+
+    // Everything was fetched back and merged on the Mac, and proved.
+    let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    for t in ["alpha-task", "beta-task", "gamma-task"] {
+        assert!(files.contains(t), "{t} missing in {files}");
+    }
+    let text: Vec<String> = chat(&e.d).into_iter().map(|(_, t)| t).collect();
+    assert!(text.iter().any(|t| t.contains("Tests passed")), "{text:?}");
+    // Box worktrees are gone; the bare repo stays.
+    assert!(
+        box_worktrees(&e.dir).is_empty(),
+        "{:?}",
+        box_worktrees(&e.dir)
+    );
+    assert!(
+        e.dir
+            .join("boxhome/.mellifer/repos/1-web.git/HEAD")
+            .exists()
+    );
+    // Every ssh call used the safe options and `--` before the command.
+    let log = ssh_log(&e.dir);
+    assert!(log.contains("dest=root@box.example"), "{log}");
+    assert!(log.contains("git-receive-pack"), "{log}");
+    assert!(log.contains("git-upload-pack"), "{log}");
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn box_run_stops_with_sigint_over_ssh_and_resumes_on_the_same_box() {
+    let e = setup(0.01, "");
+    set_plan(&e.dir, &["SLOW job"]);
+    let b = acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "hz1", "destination": "hz1-alias"}),
+    )
+    .await;
+    // Never reach a real claude: the box must see the fake.
+    assert_eq!(b["check"]["claude"], "9.9.9 (fake claude)");
+    acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "hz2", "destination": "hz2-alias"}),
+    )
+    .await;
+    call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["hz1", "hz2"], "run_mode": "box"}),
+    );
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "slow on a box"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    let worker = || {
+        e.d.db(|s| s.runs_for_goal(gid))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == RunKind::Worker)
+    };
+    wait_for("worker running", || {
+        worker().is_some_and(|w| w.status == RunStatus::Running && w.session_id.is_some())
+    })
+    .await;
+    let w = worker().unwrap();
+    let placed = status_info(&e.d).run_box(w.id).map(str::to_string).unwrap();
+    // The box's pid is known (and stored) once the wrapper printed it.
+    wait_for("remote pid", || {
+        e.d.db(|s| s.remote_orphans()).is_ok() && ssh_log(&e.dir).contains("mellifer-pid")
+    })
+    .await;
+    assert_eq!(
+        status_info(&e.d)
+            .boxes
+            .iter()
+            .map(|b| b.running)
+            .sum::<u32>(),
+        1
+    );
+
+    call(&e.d, method::PAUSE, json!({"goal_id": gid}));
+    wait_for("worker stopped", || {
+        worker().unwrap().status == RunStatus::Stopped
+    })
+    .await;
+    assert!((worker().unwrap().cost_usd - 0.02).abs() < 1e-9);
+    let log = ssh_log(&e.dir);
+    assert!(log.contains("cmd=kill -INT "), "{log}");
+    assert!(!log.contains("TERM"), "{log}");
+    // Its worktree stays on the box to resume in.
+    assert_eq!(box_worktrees(&e.dir).len(), 1);
+    assert!(e.d.db(|s| s.remote_orphans()).unwrap().is_empty());
+
+    api::chat_send(&e.d, "web", &format!("/resume #{gid}")).unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+    let w = worker().unwrap();
+    assert_eq!(w.status, RunStatus::Succeeded);
+    assert_eq!(status_info(&e.d).run_box(w.id), Some(placed.as_str()));
+    let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    let session = w.session_id.unwrap();
+    assert!(files.contains(&format!("resumed-{session}.txt")), "{files}");
+    assert!(box_worktrees(&e.dir).is_empty());
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_worker_runs_app_server_on_a_box() {
+    let e = setup_with(0.2, "test -f codex-did-it.txt && echo proof-ok", "codex");
+    fake_codex(&e.dir, &["daemon-worker.jsonl"]);
+    set_plan(&e.dir, &["codex task"]);
+    let b = acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "cx", "destination": "ssh://me@cx.example:2222"}),
+    )
+    .await;
+    assert_eq!(b["check"]["codex"], "codex-cli 0.0.0 (fake)");
+    call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["cx"], "run_mode": "box"}),
+    );
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "Codex on a box"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+    let runs = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    let w = runs.iter().find(|r| r.kind == RunKind::Worker).unwrap();
+    assert_eq!(w.session_id.as_deref(), Some("thr_worker"));
+    assert_eq!(status_info(&e.d).run_box(w.id), Some("cx"));
+    // The thread's cwd is the worktree on the box.
+    let sent = std::fs::read_to_string(e.dir.join("codex.log")).unwrap();
+    assert!(sent.contains("boxhome/.mellifer/worktrees"), "{sent}");
+    let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    assert!(files.contains("codex-did-it.txt"), "{files}");
+    // Codex didn't commit; the fallback commit ran on the box.
+    let log = sh(&e.repo, &format!("git log --format=%s {branch}"));
+    assert!(log.contains("mellifer: uncommitted work from run"), "{log}");
+    assert!(box_worktrees(&e.dir).is_empty());
+    assert!(
+        ssh_log(&e.dir).contains("dest=me@cx.example ")
+            || ssh_log(&e.dir).contains("dest=ssh://me@cx.example:2222")
+    );
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unhealthy_box_takes_no_work_and_names_are_checked() {
+    let e = setup(0.01, "");
+    set_plan(&e.dir, &["waits"]);
+    // Nothing that could become an ssh option gets in.
+    for (name, dest) in [
+        ("ok", "-oProxyCommand=touch /tmp/pwned"),
+        ("ok", "host -oProxyCommand=x"),
+        ("ok", "host;id"),
+        ("-o", "host"),
+        ("Bad Name", "host"),
+    ] {
+        let r = api::handle_async(
+            &e.d,
+            method::BOX_ADD,
+            json!({"name": name, "destination": dest}),
+        )
+        .await;
+        assert!(r.is_err(), "{name} {dest} was accepted");
+    }
+    assert!(!ssh_log(&e.dir).contains("ProxyCommand"));
+    let b = acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "down1", "destination": "down.example"}),
+    )
+    .await;
+    assert_eq!(b["health"], "failing");
+    assert!(
+        b["check"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Connection refused"),
+        "{b}"
+    );
+    // A crew can only list boxes that exist.
+    assert!(
+        api::handle(
+            &e.d,
+            method::CREW_UPDATE,
+            json!({"name": "web", "boxes": ["nope"]})
+        )
+        .is_err()
+    );
+    call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["down1"], "run_mode": "box"}),
+    );
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "stuck"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("waiting check-in", || {
+        chat(&e.d)
+            .iter()
+            .any(|(_, t)| t.contains("No healthy box for crew web"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let w = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    let w = w.iter().find(|r| r.kind == RunKind::Worker).unwrap();
+    assert_eq!(w.status, RunStatus::Queued);
+    assert_eq!(status_info(&e.d).run_box(w.id), None);
+    // Said once, not every tick.
+    let n = chat(&e.d)
+        .iter()
+        .filter(|(_, t)| t.contains("No healthy box"))
+        .count();
+    assert_eq!(n, 1);
+
+    // Removing it takes it off the crew.
+    acall(&e.d, method::BOX_REMOVE, json!({"name": "down1"})).await;
+    let crews = call(&e.d, method::CREW_LIST, Value::Null);
+    assert_eq!(crews[0]["boxes"], json!([]));
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ports_forward_through_the_control_master() {
+    let e = setup(0.01, "");
+    acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "hz1", "destination": "root@h"}),
+    )
+    .await;
+    let f = acall(
+        &e.d,
+        method::BOX_FORWARD,
+        json!({"name": "hz1", "remote_port": 3000, "local_port": 8080}),
+    )
+    .await;
+    assert_eq!(
+        f,
+        json!({"box": "hz1", "remote_port": 3000, "local_port": 8080})
+    );
+    let f = acall(
+        &e.d,
+        method::BOX_FORWARD,
+        json!({"name": "hz1", "remote_port": 5173}),
+    )
+    .await;
+    assert_eq!(f["local_port"], 5173);
+    // A local port is used once.
+    assert!(
+        api::handle_async(
+            &e.d,
+            method::BOX_FORWARD,
+            json!({"name": "hz1", "remote_port": 9999, "local_port": 8080})
+        )
+        .await
+        .is_err()
+    );
+    let log = ssh_log(&e.dir);
+    assert!(
+        log.contains("ctl=forward fwd=127.0.0.1:8080:localhost:3000"),
+        "{log}"
+    );
+    let list = call(&e.d, method::BOX_FORWARDS, Value::Null);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let boxes = call(&e.d, method::BOX_LIST, Value::Null);
+    assert_eq!(boxes[0]["forwards"].as_array().unwrap().len(), 2);
+    acall(
+        &e.d,
+        method::BOX_UNFORWARD,
+        json!({"name": "hz1", "local_port": 8080}),
+    )
+    .await;
+    assert!(ssh_log(&e.dir).contains("ctl=cancel fwd=127.0.0.1:8080:localhost:3000"));
+    assert_eq!(
+        call(&e.d, method::BOX_FORWARDS, Value::Null)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Removing the box closes its forwards and master.
+    acall(&e.d, method::BOX_REMOVE, json!({"name": "hz1"})).await;
+    assert!(ssh_log(&e.dir).contains("ctl=exit"));
+    assert!(
+        call(&e.d, method::BOX_FORWARDS, Value::Null)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

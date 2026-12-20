@@ -9,11 +9,11 @@ use std::collections::HashMap;
 
 use mellifer_core::{
     Agent, Author, BudgetState, Crew, FailureAction, Goal, GoalStatus, Id, LeadPlan, Run, RunKind,
-    RunStatus, budget_state, lead_prompt, on_failure, usd,
+    RunMode, RunStatus, budget_state, lead_prompt, on_failure, usd,
 };
 use mellifer_store::NewRun;
 
-use crate::{Daemon, Error, Result, exec, merge};
+use crate::{Daemon, Error, LiveRun, Result, boxes, exec, merge};
 
 pub fn crew_named(d: &Daemon, name: &str) -> Result<Crew> {
     d.db(|s| s.crew_by_name(name))?.ok_or_else(|| {
@@ -550,9 +550,29 @@ fn standups(d: &Daemon) -> Result<()> {
     Ok(())
 }
 
-/// Start queued runs within the crew and global limits.
+/// Where a run goes: `None` = this Mac, `Some(box)` = that box.
+type Placement = Option<String>;
+
+/// What the scheduler knows about one crew's boxes.
+struct CrewPlacement {
+    mode: RunMode,
+    /// The crew's boxes in its order, with whether each takes new work
+    /// for the crew's agent.
+    boxes: Vec<(String, bool)>,
+}
+
+/// Start queued runs within the crew and global limits, placing workers
+/// per the crew's run mode:
+/// - `local`: this Mac, up to the crew's `max_parallel` (today's behaviour);
+/// - `overflow`: this Mac until those slots are full, then the crew's
+///   healthy boxes, round-robin, up to `max_parallel` on each;
+/// - `box`: only the crew's healthy boxes.
+///
+/// The lead always runs on the Mac. A run that already ran somewhere (a
+/// resumed one) goes back there: its session and worktree live there.
+/// `max_live` limits runs on this Mac only.
 pub fn start_ready(d: &Daemon) -> Result<()> {
-    let (queued, crews, goals) = d.db(|s| {
+    let (queued, crews, goals, placements, pinned) = d.db(|s| {
         let q = s.runs_with_status(&[RunStatus::Queued])?;
         let crews: HashMap<Id, Crew> = s.crews()?.into_iter().map(|c| (c.id, c)).collect();
         let goals: HashMap<Id, Goal> = s
@@ -560,21 +580,41 @@ pub fn start_ready(d: &Daemon) -> Result<()> {
             .into_iter()
             .map(|g| (g.id, g))
             .collect();
-        Ok((q, crews, goals))
+        let hosts: HashMap<String, mellifer_core::BoxHost> = s
+            .boxes()?
+            .into_iter()
+            .map(|b| (b.name.clone(), b))
+            .collect();
+        let mut placements = HashMap::new();
+        for id in crews.keys() {
+            let (names, mode) = s.crew_boxes(*id)?;
+            let agent = s.crew_agent(*id)?;
+            let boxes = names
+                .into_iter()
+                .filter_map(|n| {
+                    let h = hosts.get(&n)?;
+                    let ok = h.check.as_ref().is_some_and(|c| c.healthy_for(agent));
+                    Some((n, ok))
+                })
+                .collect();
+            placements.insert(*id, CrewPlacement { mode, boxes });
+        }
+        Ok((q, crews, goals, placements, s.run_boxes()?))
     })?;
     let mut live = d.inner.live.lock().unwrap_or_else(|p| p.into_inner());
-    let mut per_crew: HashMap<Id, u32> = HashMap::new();
-    if !live.is_empty() {
-        let running = d.db(|s| s.runs_with_status(&[RunStatus::Running]))?;
-        for r in running.iter().filter(|r| live.contains_key(&r.id)) {
-            *per_crew.entry(r.crew_id).or_default() += 1;
+    let mut local_total = live.values().filter(|l| l.box_name.is_none()).count();
+    let mut local_per_crew: HashMap<Id, u32> = HashMap::new();
+    let mut per_box: HashMap<(Id, String), u32> = HashMap::new();
+    for l in live.values() {
+        match &l.box_name {
+            None => *local_per_crew.entry(l.crew_id).or_default() += 1,
+            Some(b) => *per_box.entry((l.crew_id, b.clone())).or_default() += 1,
         }
     }
+    let mut cursor = d.inner.box_cursor.lock().unwrap_or_else(|p| p.into_inner());
     let mut to_start = Vec::new();
+    let mut waiting: Vec<Id> = Vec::new();
     for run in queued {
-        if live.len() >= d.inner.cfg.max_live {
-            break;
-        }
         if live.contains_key(&run.id) {
             continue;
         }
@@ -587,26 +627,128 @@ pub fn start_ready(d: &Daemon) -> Result<()> {
         let Some(crew) = crews.get(&run.crew_id) else {
             continue;
         };
-        let n = per_crew.entry(crew.id).or_default();
-        if *n >= crew.max_parallel {
+        let local_free = local_total < d.inner.cfg.max_live
+            && local_per_crew.get(&crew.id).copied().unwrap_or(0) < crew.max_parallel;
+        let box_free = |name: &str| {
+            per_box
+                .get(&(crew.id, name.to_string()))
+                .copied()
+                .unwrap_or(0)
+                < crew.max_parallel
+        };
+        let cp = placements.get(&crew.id);
+        let pick_box = |cursor: &mut HashMap<Id, usize>| -> Option<String> {
+            let cp = cp?;
+            let open: Vec<(String, bool)> = cp
+                .boxes
+                .iter()
+                .map(|(n, healthy)| (n.clone(), *healthy && box_free(n)))
+                .collect();
+            let at = cursor.get(&crew.id).copied().unwrap_or(0);
+            let i = mellifer_core::remote::pick_round_robin(&open, at)?;
+            cursor.insert(crew.id, i + 1);
+            Some(open[i].0.clone())
+        };
+        let ran_before = run.started_at.is_some();
+        let place: Option<Placement> = match (run.kind, pinned.get(&run.id)) {
+            (RunKind::Lead, _) => local_free.then_some(None),
+            // Back where it ran, healthy or not (if the box is down, the run
+            // fails and says so rather than silently moving).
+            (RunKind::Worker, Some(b)) => box_free(b).then(|| Some(b.clone())),
+            (RunKind::Worker, None) if ran_before => local_free.then_some(None),
+            (RunKind::Worker, None) => match cp.map_or(RunMode::Local, |c| c.mode) {
+                RunMode::Local => local_free.then_some(None),
+                RunMode::Overflow if local_free => Some(None),
+                RunMode::Overflow | RunMode::Box => {
+                    let b = pick_box(&mut cursor);
+                    if b.is_none() && cp.is_some_and(|c| !c.boxes.iter().any(|(_, ok)| *ok)) {
+                        waiting.push(crew.id);
+                    }
+                    b.map(Some)
+                }
+            },
+        };
+        let Some(place) = place else {
             continue;
+        };
+        match &place {
+            None => {
+                local_total += 1;
+                *local_per_crew.entry(crew.id).or_default() += 1;
+            }
+            Some(b) => *per_box.entry((crew.id, b.clone())).or_default() += 1,
         }
-        *n += 1;
-        live.insert(run.id, Default::default());
-        to_start.push((run, crew.clone()));
+        live.insert(
+            run.id,
+            LiveRun {
+                crew_id: crew.id,
+                box_name: place.clone(),
+                ..Default::default()
+            },
+        );
+        to_start.push((run, crew.clone(), place));
     }
+    drop(cursor);
     drop(live);
-    for (run, crew) in to_start {
+    for (run, crew, place) in to_start {
+        if let Some(b) = &place
+            && pinned.get(&run.id) != Some(b)
+        {
+            d.db(|s| s.set_run_box(run.id, Some(b)))?;
+        }
+        if place.is_some() {
+            d.inner
+                .box_waiting
+                .lock()
+                .map(|mut w| w.remove(&crew.id))
+                .ok();
+        }
         tokio::spawn(exec::exec_run(d.clone(), run, crew));
+    }
+    waiting.sort_unstable();
+    waiting.dedup();
+    for crew_id in waiting {
+        let first = d
+            .inner
+            .box_waiting
+            .lock()
+            .map(|mut w| w.insert(crew_id))
+            .unwrap_or(false);
+        if first {
+            let name = crews.get(&crew_id).map_or("", |c| c.name.as_str());
+            say(
+                d,
+                crew_id,
+                None,
+                Author::Crew,
+                &format!(
+                    "No healthy box for crew {name}: its workers wait. \
+                     `mellifer box list` shows why; `mellifer box check <name>` checks again."
+                ),
+            )?;
+        }
     }
     Ok(())
 }
 
+/// Boxes a crew uses are re-checked this often (seconds), so a box that
+/// failed comes back by itself once it's reachable again.
+const BOX_RECHECK_SECS: i64 = 300;
+/// How often boxes with port forwards are kept connected.
+const FORWARD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(240);
+
 pub async fn scheduler(d: Daemon) {
     let mut shutdown = d.shutdown_requested();
+    let mut last_keepalive = tokio::time::Instant::now();
     loop {
         if *shutdown.borrow() {
             return;
+        }
+        boxes::recheck_stale(&d, BOX_RECHECK_SECS);
+        if last_keepalive.elapsed() >= FORWARD_KEEPALIVE {
+            last_keepalive = tokio::time::Instant::now();
+            let d2 = d.clone();
+            tokio::spawn(async move { boxes::keep_forwards(&d2).await });
         }
         if let Err(e) = start_ready(&d) {
             eprintln!("melliferd: scheduler: {e}");

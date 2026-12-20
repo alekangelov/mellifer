@@ -8,6 +8,7 @@ use mellifer_runner_claude::{Event, Outcome, Run as ClaudeRun, RunConfig};
 use mellifer_runner_codex as codex;
 use mellifer_store::RunEnd;
 
+use crate::boxes::{self, RemoteWorker};
 use crate::{Daemon, Error, Result, Stopper, lifecycle};
 
 const RESUME_PROMPT: &str =
@@ -192,22 +193,38 @@ struct Ended {
     error: Option<String>,
 }
 
+/// Save the agent's pid on its box once known, so a restarted daemon can stop it.
+fn save_remote_pid(d: &Daemon, run_id: Id, saved: &mut bool, pid: Option<u32>) -> Result<()> {
+    if !*saved && let Some(p) = pid {
+        d.db(|s| s.set_remote_pid(run_id, Some(p)))?;
+        *saved = true;
+    }
+    Ok(())
+}
+
 async fn drive_claude(
     d: &Daemon,
     run: &Run,
     crew: &Crew,
     crew_agent: Agent,
     cwd: &std::path::Path,
+    remote: Option<&RemoteWorker>,
 ) -> Result<Ended> {
-    let cfg = run_config(d, run, crew, crew_agent, cwd);
+    let mut cfg = run_config(d, run, crew, crew_agent, cwd);
+    if let Some(w) = remote {
+        cfg.remote = Some(w.remote.clone());
+        cfg.claude_bin = boxes::box_bin(Agent::Claude);
+    }
     let mut proc = ClaudeRun::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
     set_stopper(d, run.id, Stopper::Claude(proc.stopper()));
     let mut session_saved = false;
+    let mut pid_saved = false;
     while let Some((raw, ev)) = proc
         .next_raw()
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
+        save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
         if !session_saved && let Event::Init(i) = &ev {
             d.db(|s| s.set_run_session(run.id, &i.session_id))?;
             session_saved = true;
@@ -251,16 +268,28 @@ fn keep_codex_event(ev: &codex::Event) -> bool {
     }
 }
 
-async fn drive_codex(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> Result<Ended> {
-    let cfg = codex_config(d, run, crew, cwd);
+async fn drive_codex(
+    d: &Daemon,
+    run: &Run,
+    crew: &Crew,
+    cwd: &std::path::Path,
+    remote: Option<&RemoteWorker>,
+) -> Result<Ended> {
+    let mut cfg = codex_config(d, run, crew, cwd);
+    if let Some(w) = remote {
+        cfg.remote = Some(w.remote.clone());
+        cfg.codex_bin = boxes::box_bin(Agent::Codex);
+    }
     let mut proc = codex::Run::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
     set_stopper(d, run.id, Stopper::Codex(proc.stopper()));
     let mut session_saved = false;
+    let mut pid_saved = false;
     while let Some((raw, ev)) = proc
         .next_raw()
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
+        save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
         if !session_saved && let codex::Event::ThreadStarted { thread_id } = &ev {
             d.db(|s| s.set_run_session(run.id, thread_id))?;
             session_saved = true;
@@ -289,13 +318,38 @@ async fn drive_codex(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) 
 
 async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, RunEnd)> {
     let crew_agent = d.db(|s| s.crew_agent(crew.id))?;
-    let (cwd, branch) = prepare_cwd(run, crew)?;
+    // Workers placed on a box run there; the lead always runs here.
+    let box_name = match run.kind {
+        RunKind::Worker => d.db(|s| s.run_box(run.id))?,
+        RunKind::Lead => None,
+    };
+    let remote = match &box_name {
+        Some(name) => {
+            let branch = run
+                .branch
+                .clone()
+                .unwrap_or_else(|| run_branch(run.id, &run.title));
+            Some(boxes::prepare_worker(d, crew, name, &branch).await?)
+        }
+        None => None,
+    };
+    let (cwd, branch) = match &remote {
+        Some(w) => (
+            std::path::PathBuf::from(&w.remote.cwd),
+            Some(w.branch.clone()),
+        ),
+        None => prepare_cwd(run, crew)?,
+    };
     d.db(|s| s.start_run(run.id, Some(&cwd), branch.as_deref()))?;
     // The lead always plans on claude (it needs `--json-schema`).
     let out = match (run.kind, run.agent) {
-        (RunKind::Worker, Agent::Codex) => drive_codex(d, run, crew, &cwd).await?,
-        _ => drive_claude(d, run, crew, crew_agent, &cwd).await?,
+        (RunKind::Worker, Agent::Codex) => drive_codex(d, run, crew, &cwd, remote.as_ref()).await,
+        _ => drive_claude(d, run, crew, crew_agent, &cwd, remote.as_ref()).await,
     };
+    if remote.is_some() {
+        d.db(|s| s.set_remote_pid(run.id, None))?;
+    }
+    let out = out?;
 
     let mut status = if out.succeeded {
         RunStatus::Succeeded
@@ -305,18 +359,28 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
         RunStatus::Failed
     };
     // A worker that forgot to commit (or, under codex's sandbox, couldn't)
-    // still hands over its work.
+    // still hands over its work. On a box, that commit happens there and the
+    // branch is then fetched back here.
     if status == RunStatus::Succeeded && run.kind == RunKind::Worker {
         let msg = format!(
             "mellifer: uncommitted work from run #{} ({})",
             run.id, run.title
         );
-        let committed = match branch.as_deref() {
-            Some(b) => mellifer_worktree::commit_all(&crew.repo, &cwd, b, &msg),
-            None => Ok(false),
+        let committed = match (&remote, branch.as_deref()) {
+            (Some(w), _) => boxes::collect_worker(d, crew, w, &msg)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string()),
+            (None, Some(b)) => {
+                mellifer_worktree::commit_all(&crew.repo, &cwd, b, &msg).map_err(|e| e.to_string())
+            }
+            (None, None) => Ok(false),
         };
         if let Err(e) = committed {
             status = RunStatus::Failed;
+            if let Some(w) = &remote {
+                boxes::remove_worktree(d, w, false).await;
+            }
             return Ok((
                 status,
                 RunEnd {
@@ -327,6 +391,12 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
                 },
             ));
         }
+    }
+    // A stopped run keeps its worktree on the box to resume in.
+    if let Some(w) = &remote
+        && status != RunStatus::Stopped
+    {
+        boxes::remove_worktree(d, w, status == RunStatus::Succeeded).await;
     }
     let end = RunEnd {
         session_id: out.session_id,
@@ -421,6 +491,7 @@ mod tests {
             claude_bin: "claude".into(),
             codex_bin: "codex".into(),
             gh_bin: "gh".into(),
+            ssh_bin: "ssh".into(),
             max_live: 1,
             tick: std::time::Duration::from_secs(1),
             keep_awake: false,

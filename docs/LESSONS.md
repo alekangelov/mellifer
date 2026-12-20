@@ -337,3 +337,74 @@ verified and the mistakes to avoid. Re-check versions; they move.
   `GIT_CONFIG_COUNT/KEY/VALUE` overrides (fsmonitor off, hooks and global
   attributes to /dev/null), which outrank every config file. An agent still
   running can change those files later; the overrides are what stay in force.
+
+## Boxes (2026-12-20, fakes only; no real box contacted)
+Design in docs/BOXES.md. Daemon side: `crates/core/src/remote.rs` (types, validation,
+quoting, the remote wrapper), `crates/daemon/src/boxes.rs` (ssh, git transport, ports),
+placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
+- **Every ssh call** is the user's `ssh` (`MELLIFER_SSH` overrides) with `-o BatchMode=yes
+  -o ControlMaster=auto -o ControlPath=~/.mellifer/ssh/%C -o ControlPersist=10m
+  -o ConnectTimeout=15`, then the destination, then `--`, then one shell-quoted string.
+  Mellifer never reads `~/.ssh`. Checked offline with `ssh -G` (parses, never connects):
+  the options resolve as intended, and `ssh -G host -oProxyCommand=x` **does** pick the
+  option up after the host (OpenSSH re-parses argv after the hostname), while
+  `host -- -oProxyCommand=x` treats it as the remote command. So `--` is load-bearing.
+- Box names are slugs; destinations must not start with `-` and may contain only
+  letters, digits and `. _ - @ : [ ] %` (optionally after `ssh://`). The store rejects
+  anything else, so nothing reaches a command line unchecked.
+- Health = ssh works + git + the crew's agent (`claude`, or `codex` for codex crews),
+  latency measured around the probe (first call includes setting up the master).
+  `box.add` checks at once; boxes a crew uses are re-checked every 5 minutes; an ssh
+  failure (exit 255) during setup marks the box unreachable so it takes no new work.
+- **Remote PATH:** non-interactive ssh shells often lack `~/.local/bin` (where the
+  claude installer puts it), so every remote script prepends `$HOME/.local/bin`,
+  `$HOME/.npm-global/bin`, `$HOME/.bun/bin`. System dirs are NOT added: an early version
+  also prepended `/usr/local/bin:/opt/homebrew/bin`, and in a test the fake box then
+  found this Mac's real `/opt/homebrew/bin/claude`, which started a real worker run
+  (paused by SIGINT within about a second). The fake ssh now runs with PATH = the
+  fakes + `/usr/bin:/bin`, and the box tests assert the box reports the fake claude
+  before any goal starts. A Mac box with Homebrew needs `/opt/homebrew/bin` in `~/.zshenv`.
+- Worker on a box: bare repo `~/.mellifer/repos/<crew-id>-<slug>.git` (`git init --bare`
+  over ssh if missing) → `git push ssh://<dest>/~/… <HEAD>:refs/heads/<branch>` (skipped
+  when the box has the branch, i.e. a resumed run) with `GIT_SSH_COMMAND` = the same ssh
+  options and `GIT_SSH_VARIANT=ssh` → `git worktree add` under `~/.mellifer/worktrees/` →
+  `ssh … -- sh -c 'cd <wt>; echo mellifer-pid $$ <pgid>; exec claude <same args>'`. The
+  runners take a `remote: Option<Remote>` launcher; parsers are unchanged. The pid line
+  is consumed before the first event and stored (`runs.remote_pid`) while the run lives.
+  git's receive-pack/upload-pack expand the `/~/` path (seen through the fake).
+- Stop = `ssh … -- kill -INT <pid>` (a stop asked for before the pid arrives is sent
+  when it does); after the run, `kill -INT -- -<pgid>` for leftovers. Never SIGTERM.
+  Runs a crashed daemon left on a box get `kill -INT <pid>` at the next start.
+- **Commit trust tradeoff:** the fallback commit on a box runs porcelain git inside the
+  agent's worktree (`core.hooksPath=/dev/null`, fsmonitor off, `--no-verify`). An agent
+  that rewrote its worktree's git pointers could make that git run its config, but only
+  on the box, where the agent already runs code as that user. Nothing from the box runs
+  on the Mac: the Mac only fetches (`+refs/heads/<b>:refs/heads/<b>`, hooks off,
+  `transfer.fsckObjects`, `protocol.allow=never` except ssh, `--no-recurse-submodules`),
+  then merge/proof/PR run unchanged. Box worktrees are removed after success/failure and
+  kept when stopped (to resume in the same session on the same box).
+- Placement: lead always on the Mac. `local` = Mac only; `overflow` = Mac until the
+  crew's `max_parallel` is used, then healthy boxes round-robin, up to `max_parallel` per
+  box; `box` = boxes only. A run that ran before goes back where it ran (session and
+  worktree live there), healthy or not, so failures are reported rather than moved.
+  `max_live` limits Mac runs only. No healthy box → workers wait and the crew chat says so once.
+- Ports: `ssh -O forward -L 127.0.0.1:<local>:localhost:<remote> -- <dest>` on the master
+  (started first if needed). Forwards live in the daemon's memory; every 4 minutes it
+  runs a no-op on boxes with forwards (an idle master exits after ControlPersist and
+  takes its forwards along) and re-adds them if the master died.
+- Protocol: `box.add/list/remove/check/forward/unforward/forwards`; crews gain `boxes` and
+  `run_mode` (`CrewInfo`, serde defaults); `status` returns `StatusInfo` = `StatusResult`
+  flattened + `boxes`, `run_boxes` (run id → box) and `crew_boxes`, so old clients still
+  read it. `core::Crew`, `Run` and `StatusResult` are unchanged (the app builds literals).
+- Tests: `tests/fixtures/ssh/fake_ssh.sh` ignores options and destination and runs the
+  command with sh in a fake box home; `down*` destinations fail like an unreachable host.
+  Daemon tests cover overflow (Mac + box, fetched back, merged, proved), box mode with
+  pause → `kill -INT` over ssh → resume on the same box and session, a codex app-server
+  on a box (fallback commit on the box), unhealthy boxes taking no work, option injection
+  attempts, and forward/unforward/remove.
+- **Unverified until a real box:** real ssh auth/ControlMaster behaviour, latency
+  numbers, whether a non-interactive shell finds `claude` on a fresh Hetzner box, Claude
+  Code's sandbox on Linux (it needs bubblewrap; with `allowUnsandboxedCommands:false`,
+  Bash may fail without it), codex's sandbox on Linux, whether `ps -o pgid=` exists on
+  minimal images (pgid is then unknown and only the pid is signalled), and the forward
+  keep-alive timing.

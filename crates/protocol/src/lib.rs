@@ -8,7 +8,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use mellifer_core::{self as core, Agent, CheckIn, Crew, Goal, Id, Run};
+pub use mellifer_core::{
+    self as core, Agent, BoxCheck, BoxHost, CheckIn, Crew, Goal, Id, Run, RunMode,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,6 +121,13 @@ pub mod method {
     pub const CHAT_LIST: &str = "chat.list";
     pub const CHAT_SEND: &str = "chat.send";
     pub const SHUTDOWN: &str = "daemon.shutdown";
+    pub const BOX_ADD: &str = "box.add";
+    pub const BOX_LIST: &str = "box.list";
+    pub const BOX_REMOVE: &str = "box.remove";
+    pub const BOX_CHECK: &str = "box.check";
+    pub const BOX_FORWARD: &str = "box.forward";
+    pub const BOX_UNFORWARD: &str = "box.unforward";
+    pub const BOX_FORWARDS: &str = "box.forwards";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -144,6 +153,12 @@ pub struct CrewAddParams {
     /// Agent for the crew's workers; `None` means claude.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
+    /// Boxes the crew may place workers on (names from `box.list`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boxes: Option<Vec<String>>,
+    /// `local` (default), `box` or `overflow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_mode: Option<RunMode>,
 }
 
 /// Change a crew. `None` keeps a field; `Some("")` clears `test_cmd`/`model`.
@@ -162,6 +177,11 @@ pub struct CrewUpdateParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
+    /// Replace the crew's boxes (`Some(vec![])` clears them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boxes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_mode: Option<RunMode>,
 }
 
 /// What `crew.add`, `crew.list` and `crew.update` return: the crew's fields
@@ -174,6 +194,12 @@ pub struct CrewInfo {
     /// Agent for the crew's worker runs. Missing means claude.
     #[serde(default)]
     pub agent: Agent,
+    /// Boxes the crew may place workers on. Missing means none.
+    #[serde(default)]
+    pub boxes: Vec<String>,
+    /// Where workers run. Missing means `local` (this Mac).
+    #[serde(default)]
+    pub run_mode: RunMode,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -268,6 +294,129 @@ pub struct StatusResult {
     pub today_usd: f64,
     /// True while a keep-awake assertion is held.
     pub keeping_awake: bool,
+}
+
+/// Health of a box as the app shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxHealth {
+    /// Never checked.
+    Unknown,
+    /// Reachable, with git and claude: takes new work.
+    Ok,
+    /// Unreachable or missing tools: takes no new work.
+    Failing,
+}
+
+/// A box with its latest check, its live runs and its port forwards.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxView {
+    pub name: String,
+    pub destination: String,
+    pub added_at: i64,
+    pub health: BoxHealth,
+    /// Round trip of the last check.
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub check: Option<BoxCheck>,
+    /// Runs on this box right now.
+    #[serde(default)]
+    pub running: u32,
+    #[serde(default)]
+    pub forwards: Vec<ForwardView>,
+}
+
+impl BoxView {
+    pub fn from_host(b: BoxHost, running: u32, forwards: Vec<ForwardView>) -> Self {
+        let health = match &b.check {
+            None => BoxHealth::Unknown,
+            Some(c) if c.healthy() => BoxHealth::Ok,
+            Some(_) => BoxHealth::Failing,
+        };
+        Self {
+            latency_ms: b.check.as_ref().and_then(|c| c.latency_ms),
+            name: b.name,
+            destination: b.destination,
+            added_at: b.added_at,
+            health,
+            check: b.check,
+            running,
+            forwards,
+        }
+    }
+}
+
+/// A port on a box reachable at `127.0.0.1:<local_port>` on this Mac.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Forward {
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardView {
+    #[serde(rename = "box")]
+    pub box_name: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxAddParams {
+    pub name: String,
+    /// What you'd type after `ssh`: an alias, `user@host` or `ssh://user@host:port`.
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxNameParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxForwardParams {
+    pub name: String,
+    pub remote_port: u16,
+    /// Defaults to `remote_port`.
+    #[serde(default)]
+    pub local_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxUnforwardParams {
+    pub name: String,
+    pub local_port: u16,
+}
+
+/// A crew's box settings, as in [`StatusInfo::crew_boxes`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CrewBoxes {
+    pub boxes: Vec<String>,
+    pub run_mode: RunMode,
+}
+
+/// What `status` returns: [`StatusResult`] plus boxes, on the same object,
+/// so a client that reads a plain `StatusResult` still works.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatusInfo {
+    #[serde(flatten)]
+    pub status: StatusResult,
+    #[serde(default)]
+    pub boxes: Vec<BoxView>,
+    /// Run id → the box it runs (or ran) on. Runs not listed ran on this Mac.
+    #[serde(default)]
+    pub run_boxes: std::collections::BTreeMap<Id, String>,
+    /// Crew id → its boxes and run mode.
+    #[serde(default)]
+    pub crew_boxes: std::collections::BTreeMap<Id, CrewBoxes>,
+}
+
+impl StatusInfo {
+    /// The box `run_id` is on, `None` for this Mac.
+    pub fn run_box(&self, run_id: Id) -> Option<&str> {
+        self.run_boxes.get(&run_id).map(String::as_str)
+    }
 }
 
 // ---- client ----
@@ -386,20 +535,74 @@ mod tests {
         let info = CrewInfo {
             crew: crew.clone(),
             agent: Agent::Codex,
+            boxes: vec!["hz1".into()],
+            run_mode: RunMode::Overflow,
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["agent"], "codex");
         assert_eq!(v["name"], "web");
         // Old clients read it as a plain crew.
-        assert_eq!(serde_json::from_value::<Crew>(v).unwrap(), crew);
+        assert_eq!(serde_json::from_value::<Crew>(v.clone()).unwrap(), crew);
         // Old daemons send no agent: that's claude.
         let old: CrewInfo = serde_json::from_value(serde_json::to_value(&crew).unwrap()).unwrap();
         assert_eq!(old.agent, Agent::Claude);
+        assert_eq!(old.run_mode, RunMode::Local);
+        assert!(old.boxes.is_empty());
+        assert_eq!(v["run_mode"], "overflow");
+        assert_eq!(v["boxes"][0], "hz1");
         let p: CrewAddParams = serde_json::from_str(r#"{"name":"x","repo":"/r"}"#).unwrap();
         assert_eq!(p.agent, None);
         let p: CrewAddParams =
             serde_json::from_str(r#"{"name":"x","repo":"/r","agent":"codex"}"#).unwrap();
         assert_eq!(p.agent, Some(Agent::Codex));
+    }
+
+    #[test]
+    fn status_info_is_a_status_result_with_boxes() {
+        let st = StatusResult {
+            version: "x".into(),
+            pid: 1,
+            hostname: "mac".into(),
+            crews: vec![],
+            running: 0,
+            queued: 0,
+            needs_you: 0,
+            today_usd: 0.0,
+            keeping_awake: false,
+        };
+        let host = BoxHost {
+            name: "hz1".into(),
+            destination: "root@h".into(),
+            added_at: 0,
+            check: Some(BoxCheck {
+                reachable: true,
+                latency_ms: Some(31),
+                git: Some("2".into()),
+                claude: Some("2.1".into()),
+                ..Default::default()
+            }),
+        };
+        let info = StatusInfo {
+            status: st.clone(),
+            boxes: vec![BoxView::from_host(host, 1, vec![])],
+            run_boxes: [(7, "hz1".to_string())].into(),
+            crew_boxes: Default::default(),
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["hostname"], "mac");
+        assert_eq!(v["boxes"][0]["health"], "ok");
+        assert_eq!(v["boxes"][0]["latency_ms"], 31);
+        assert_eq!(v["run_boxes"]["7"], "hz1");
+        assert_eq!(
+            serde_json::from_value::<StatusResult>(v.clone()).unwrap(),
+            st
+        );
+        let back: StatusInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back.run_box(7), Some("hz1"));
+        assert_eq!(back.run_box(8), None);
+        // An old daemon's status has no boxes.
+        let old: StatusInfo = serde_json::from_value(serde_json::to_value(&st).unwrap()).unwrap();
+        assert!(old.boxes.is_empty());
     }
 
     #[test]

@@ -2,16 +2,18 @@
 
 use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, parse_chat};
 use mellifer_protocol::{
-    APP_ERROR, ChatListParams, ChatSendParams, CrewAddParams, CrewInfo, CrewUpdateParams, CrewView,
+    APP_ERROR, BoxAddParams, BoxForwardParams, BoxNameParams, BoxUnforwardParams, BoxView,
+    ChatListParams, ChatSendParams, CrewAddParams, CrewBoxes, CrewInfo, CrewUpdateParams, CrewView,
     EventView, GoalBudgetParams, GoalCreateParams, GoalView, INVALID_PARAMS, METHOD_NOT_FOUND,
-    PingResult, RpcError, RunEventsParams, RunParams, StatusResult, TargetParams, method,
+    PingResult, RpcError, RunEventsParams, RunParams, StatusInfo, StatusResult, TargetParams,
+    method,
 };
 use mellifer_store::NewCrew;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Daemon, Error, lifecycle};
+use crate::{Daemon, Error, boxes, lifecycle};
 
 type R = Result<Value, RpcError>;
 
@@ -24,15 +26,37 @@ fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcError> {
     serde_json::from_value(v).map_err(|e| RpcError::new(INVALID_PARAMS, format!("bad params: {e}")))
 }
 
-/// A crew with its agent, as `crew.*` methods return it.
+/// A crew with its agent and boxes, as `crew.*` methods return it.
 fn crew_info(
     s: &mellifer_store::Store,
     crew: mellifer_core::Crew,
 ) -> mellifer_store::Result<CrewInfo> {
+    let (boxes, run_mode) = s.crew_boxes(crew.id)?;
     Ok(CrewInfo {
         agent: s.crew_agent(crew.id)?,
+        boxes,
+        run_mode,
         crew,
     })
+}
+
+/// Box names for a crew: each must be a box that exists; no repeats.
+fn crew_box_list(
+    s: &mellifer_store::Store,
+    names: &[String],
+) -> mellifer_store::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        if s.box_by_name(n)?.is_none() {
+            return Err(mellifer_store::Error::Invalid(format!(
+                "no box named {n:?}; add it with `mellifer box add {n} <ssh-destination>`"
+            )));
+        }
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn ok<T: Serialize>(v: T) -> R {
@@ -43,6 +67,117 @@ impl From<Error> for RpcError {
     fn from(e: Error) -> Self {
         RpcError::new(APP_ERROR, e.to_string())
     }
+}
+
+/// Every method: the box methods that talk to boxes over ssh run here,
+/// everything else goes to [`handle`].
+pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
+    match m {
+        method::BOX_ADD => {
+            let p: BoxAddParams = params(p)?;
+            d.db(|s| s.add_box(p.name.trim(), p.destination.trim()))?;
+            boxes::check(d, p.name.trim()).await?;
+            d.wake();
+            ok(box_view(d, p.name.trim())?)
+        }
+        method::BOX_CHECK => {
+            let p: BoxNameParams = params(p)?;
+            boxes::check(d, &p.name).await?;
+            d.wake();
+            ok(box_view(d, &p.name)?)
+        }
+        method::BOX_REMOVE => {
+            let p: BoxNameParams = params(p)?;
+            let host = d.db(|s| s.box_named(&p.name))?;
+            let busy = box_running(d, &p.name);
+            if busy > 0 {
+                return Err(RpcError::new(
+                    APP_ERROR,
+                    format!(
+                        "box {} has {busy} run(s) going; pause or stop them first",
+                        p.name
+                    ),
+                ));
+            }
+            boxes::disconnect(d, &host).await;
+            d.db(|s| s.remove_box(&p.name))?;
+            ok(true)
+        }
+        method::BOX_FORWARD => {
+            let p: BoxForwardParams = params(p)?;
+            ok(boxes::forward(
+                d,
+                &p.name,
+                p.remote_port,
+                p.local_port.unwrap_or(p.remote_port),
+            )
+            .await?)
+        }
+        method::BOX_UNFORWARD => {
+            let p: BoxUnforwardParams = params(p)?;
+            ok(boxes::unforward(d, &p.name, p.local_port).await?)
+        }
+        _ => handle(d, m, p),
+    }
+}
+
+/// Runs live on box `name` right now.
+fn box_running(d: &Daemon, name: &str) -> u32 {
+    d.inner
+        .live
+        .lock()
+        .map(|l| {
+            l.values()
+                .filter(|r| r.box_name.as_deref() == Some(name))
+                .count() as u32
+        })
+        .unwrap_or(0)
+}
+
+fn box_view(d: &Daemon, name: &str) -> Result<BoxView, Error> {
+    let host = d.db(|s| s.box_named(name))?;
+    let fw = boxes::forwards(d)
+        .into_iter()
+        .filter(|f| f.box_name == name)
+        .collect();
+    Ok(BoxView::from_host(host, box_running(d, name), fw))
+}
+
+pub fn box_views(d: &Daemon) -> Result<Vec<BoxView>, Error> {
+    let hosts = d.db(|s| s.boxes())?;
+    let fw = boxes::forwards(d);
+    Ok(hosts
+        .into_iter()
+        .map(|h| {
+            let mine = fw
+                .iter()
+                .filter(|f| f.box_name == h.name)
+                .cloned()
+                .collect();
+            let running = box_running(d, &h.name);
+            BoxView::from_host(h, running, mine)
+        })
+        .collect())
+}
+
+/// `status`: the plain status plus boxes, where each run is, and each
+/// crew's box settings.
+pub fn status_info(d: &Daemon) -> Result<StatusInfo, Error> {
+    let status = status(d)?;
+    let (run_boxes, crew_boxes) = d.db(|s| {
+        let mut cb = std::collections::BTreeMap::new();
+        for c in s.crews()? {
+            let (boxes, run_mode) = s.crew_boxes(c.id)?;
+            cb.insert(c.id, CrewBoxes { boxes, run_mode });
+        }
+        Ok((s.run_boxes()?, cb))
+    })?;
+    Ok(StatusInfo {
+        status,
+        boxes: box_views(d)?,
+        run_boxes,
+        crew_boxes,
+    })
 }
 
 pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
@@ -69,6 +204,10 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
                 c.default_budget_usd = v;
             }
             ok(d.db(|s| {
+                if let Some(b) = &p.boxes {
+                    c.boxes = crew_box_list(s, b)?;
+                }
+                c.run_mode = p.run_mode.unwrap_or_default();
                 let crew = s.add_crew(&c)?;
                 crew_info(s, crew)
             })?)
@@ -103,6 +242,14 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
                 if let Some(a) = p.agent {
                     s.set_crew_agent(c.id, a)?;
                 }
+                if p.boxes.is_some() || p.run_mode.is_some() {
+                    let (old_boxes, old_mode) = s.crew_boxes(c.id)?;
+                    let boxes = match &p.boxes {
+                        Some(b) => crew_box_list(s, b)?,
+                        None => old_boxes,
+                    };
+                    s.set_crew_boxes(c.id, &boxes, p.run_mode.unwrap_or(old_mode))?;
+                }
                 let crew = s.update_crew(&c)?;
                 crew_info(s, crew)
             })?;
@@ -124,7 +271,9 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
             let p: GoalBudgetParams = params(p)?;
             ok(lifecycle::set_budget(d, p.goal_id, p.usd)?)
         }
-        method::STATUS => ok(status(d)?),
+        method::STATUS => ok(status_info(d)?),
+        method::BOX_LIST => ok(box_views(d)?),
+        method::BOX_FORWARDS => ok(boxes::forwards(d)),
         method::PAUSE | method::RESUME => {
             let p: TargetParams = params(p)?;
             let goals = lifecycle::resolve_targets(d, p.crew.as_deref(), p.goal_id)?;

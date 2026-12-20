@@ -9,6 +9,9 @@ pub mod events;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+pub use mellifer_core::remote::Remote;
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -35,9 +38,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Everything needed to start one headless run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    /// The `claude` binary. Defaults to `claude` on `PATH`.
+    /// The `claude` binary. Defaults to `claude` on `PATH` (on the box's
+    /// `PATH` when `remote` is set).
     pub claude_bin: PathBuf,
+    /// Where the run works (a path on the box when `remote` is set).
     pub cwd: PathBuf,
+    /// Run on a box over the user's `ssh` instead of on this machine. The
+    /// command line is the same; only the launcher changes.
+    pub remote: Option<Remote>,
     pub prompt: String,
     /// Resume this session instead of starting a new one.
     pub resume: Option<String>,
@@ -62,6 +70,7 @@ impl RunConfig {
         Self {
             claude_bin: PathBuf::from("claude"),
             cwd: cwd.into(),
+            remote: None,
             prompt: prompt.into(),
             resume: None,
             permission_mode: "auto".into(),
@@ -143,16 +152,50 @@ impl RunConfig {
     }
 }
 
-/// Stops a run from anywhere. Cheap to copy.
-#[derive(Debug, Clone, Copy)]
+/// What we know about a run on a box: the pid its wrapper printed.
+#[derive(Debug, Default)]
+struct RemoteState {
+    pid: Option<u32>,
+    pgid: Option<u32>,
+    /// Stop was asked for before the pid arrived.
+    stop_pending: bool,
+}
+
+/// Run `ssh args…` in the background and reap it.
+fn spawn_ssh(r: &Remote, args: Vec<String>) {
+    let child = std::process::Command::new(&r.ssh_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut c) = child {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    }
+}
+
+/// Stops a run from anywhere. Cheap to clone.
+#[derive(Debug, Clone)]
 pub struct Stopper {
     pid: u32,
+    remote: Option<(Remote, Arc<Mutex<RemoteState>>)>,
 }
 
 impl Stopper {
     /// Send SIGINT (never SIGTERM) so the turn ends cleanly and `claude`
-    /// still prints its final `result` with the cost so far.
+    /// still prints its final `result` with the cost so far. On a box this
+    /// is `ssh <box> -- kill -INT <pid>`.
     pub fn stop(&self) -> Result<()> {
+        if let Some((r, st)) = &self.remote {
+            let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
+            match st.pid {
+                Some(pid) => spawn_ssh(r, r.stop_args(pid)),
+                None => st.stop_pending = true,
+            }
+            return Ok(());
+        }
         match kill(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
             Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
             Err(e) => Err(e.into()),
@@ -161,11 +204,25 @@ impl Stopper {
 
     /// SIGINT the whole process group the run started (it is spawned as a
     /// group leader). Use after the run ended to stop anything it left behind.
+    /// On a box, that is the wrapper's process group there.
     pub fn stop_group(&self) -> Result<()> {
+        if let Some((r, st)) = &self.remote {
+            let st = st.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(g) = st.pgid {
+                spawn_ssh(r, r.stop_group_args(g));
+            }
+        }
         match nix::sys::signal::killpg(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
             Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The agent's pid on the box, once its wrapper printed it.
+    pub fn remote_pid(&self) -> Option<u32> {
+        self.remote
+            .as_ref()
+            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.pid))
     }
 }
 
@@ -198,14 +255,26 @@ pub struct Run {
     session_id: Option<String>,
     result: Option<RunResult>,
     pid: u32,
+    remote: Option<(Remote, Arc<Mutex<RemoteState>>)>,
 }
 
 impl Run {
     pub fn spawn(cfg: &RunConfig) -> Result<Run> {
         cfg.validate()?;
-        let mut cmd = Command::new(&cfg.claude_bin);
-        cmd.args(cfg.args())
-            .current_dir(&cfg.cwd)
+        let (program, args, dir) = match &cfg.remote {
+            None => (cfg.claude_bin.clone(), cfg.args(), cfg.cwd.clone()),
+            Some(r) => {
+                let r = Remote {
+                    cwd: cfg.cwd.to_string_lossy().into_owned(),
+                    ..r.clone()
+                };
+                let args = r.wrap(&cfg.claude_bin.to_string_lossy(), &cfg.args());
+                (r.ssh_bin.clone(), args, PathBuf::from("/"))
+            }
+        };
+        let mut cmd = Command::new(&program);
+        cmd.args(args)
+            .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -213,7 +282,7 @@ impl Run {
             .process_group(0)
             .kill_on_drop(false);
         let mut child = cmd.spawn().map_err(|source| Error::Spawn {
-            bin: cfg.claude_bin.display().to_string(),
+            bin: program.display().to_string(),
             source,
         })?;
         let pid = child.id().unwrap_or_default();
@@ -241,15 +310,52 @@ impl Run {
             session_id: cfg.resume.clone(),
             result: None,
             pid,
+            remote: cfg.remote.as_ref().map(|r| {
+                let r = Remote {
+                    cwd: cfg.cwd.to_string_lossy().into_owned(),
+                    ..r.clone()
+                };
+                (r, Arc::new(Mutex::new(RemoteState::default())))
+            }),
         })
     }
 
+    /// The local process: `claude`, or `ssh` for a run on a box.
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
+    /// The agent's pid on the box, once known.
+    pub fn remote_pid(&self) -> Option<u32> {
+        self.stopper().remote_pid()
+    }
+
     pub fn stopper(&self) -> Stopper {
-        Stopper { pid: self.pid }
+        Stopper {
+            pid: self.pid,
+            remote: self.remote.clone(),
+        }
+    }
+
+    /// On a box, the wrapper's first line is its pid: take it, and send a
+    /// stop that was asked for before it arrived. True if `line` was it.
+    fn take_pid_line(&mut self, line: &str) -> bool {
+        let Some((r, st)) = &self.remote else {
+            return false;
+        };
+        let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.pid.is_some() {
+            return false;
+        }
+        let Some((pid, pgid)) = mellifer_core::remote::parse_pid_line(line) else {
+            return false;
+        };
+        st.pid = Some(pid);
+        st.pgid = pgid;
+        if st.stop_pending {
+            spawn_ssh(r, r.stop_args(pid));
+        }
+        true
     }
 
     /// The session id, once `init` has been seen (or the one being resumed).
@@ -269,7 +375,7 @@ impl Run {
             let Some(line) = self.lines.next_line().await? else {
                 return Ok(None);
             };
-            if line.trim().is_empty() {
+            if line.trim().is_empty() || self.take_pid_line(&line) {
                 continue;
             }
             if let Some(f) = self.record.as_mut() {

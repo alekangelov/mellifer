@@ -543,7 +543,12 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
     }
     msg.push_str(&format!("\nTotal cost {}.", usd(total_cost)));
     // Worker worktrees are done with; their branches stay for the record.
+    // (Workers that ran on a box had theirs removed there already.)
+    let on_boxes = d.db(|s| s.run_boxes())?;
     for t in &tasks {
+        if on_boxes.contains_key(&t.id) {
+            continue;
+        }
         if let Some(p) = &t.worktree {
             let _ = git(
                 &crew.repo,

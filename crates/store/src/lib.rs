@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use mellifer_core::{Agent, Author, CheckIn, Crew, Goal, GoalStatus, Id, Run, RunKind, RunStatus};
+use mellifer_core::{
+    Agent, Author, BoxCheck, BoxHost, CheckIn, Crew, Goal, GoalStatus, Id, Run, RunKind, RunMode,
+    RunStatus,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +111,19 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 2: which agent a crew's workers use; old crews stay on claude
     "ALTER TABLE crews ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';",
+    // 3: boxes; which boxes a crew may use and how; where each run ran
+    r#"
+    CREATE TABLE boxes (
+        name TEXT PRIMARY KEY,
+        destination TEXT NOT NULL,
+        added_at INTEGER NOT NULL,
+        check_json TEXT
+    );
+    ALTER TABLE crews ADD COLUMN boxes TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE crews ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'local';
+    ALTER TABLE runs ADD COLUMN box_name TEXT;
+    ALTER TABLE runs ADD COLUMN remote_pid INTEGER;
+    "#,
 ];
 
 /// Fields for a new crew.
@@ -122,6 +138,9 @@ pub struct NewCrew {
     pub model: Option<String>,
     /// Agent for the crew's worker runs (the lead always runs on claude).
     pub agent: Agent,
+    /// Boxes the crew may place workers on.
+    pub boxes: Vec<String>,
+    pub run_mode: RunMode,
 }
 
 impl NewCrew {
@@ -135,6 +154,8 @@ impl NewCrew {
             default_budget_usd: 10.0,
             model: None,
             agent: Agent::Claude,
+            boxes: Vec::new(),
+            run_mode: RunMode::Local,
         }
     }
 }
@@ -249,6 +270,16 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
     })
 }
 
+fn box_row(r: &Row) -> rusqlite::Result<BoxHost> {
+    let check: Option<String> = r.get("check_json")?;
+    Ok(BoxHost {
+        name: r.get("name")?,
+        destination: r.get("destination")?,
+        added_at: r.get("added_at")?,
+        check: check.and_then(|c| serde_json::from_str(&c).ok()),
+    })
+}
+
 fn checkin_row(r: &Row) -> rusqlite::Result<CheckIn> {
     let author: String = r.get("author")?;
     Ok(CheckIn {
@@ -309,8 +340,8 @@ impl Store {
             return Err(Error::Invalid(format!("crew {:?} already exists", c.name)));
         }
         self.conn.execute(
-            "INSERT INTO crews (name, repo, test_cmd, checkin_minutes, max_parallel, default_budget_usd, model, created_at, agent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO crews (name, repo, test_cmd, checkin_minutes, max_parallel, default_budget_usd, model, created_at, agent, boxes, run_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 c.name,
                 c.repo.to_string_lossy(),
@@ -320,7 +351,9 @@ impl Store {
                 c.default_budget_usd,
                 c.model,
                 now(),
-                c.agent.as_str()
+                c.agent.as_str(),
+                serde_json::to_string(&c.boxes).unwrap_or_else(|_| "[]".into()),
+                c.run_mode.as_str()
             ],
         )?;
         self.crew(self.conn.last_insert_rowid())
@@ -383,6 +416,38 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE crews SET agent=?2 WHERE id=?1",
             params![crew_id, agent.as_str()],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("crew {crew_id}")));
+        }
+        Ok(())
+    }
+
+    /// The boxes a crew may use and how it places workers.
+    pub fn crew_boxes(&self, crew_id: Id) -> Result<(Vec<String>, RunMode)> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT boxes, run_mode FROM crews WHERE id=?1",
+                [crew_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (boxes, mode) = row.ok_or_else(|| Error::NotFound(format!("crew {crew_id}")))?;
+        Ok((
+            serde_json::from_str(&boxes).unwrap_or_default(),
+            RunMode::parse(&mode).unwrap_or_default(),
+        ))
+    }
+
+    pub fn set_crew_boxes(&self, crew_id: Id, boxes: &[String], mode: RunMode) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE crews SET boxes=?2, run_mode=?3 WHERE id=?1",
+            params![
+                crew_id,
+                serde_json::to_string(boxes).unwrap_or_else(|_| "[]".into()),
+                mode.as_str()
+            ],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("crew {crew_id}")));
@@ -635,6 +700,53 @@ impl Store {
         self.run(id)
     }
 
+    /// The box a run is placed on (`None` = this Mac).
+    pub fn run_box(&self, id: Id) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT box_name FROM runs WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_run_box(&self, id: Id, box_name: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET box_name=?2 WHERE id=?1",
+            params![id, box_name],
+        )?;
+        Ok(())
+    }
+
+    /// Every run placed on a box: run id → box name.
+    pub fn run_boxes(&self) -> Result<std::collections::BTreeMap<Id, String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, box_name FROM runs WHERE box_name IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The agent's pid on its box while it runs, so a restarted daemon can
+    /// still stop it.
+    pub fn set_remote_pid(&self, id: Id, pid: Option<u32>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET remote_pid=?2 WHERE id=?1",
+            params![id, pid],
+        )?;
+        Ok(())
+    }
+
+    /// Runs that may still be alive on a box with nobody reading them:
+    /// `(run id, box, pid)` for runs no longer `running` that still have a pid.
+    pub fn remote_orphans(&self) -> Result<Vec<(Id, String, u32)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, box_name, remote_pid FROM runs
+             WHERE remote_pid IS NOT NULL AND box_name IS NOT NULL AND status != 'running'",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Runs left `running` by a daemon that died become `stopped` (resumable).
     pub fn recover_interrupted(&self) -> Result<usize> {
         Ok(self.conn.execute(
@@ -650,6 +762,72 @@ impl Store {
             [since],
             |r| r.get(0),
         )?)
+    }
+
+    // ---- boxes ----
+
+    pub fn add_box(&self, name: &str, destination: &str) -> Result<BoxHost> {
+        mellifer_core::remote::validate_box_name(name).map_err(|e| Error::Invalid(e.0))?;
+        mellifer_core::remote::validate_destination(destination)
+            .map_err(|e| Error::Invalid(e.0))?;
+        if self.box_by_name(name)?.is_some() {
+            return Err(Error::Invalid(format!("box {name:?} already exists")));
+        }
+        self.conn.execute(
+            "INSERT INTO boxes (name, destination, added_at) VALUES (?1, ?2, ?3)",
+            params![name, destination, now()],
+        )?;
+        self.box_named(name)
+    }
+
+    pub fn box_by_name(&self, name: &str) -> Result<Option<BoxHost>> {
+        Ok(self
+            .conn
+            .query_row("SELECT * FROM boxes WHERE name=?1", [name], box_row)
+            .optional()?)
+    }
+
+    pub fn box_named(&self, name: &str) -> Result<BoxHost> {
+        self.box_by_name(name)?
+            .ok_or_else(|| Error::NotFound(format!("box {name:?}")))
+    }
+
+    pub fn boxes(&self) -> Result<Vec<BoxHost>> {
+        let mut st = self.conn.prepare("SELECT * FROM boxes ORDER BY name")?;
+        let rows = st.query_map([], box_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_box_check(&self, name: &str, check: &BoxCheck) -> Result<BoxHost> {
+        let n = self.conn.execute(
+            "UPDATE boxes SET check_json=?2 WHERE name=?1",
+            params![
+                name,
+                serde_json::to_string(check).map_err(|e| Error::Invalid(e.to_string()))?
+            ],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("box {name:?}")));
+        }
+        self.box_named(name)
+    }
+
+    /// Remove a box and take it off every crew's list.
+    pub fn remove_box(&self, name: &str) -> Result<()> {
+        let n = self
+            .conn
+            .execute("DELETE FROM boxes WHERE name=?1", [name])?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("box {name:?}")));
+        }
+        for c in self.crews()? {
+            let (boxes, mode) = self.crew_boxes(c.id)?;
+            if boxes.iter().any(|b| b == name) {
+                let rest: Vec<String> = boxes.into_iter().filter(|b| b != name).collect();
+                self.set_crew_boxes(c.id, &rest, mode)?;
+            }
+        }
+        Ok(())
     }
 
     // ---- events ----
@@ -793,6 +971,91 @@ mod tests {
         let s = Store::open(&p).unwrap();
         let old = s.crew_by_name("old").unwrap().unwrap();
         assert_eq!(s.crew_agent(old.id).unwrap(), Agent::Claude);
+    }
+
+    #[test]
+    fn boxes_and_crew_placement() {
+        let (s, crew) = store_with_crew();
+        assert_eq!(s.crew_boxes(crew.id).unwrap(), (vec![], RunMode::Local));
+        let b = s.add_box("hz1", "root@1.2.3.4").unwrap();
+        assert_eq!(b.check, None);
+        s.add_box("hz2", "box2").unwrap();
+        assert!(matches!(s.add_box("hz1", "x"), Err(Error::Invalid(_))));
+        assert!(matches!(s.add_box("bad name", "x"), Err(Error::Invalid(_))));
+        assert!(matches!(
+            s.add_box("ok", "-oProxyCommand=id"),
+            Err(Error::Invalid(_))
+        ));
+        let check = BoxCheck {
+            at: 5,
+            reachable: true,
+            latency_ms: Some(40),
+            git: Some("git version 2".into()),
+            claude: Some("2.1".into()),
+            ..Default::default()
+        };
+        let b = s.set_box_check("hz1", &check).unwrap();
+        assert!(b.check.unwrap().healthy());
+        assert_eq!(
+            s.boxes()
+                .unwrap()
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            ["hz1", "hz2"]
+        );
+
+        s.set_crew_boxes(crew.id, &["hz1".into(), "hz2".into()], RunMode::Overflow)
+            .unwrap();
+        assert_eq!(
+            s.crew_boxes(crew.id).unwrap(),
+            (
+                vec!["hz1".to_string(), "hz2".to_string()],
+                RunMode::Overflow
+            )
+        );
+        let r = s.insert_run(&worker(&crew, None, "a")).unwrap();
+        assert_eq!(s.run_box(r.id).unwrap(), None);
+        s.set_run_box(r.id, Some("hz2")).unwrap();
+        s.set_remote_pid(r.id, Some(4242)).unwrap();
+        assert_eq!(s.run_box(r.id).unwrap().as_deref(), Some("hz2"));
+        assert_eq!(
+            s.run_boxes().unwrap().get(&r.id).map(String::as_str),
+            Some("hz2")
+        );
+        assert_eq!(
+            s.remote_orphans().unwrap(),
+            vec![(r.id, "hz2".to_string(), 4242)]
+        );
+        s.set_remote_pid(r.id, None).unwrap();
+        assert!(s.remote_orphans().unwrap().is_empty());
+
+        s.remove_box("hz1").unwrap();
+        assert_eq!(s.crew_boxes(crew.id).unwrap().0, vec!["hz2".to_string()]);
+        assert!(matches!(s.remove_box("hz1"), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn version_2_databases_get_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO crews (name, repo, created_at, agent) VALUES ('old', '/r', 0, 'codex')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+        let old = s.crew_by_name("old").unwrap().unwrap();
+        assert_eq!(s.crew_agent(old.id).unwrap(), Agent::Codex);
+        assert_eq!(s.crew_boxes(old.id).unwrap(), (vec![], RunMode::Local));
+        assert!(s.boxes().unwrap().is_empty());
     }
 
     #[test]

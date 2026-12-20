@@ -1,0 +1,526 @@
+//! Boxes: other machines Mellifer reaches with the user's own `ssh`.
+//!
+//! Only types, validation and command-line building live here (no I/O).
+//! Every ssh call uses the user's `ssh` binary and config; Mellifer never
+//! reads keys or any credential file. Names and destinations are checked so
+//! nothing a user (or a crafted request) passes can become an ssh option,
+//! and every remote command is a single shell-quoted string after `--`.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Id;
+
+/// The longest box name.
+pub const MAX_BOX_NAME: usize = 32;
+/// The longest ssh destination.
+pub const MAX_DESTINATION: usize = 255;
+
+/// A machine crews can run workers on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxHost {
+    /// Short slug: `[a-z0-9][a-z0-9-]*`.
+    pub name: String,
+    /// What the user types after `ssh`: an alias from `~/.ssh/config`,
+    /// `user@host`, or `ssh://user@host:port`.
+    pub destination: String,
+    pub added_at: i64,
+    /// The latest health check, if any.
+    #[serde(default)]
+    pub check: Option<BoxCheck>,
+}
+
+/// One health check: ssh works, and which tools the box has.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoxCheck {
+    pub at: i64,
+    /// ssh connected and the probe ran.
+    pub reachable: bool,
+    /// Round trip of the probe, including connecting.
+    pub latency_ms: Option<u64>,
+    /// `git --version` on the box, if git is there.
+    pub git: Option<String>,
+    /// `claude --version` on the box, if claude is there.
+    pub claude: Option<String>,
+    /// `codex --version` on the box, if codex is there.
+    pub codex: Option<String>,
+    /// Why the check failed.
+    pub error: Option<String>,
+}
+
+impl BoxCheck {
+    /// Takes new work for `agent`: reachable, with git and that agent.
+    pub fn healthy_for(&self, agent: crate::Agent) -> bool {
+        self.reachable
+            && self.git.is_some()
+            && match agent {
+                crate::Agent::Claude => self.claude.is_some(),
+                crate::Agent::Codex => self.codex.is_some(),
+            }
+    }
+
+    /// Reachable with git and claude (the design's "healthy").
+    pub fn healthy(&self) -> bool {
+        self.healthy_for(crate::Agent::Claude)
+    }
+
+    /// Parse the output of [`check_script`].
+    pub fn from_probe(out: &str) -> BoxCheck {
+        let mut c = BoxCheck {
+            reachable: true,
+            ..Default::default()
+        };
+        for line in out.lines() {
+            let Some((tool, version)) = line.split_once('\t') else {
+                continue;
+            };
+            let v = version.trim();
+            let v = (!v.is_empty()).then(|| v.chars().take(120).collect::<String>());
+            match tool.trim() {
+                "git" => c.git = v,
+                "claude" => c.claude = v,
+                "codex" => c.codex = v,
+                _ => {}
+            }
+        }
+        let missing: Vec<&str> = [("git", &c.git), ("claude", &c.claude)]
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(n, _)| *n)
+            .collect();
+        if !missing.is_empty() {
+            c.error = Some(format!("{} not found on the box", missing.join(" and ")));
+        }
+        c
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidBox(pub String);
+
+impl fmt::Display for InvalidBox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidBox {}
+
+/// Box names are slugs: lowercase letters, digits and `-`, starting with a
+/// letter or digit, at most [`MAX_BOX_NAME`] chars.
+pub fn validate_box_name(name: &str) -> Result<(), InvalidBox> {
+    let ok = !name.is_empty()
+        && name.len() <= MAX_BOX_NAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(InvalidBox(format!(
+            "box name {name:?} must be 1-{MAX_BOX_NAME} lowercase letters, digits or '-', not starting with '-'"
+        )))
+    }
+}
+
+/// An ssh destination must not be readable as an option or carry anything
+/// a shell or ssh would split: no leading `-`, no whitespace or control
+/// characters, and only the characters a host, alias, user, port or IPv6
+/// literal needs.
+pub fn validate_destination(dest: &str) -> Result<(), InvalidBox> {
+    let bad = |why: &str| Err(InvalidBox(format!("ssh destination {dest:?} {why}")));
+    if dest.is_empty() {
+        return bad("is empty");
+    }
+    if dest.len() > MAX_DESTINATION {
+        return bad("is too long");
+    }
+    if dest.starts_with('-') {
+        return bad("must not start with '-'");
+    }
+    if dest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return bad("must not contain spaces or control characters");
+    }
+    let rest = dest.strip_prefix("ssh://").unwrap_or(dest);
+    if rest.is_empty() || rest.starts_with('-') {
+        return bad("has no host");
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "._-@:[]%".contains(c);
+    if !rest.chars().all(allowed) {
+        return bad("may only contain letters, digits and . _ - @ : [ ] %");
+    }
+    Ok(())
+}
+
+/// How a crew places its worker runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// Everything on this Mac (the default).
+    #[default]
+    Local,
+    /// Workers only on the crew's boxes; the lead, merge and proof stay on the Mac.
+    Box,
+    /// Workers on the Mac until its slots are full, then on the crew's boxes.
+    Overflow,
+}
+
+impl RunMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Box => "box",
+            Self::Overflow => "overflow",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "local" => Some(Self::Local),
+            "box" => Some(Self::Box),
+            "overflow" => Some(Self::Overflow),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RunMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Quote `s` for a POSIX shell: `'…'`, with each `'` as `'\''`.
+pub fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The options every ssh call gets: never prompt, and share one connection
+/// per box through a ControlMaster socket under `control_dir`.
+pub fn ssh_options(control_dir: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    for o in [
+        "BatchMode=yes".to_string(),
+        "ControlMaster=auto".to_string(),
+        format!("ControlPath={}/%C", control_dir.display()),
+        "ControlPersist=10m".to_string(),
+        "ConnectTimeout=15".to_string(),
+    ] {
+        v.push("-o".to_string());
+        v.push(o);
+    }
+    v
+}
+
+/// Non-interactive ssh shells often lack the user's own bin dirs, where
+/// the official installers put `claude` and `codex`. Only dirs under the
+/// box user's home are added: system dirs come from the box's own PATH
+/// (a Mac box with Homebrew needs `/opt/homebrew/bin` in `~/.zshenv`).
+pub const REMOTE_PATH: &str =
+    r#"PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$PATH"; export PATH"#;
+
+/// The line the remote wrapper prints before it execs the agent.
+pub const PID_TAG: &str = "mellifer-pid";
+
+/// `sh -c '<script>'` as one shell word list, for after `ssh … --`.
+pub fn sh_c(script: &str) -> String {
+    format!("sh -c {}", shell_quote(script))
+}
+
+/// The probe for a health check: one `<tool>\t<version>` line per tool,
+/// with an empty version when the tool is missing.
+pub fn check_script() -> String {
+    format!(
+        "{REMOTE_PATH}; for t in git claude codex; do \
+         if command -v \"$t\" >/dev/null 2>&1; then printf '%s\\t%s\\n' \"$t\" \"$(\"$t\" --version 2>&1 | head -n 1)\"; \
+         else printf '%s\\t\\n' \"$t\"; fi; done"
+    )
+}
+
+/// Where a run executes on a box, and how to reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    /// The user's `ssh`.
+    pub ssh_bin: PathBuf,
+    /// Options for every call (see [`ssh_options`]).
+    pub ssh_opts: Vec<String>,
+    /// Checked with [`validate_destination`].
+    pub destination: String,
+    /// Working directory on the box (absolute).
+    pub cwd: String,
+}
+
+impl Remote {
+    /// Arguments for `ssh` running `remote_cmd` (one shell string) on the box.
+    pub fn ssh_args(&self, remote_cmd: &str) -> Vec<String> {
+        let mut a = self.ssh_opts.clone();
+        a.push(self.destination.clone());
+        a.push("--".into());
+        a.push(remote_cmd.to_string());
+        a
+    }
+
+    /// The wrapper that runs `bin args…` in `cwd` on the box: it prints
+    /// `mellifer-pid <pid> <pgid>` and then execs the agent, so the pid is
+    /// the agent's own and stopping it is `kill -INT <pid>`.
+    pub fn wrap(&self, bin: &str, args: &[String]) -> Vec<String> {
+        let mut cmd = shell_quote(bin);
+        for a in args {
+            cmd.push(' ');
+            cmd.push_str(&shell_quote(a));
+        }
+        let script = format!(
+            "{REMOTE_PATH}; cd {cwd} || exit 97; \
+             echo \"{PID_TAG} $$ $(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')\"; exec {cmd}",
+            cwd = shell_quote(&self.cwd),
+        );
+        self.ssh_args(&sh_c(&script))
+    }
+
+    /// `kill -INT <pid>` on the box. Never SIGTERM.
+    pub fn stop_args(&self, pid: u32) -> Vec<String> {
+        self.ssh_args(&format!("kill -INT {pid}"))
+    }
+
+    /// `kill -INT -- -<pgid>` on the box: whatever the run left behind.
+    pub fn stop_group_args(&self, pgid: u32) -> Vec<String> {
+        self.ssh_args(&format!("kill -INT -- -{pgid}"))
+    }
+}
+
+/// `(pid, pgid)` from the wrapper's first line.
+pub fn parse_pid_line(line: &str) -> Option<(u32, Option<u32>)> {
+    let mut it = line.split_whitespace();
+    if it.next()? != PID_TAG {
+        return None;
+    }
+    let pid: u32 = it.next()?.parse().ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    let pgid = it
+        .next()
+        .and_then(|g| g.parse::<u32>().ok())
+        .filter(|g| *g > 1);
+    Some((pid, pgid))
+}
+
+/// `ssh://<dest>/~/<path>` for git: `path` is relative to the box user's
+/// home (git's receive-pack and upload-pack expand the `~`).
+pub fn git_url(destination: &str, home_relative: &str) -> String {
+    let host = destination
+        .strip_prefix("ssh://")
+        .unwrap_or(destination)
+        .trim_end_matches('/');
+    format!("ssh://{host}/~/{}", home_relative.trim_start_matches('/'))
+}
+
+/// `.mellifer/repos/<crew-id>-<slug>.git`, relative to the box user's home.
+pub fn remote_repo(crew_id: Id, crew_name: &str) -> String {
+    format!(
+        ".mellifer/repos/{crew_id}-{}.git",
+        crate::slug(crew_name, 32)
+    )
+}
+
+/// `.mellifer/worktrees/<crew-id>-<slug>/<branch-as-dir>`, relative to home.
+pub fn remote_worktree(crew_id: Id, crew_name: &str, branch: &str) -> String {
+    format!(
+        ".mellifer/worktrees/{crew_id}-{}/{}",
+        crate::slug(crew_name, 32),
+        branch.replace('/', "-")
+    )
+}
+
+/// Pick a box for a new run: the first box, starting at `cursor`, that has
+/// room. Returns its index in `boxes`.
+pub fn pick_round_robin(boxes: &[(String, bool)], cursor: usize) -> Option<usize> {
+    let n = boxes.len();
+    (0..n).map(|i| (cursor + i) % n).find(|&i| boxes[i].1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        for ok in ["a", "box-1", "hetzner2", "x".repeat(32).as_str()] {
+            validate_box_name(ok).unwrap();
+        }
+        for bad in ["", "-o", "Box", "a b", "a/b", "a.b", "é", &"x".repeat(33)] {
+            assert!(validate_box_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn destinations_cannot_inject_options() {
+        for ok in [
+            "box1",
+            "root@1.2.3.4",
+            "alek@build.example.com",
+            "ssh://root@host:2222",
+            "user@[2001:db8::1]",
+            "host%eth0",
+        ] {
+            validate_destination(ok).unwrap();
+        }
+        for bad in [
+            "",
+            "-oProxyCommand=touch /tmp/x",
+            "-v",
+            "host -oProxyCommand=x",
+            "host\t-o",
+            "host\n",
+            "host;id",
+            "$(id)@host",
+            "`id`",
+            "host'x",
+            "a\"b",
+            "ssh://-oProxyCommand=x",
+            "ssh://",
+            "h/../x",
+            "h,x",
+        ] {
+            assert!(validate_destination(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+        // Round trip through a real shell.
+        let nasty = "x'; touch /tmp/never-$$; echo '$(id)` \" \\ \n end";
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s {}", shell_quote(nasty)))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), nasty);
+    }
+
+    #[test]
+    fn wrapper_and_stop() {
+        let r = Remote {
+            ssh_bin: "ssh".into(),
+            ssh_opts: ssh_options(Path::new("/h/.mellifer/ssh")),
+            destination: "box1".into(),
+            cwd: "/home/u/wt it's".into(),
+        };
+        let a = r.wrap(
+            "claude",
+            &["-p".into(), "--".into(), "do 'it'; rm -rf /".into()],
+        );
+        assert_eq!(a[0], "-o");
+        assert_eq!(a[1], "BatchMode=yes");
+        assert!(a.contains(&"ControlPath=/h/.mellifer/ssh/%C".to_string()));
+        assert!(a.contains(&"ControlPersist=10m".to_string()));
+        let dest_at = a.iter().position(|x| x == "box1").unwrap();
+        assert_eq!(a[dest_at + 1], "--");
+        assert_eq!(a.len(), dest_at + 3, "one remote command string");
+        // The remote login shell runs the string: check what sh -c gets.
+        let remote = &a[dest_at + 2];
+        assert!(remote.starts_with("sh -c '"));
+        assert_eq!(r.stop_args(42)[dest_at..], ["box1", "--", "kill -INT 42"]);
+        assert!(!r.stop_args(42).iter().any(|x| x.contains("TERM")));
+        assert_eq!(
+            parse_pid_line("mellifer-pid 123 120\n"),
+            Some((123, Some(120)))
+        );
+        assert_eq!(parse_pid_line("mellifer-pid 123 "), Some((123, None)));
+        assert_eq!(parse_pid_line("mellifer-pid 1 1"), None);
+        assert_eq!(parse_pid_line("{\"type\":\"x\"}"), None);
+    }
+
+    #[test]
+    fn wrapper_runs_in_a_real_shell() {
+        let dir = std::env::temp_dir();
+        let r = Remote {
+            ssh_bin: "ssh".into(),
+            ssh_opts: vec![],
+            destination: "box1".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+        };
+        let a = r.wrap(
+            "printf",
+            &["%s|%s".into(), "a 'b'".into(), "$(id) `x`".into()],
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(a.last().unwrap())
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let mut lines = out.lines();
+        let (pid, _) = parse_pid_line(lines.next().unwrap()).unwrap();
+        assert!(pid > 1);
+        assert_eq!(lines.next().unwrap(), "a 'b'|$(id) `x`");
+    }
+
+    #[test]
+    fn probe_parsing() {
+        let c = BoxCheck::from_probe(
+            "git\tgit version 2.43.0\nclaude\t2.1.353 (Claude Code)\ncodex\t\n",
+        );
+        assert!(c.healthy());
+        assert!(!c.healthy_for(crate::Agent::Codex));
+        assert_eq!(c.git.as_deref(), Some("git version 2.43.0"));
+        assert_eq!(c.codex, None);
+        let c = BoxCheck::from_probe("git\t\nclaude\t\ncodex\t\n");
+        assert!(!c.healthy());
+        assert_eq!(
+            c.error.as_deref(),
+            Some("git and claude not found on the box")
+        );
+    }
+
+    #[test]
+    fn urls_and_paths() {
+        assert_eq!(
+            git_url("root@h", ".mellifer/repos/1-web.git"),
+            "ssh://root@h/~/.mellifer/repos/1-web.git"
+        );
+        assert_eq!(
+            git_url("ssh://root@h:2222/", "x.git"),
+            "ssh://root@h:2222/~/x.git"
+        );
+        assert_eq!(remote_repo(3, "My Web!"), ".mellifer/repos/3-my-web.git");
+        assert_eq!(
+            remote_worktree(3, "web", "mellifer/7-fix"),
+            ".mellifer/worktrees/3-web/mellifer-7-fix"
+        );
+        assert_eq!(RunMode::parse("overflow"), Some(RunMode::Overflow));
+        assert_eq!(RunMode::default(), RunMode::Local);
+        assert_eq!(serde_json::to_string(&RunMode::Box).unwrap(), "\"box\"");
+    }
+
+    #[test]
+    fn round_robin() {
+        let b = |v: &[bool]| {
+            v.iter()
+                .enumerate()
+                .map(|(i, x)| (format!("b{i}"), *x))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pick_round_robin(&b(&[true, true, true]), 1), Some(1));
+        assert_eq!(pick_round_robin(&b(&[true, false, true]), 1), Some(2));
+        assert_eq!(pick_round_robin(&b(&[true, false, false]), 1), Some(0));
+        assert_eq!(pick_round_robin(&b(&[false, false]), 0), None);
+        assert_eq!(pick_round_robin(&b(&[]), 0), None);
+    }
+}
