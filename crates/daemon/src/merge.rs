@@ -312,15 +312,6 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
         None => msg.push_str("\nNo test command set, so no proof was run."),
     }
     msg.push_str(&format!("\nTotal cost {}.", usd(total_cost)));
-    d.db(|s| {
-        s.set_goal_status(
-            goal_id,
-            GoalStatus::Done,
-            pr.as_ref().err().map(String::as_str),
-        )?;
-        s.add_checkin(goal.crew_id, Some(goal_id), Author::Lead, &msg)
-    })?;
-
     // Worker worktrees are done with; their branches stay for the record.
     for t in &tasks {
         if let Some(p) = &t.worktree {
@@ -336,6 +327,15 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
         &["worktree", "remove", "--force", &wt.to_string_lossy()],
     )
     .await;
+
+    d.db(|s| {
+        s.set_goal_status(
+            goal_id,
+            GoalStatus::Done,
+            pr.as_ref().err().map(String::as_str),
+        )?;
+        s.add_checkin(goal.crew_id, Some(goal_id), Author::Lead, &msg)
+    })?;
     Ok(())
 }
 
