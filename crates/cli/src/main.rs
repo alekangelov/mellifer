@@ -233,11 +233,20 @@ fn print_status(st: &StatusResult) {
     }
 }
 
+fn short(s: &str, n: usize) -> String {
+    let s = s.lines().next().unwrap_or("");
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n - 1).collect::<String>() + "…"
+    }
+}
+
 fn print_goal(g: &Goal, runs: &[Run]) {
     println!(
         "  #{} {}  [{}]  {} of {}{}",
         g.id,
-        g.text,
+        short(&g.text, 70),
         g.status,
         usd(g.spent_usd),
         usd(g.budget_usd),

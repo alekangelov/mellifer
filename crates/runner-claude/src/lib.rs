@@ -51,6 +51,8 @@ pub struct RunConfig {
     /// JSON schema text for `--json-schema`; the result carries `structured_output`.
     pub json_schema: Option<String>,
     pub append_system_prompt: Option<String>,
+    /// JSON for `--settings` (e.g. sandbox settings).
+    pub settings: Option<String>,
     /// Append every raw stdout line to this file.
     pub record_to: Option<PathBuf>,
 }
@@ -69,6 +71,7 @@ impl RunConfig {
             model: None,
             json_schema: None,
             append_system_prompt: None,
+            settings: None,
             record_to: None,
         }
     }
@@ -127,6 +130,7 @@ impl RunConfig {
             ("--model", &self.model),
             ("--json-schema", &self.json_schema),
             ("--append-system-prompt", &self.append_system_prompt),
+            ("--settings", &self.settings),
         ] {
             if let Some(v) = v {
                 // `--flag=value` so a value starting with `-` stays a value.

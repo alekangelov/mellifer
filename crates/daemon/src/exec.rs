@@ -26,6 +26,20 @@ fn tools(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+/// `--settings` JSON turning on Claude Code's sandbox (verified on this Mac:
+/// writes outside the working dir fail, network goes through a proxy that
+/// denies unknown hosts, and `dangerouslyDisableSandbox` retries are refused).
+pub fn sandbox_settings(auto_allow_bash: bool) -> String {
+    serde_json::json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": auto_allow_bash,
+            "allowUnsandboxedCommands": false
+        }
+    })
+    .to_string()
+}
+
 /// The `claude` command line for a run.
 pub fn run_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> RunConfig {
     let resuming = run.session_id.is_some();
@@ -35,45 +49,32 @@ pub fn run_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> 
     cfg.model = crew.model.clone();
     match run.kind {
         RunKind::Lead => {
-            // Read-only, and anything not listed is denied, not guessed at.
+            // Read-only: anything not listed is denied, not guessed at. No
+            // `git log`/`git show`: their `--output=<file>` writes files.
             cfg.permission_mode = "dontAsk".into();
             cfg.allowed_tools = tools(&[
                 "Read",
                 "Glob",
                 "Grep",
-                "Bash(git log:*)",
                 "Bash(git ls-files:*)",
-                "Bash(git show:*)",
                 "Bash(git status:*)",
             ]);
             cfg.disallowed_tools =
                 tools(&["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]);
             cfg.json_schema = Some(lead_schema().to_string());
             cfg.append_system_prompt = Some(LEAD_SYSTEM_PROMPT.into());
+            // Sandboxed too, but Bash is not auto-allowed: the list above rules.
+            cfg.settings = Some(sandbox_settings(false));
         }
         RunKind::Worker => {
+            // Workers write and run code, so Bash runs in Claude Code's OS
+            // sandbox: writes only inside the worktree (git commit still
+            // works), no network, and no unsandboxed retry.
             cfg.permission_mode = "auto".into();
-            let mut allowed = tools(&[
-                "Read",
-                "Edit",
-                "Write",
-                "Glob",
-                "Grep",
-                "Bash(git add:*)",
-                "Bash(git commit:*)",
-                "Bash(git status:*)",
-                "Bash(git diff:*)",
-                "Bash(git log:*)",
-            ]);
-            if let Some(t) = crew
-                .test_cmd
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && !t.starts_with('-'))
-            {
-                allowed.push(format!("Bash({t}:*)"));
-            }
-            cfg.allowed_tools = allowed;
+            cfg.settings = Some(sandbox_settings(true));
+            cfg.allowed_tools = tools(&["Read", "Edit", "Write", "Glob", "Grep"]);
+            // A backstop only: the sandbox has no network, so these can't
+            // reach anything even if a worker finds a way around the list.
             cfg.disallowed_tools = tools(&[
                 "Bash(git push:*)",
                 "Bash(gh:*)",
@@ -248,4 +249,113 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
         eprintln!("melliferd: after run {}: {e}", run.id);
     }
     d.wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mellifer_core::{Agent, RunStatus};
+
+    fn run(kind: RunKind) -> Run {
+        Run {
+            id: 1,
+            crew_id: 1,
+            goal_id: Some(1),
+            kind,
+            agent: Agent::Claude,
+            title: "t".into(),
+            prompt: "--do it".into(),
+            status: RunStatus::Queued,
+            session_id: None,
+            worktree: None,
+            branch: None,
+            cost_usd: 0.0,
+            result_text: None,
+            denials: serde_json::json!([]),
+            error: None,
+            attempt: 1,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn crew() -> Crew {
+        Crew {
+            id: 1,
+            name: "web".into(),
+            repo: "/r".into(),
+            test_cmd: Some("python3 -m unittest".into()),
+            checkin_minutes: 240,
+            max_parallel: 3,
+            default_budget_usd: 10.0,
+            model: Some("sonnet".into()),
+            created_at: 0,
+        }
+    }
+
+    fn daemon() -> (tempfile::TempDir, Daemon) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("h");
+        let cfg = crate::Config {
+            socket: home.join("d.sock"),
+            db: home.join("m.db"),
+            home,
+            claude_bin: "claude".into(),
+            gh_bin: "gh".into(),
+            max_live: 1,
+            tick: std::time::Duration::from_secs(1),
+            keep_awake: false,
+        };
+        (dir, Daemon::new(cfg).unwrap())
+    }
+
+    #[test]
+    fn lead_is_read_only_and_sandboxed() {
+        let (_t, d) = daemon();
+        let cfg = run_config(&d, &run(RunKind::Lead), &crew(), std::path::Path::new("/r"));
+        assert_eq!(cfg.permission_mode, "dontAsk");
+        assert!(
+            !cfg.allowed_tools
+                .iter()
+                .any(|t| t.contains("git log") || t.contains("git show"))
+        );
+        assert!(
+            cfg.allowed_tools
+                .iter()
+                .all(|t| !t.contains("Edit") && !t.contains("Write"))
+        );
+        let s: serde_json::Value = serde_json::from_str(cfg.settings.as_deref().unwrap()).unwrap();
+        assert_eq!(s["sandbox"]["enabled"], true);
+        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
+        assert_eq!(cfg.model.as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn worker_is_sandboxed_without_preapproved_commands() {
+        let (_t, d) = daemon();
+        let cfg = run_config(
+            &d,
+            &run(RunKind::Worker),
+            &crew(),
+            std::path::Path::new("/w"),
+        );
+        let s: serde_json::Value = serde_json::from_str(cfg.settings.as_deref().unwrap()).unwrap();
+        assert_eq!(s["sandbox"]["enabled"], true);
+        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], true);
+        assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert!(!cfg.allowed_tools.iter().any(|t| t.starts_with("Bash")));
+        let args = cfg.args();
+        assert_eq!(&args[args.len() - 2..], ["--", "--do it"]);
+    }
+
+    #[test]
+    fn resume_uses_session_and_resume_prompt() {
+        let (_t, d) = daemon();
+        let mut r = run(RunKind::Worker);
+        r.session_id = Some("s1".into());
+        let cfg = run_config(&d, &r, &crew(), std::path::Path::new("/w"));
+        assert_eq!(cfg.resume.as_deref(), Some("s1"));
+        assert_eq!(cfg.prompt, RESUME_PROMPT);
+    }
 }

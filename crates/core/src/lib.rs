@@ -251,6 +251,13 @@ pub fn slug(s: &str, max: usize) -> String {
             out.push('-');
         }
     }
+    // Cut at a word boundary when the text went on past `max`.
+    let cut = s.chars().filter(|c| c.is_ascii_alphanumeric()).count()
+        > out.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    let out = match out.rfind('-') {
+        Some(i) if cut && !out.ends_with('-') && i >= max / 2 => &out[..i],
+        _ => out.as_str(),
+    };
     let out = out.trim_end_matches('-');
     if out.is_empty() {
         "task".into()
@@ -311,5 +318,10 @@ mod tests {
         assert_eq!(run_branch(12, "Fix: login"), "mellifer/12-fix-login");
         assert_eq!(slug("???", 10), "task");
         assert!(slug(&"ab ".repeat(40), 32).len() <= 32);
+        assert_eq!(
+            slug("Add three new helpers to this package, each", 32),
+            "add-three-new-helpers-to-this"
+        );
+        assert_eq!(slug("abcdefghij", 5), "abcde");
     }
 }

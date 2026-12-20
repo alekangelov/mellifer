@@ -135,3 +135,29 @@ verified and the mistakes to avoid. Re-check versions; they move.
   `system/permission_denied` line, then `permission_denials[{tool_name:"Bash", tool_input:{command}}]`
   in the result, and the run still ends `success`. Fixture: `denied.jsonl`.
 - Other new line type: `system/thinking_tokens`.
+
+## Steps 3-5 on this Mac (2026-12-20, sonnet crew)
+
+- Real goal → lead plan (3 tasks) → 3 parallel workers in 3 worktrees → `--no-ff` merges →
+  `python3 -m unittest` (19 tests) passed → pushed to `origin`. $0.82, about 35 s. The PR step
+  needs `gh` (not installed here yet); without it the goal ends `done` with the branch pushed and a note.
+- `melliferd run --detach` + `setsid()`: daemon has ppid 1, its own session, survives SIGHUP.
+- Real pause during the lead: SIGINT → run `stopped` with its session; `mellifer resume` re-ran
+  it with `--resume <same id>` and the goal finished.
+- Push from the **main checkout**, not the goal worktree: a relative `origin` URL resolves
+  against the cwd.
+- **Headless runs inherit user hooks that rewrite commands**: the user's RTK hook turned the
+  lead's `ls; git ls-files` into `rtk ls; git ls-files`, which fell outside the lead's
+  allowlist and was denied. Consider `--setting-sources project,local` for crew runs.
+
+## Run permissions (after the step 3-5 security review)
+
+- Workers: `--permission-mode auto` + `--settings` sandbox `{enabled, autoAllowBashIfSandboxed,
+  allowUnsandboxedCommands:false}`. Verified headless on this Mac: writes outside the cwd fail
+  ("Operation not permitted"), network goes through a proxy that 403s unknown hosts,
+  `dangerouslyDisableSandbox` retries are refused, and `git commit` inside a worktree still works.
+  No Bash commands are pre-approved (a pre-approved test command would run worker-written code).
+- Lead: `dontAsk`, allowlist Read/Glob/Grep/`git ls-files`/`git status` only (`git log`/`git show`
+  accept `--output=<file>`), sandboxed without auto-allow.
+- Open: workers have **no network**, so `npm install` / first `cargo build` fail. Needs a crew
+  setting for allowed domains (check the sandbox network settings keys before adding it).
