@@ -178,10 +178,24 @@ impl TermPane {
         p
     }
 
-    /// The user's login shell (`$SHELL`, else their passwd entry) in `cwd`.
-    pub fn shell(cwd: &Path, size: GridSize) -> anyhow::Result<TermPane> {
+    /// The user's login shell (`$SHELL`, else their passwd entry) in `cwd`,
+    /// which is `repo` or one of its agent worktrees.
+    ///
+    /// An agent wrote the worktree, and the user's prompt or editor may run
+    /// git in it. So the worktree's git pointers are checked first (a
+    /// tampered `.git` or `commondir` could load a config the agent wrote),
+    /// and git started from this shell gets fsmonitor, hooks and the global
+    /// attributes file switched off through `GIT_CONFIG_*`, which outrank
+    /// every config file.
+    pub fn shell(cwd: &Path, repo: Option<&Path>, size: GridSize) -> anyhow::Result<TermPane> {
+        if let Some(repo) = repo {
+            mellifer_worktree::check_linked(repo, cwd)?;
+        }
         let mut cmd = CommandBuilder::new_default_prog();
         cmd.cwd(cwd);
+        for (k, v) in git_hardening_env() {
+            cmd.env(k, v);
+        }
         Self::spawn(cmd, size)
     }
 
@@ -764,6 +778,22 @@ pub fn demo_ansi(
     }
     s += &format!("\r\n{sage}>{reset} ");
     s
+}
+
+/// Git settings passed through the environment to everything the
+/// terminal's shell starts (see [`TermPane::shell`]).
+pub fn git_hardening_env() -> Vec<(String, String)> {
+    let pairs = [
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.attributesFile", "/dev/null"),
+    ];
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), pairs.len().to_string())];
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), (*k).to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), (*v).to_string()));
+    }
+    env
 }
 
 #[cfg(test)]

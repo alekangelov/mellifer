@@ -65,6 +65,8 @@ pub struct SessionView {
     /// Where the Terminal tab's shell starts: the run's worktree, else the
     /// crew's repo. `None` in demo mode.
     pub cwd: Option<std::path::PathBuf>,
+    /// The crew's repository: `cwd` is this repo or one of its worktrees.
+    pub repo: Option<std::path::PathBuf>,
     /// The machine the session runs on (prompt, browser bar).
     pub host: String,
     /// What the session was asked to do (first line of the terminal demo).
@@ -369,6 +371,7 @@ impl Model {
                 history: 6,
                 pr_url: None,
                 cwd: None,
+                repo: None,
                 host: s("gpu-box"),
                 asked: s(
                     "Login redirects loop forever once the session cookie expires. Find the cause, fix it, then run the auth tests and the login smoke test.",

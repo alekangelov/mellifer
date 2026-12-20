@@ -3373,6 +3373,7 @@ dependencies = [
  "mellifer-core",
  "mellifer-protocol",
  "mellifer-ui",
+ "mellifer-worktree",
  "portable-pty",
  "serde",
  "serde_json",

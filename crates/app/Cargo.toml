@@ -23,6 +23,7 @@ gpui_platform = { version = "0.3", features = ["font-kit"] }
 jiff = "0.2"
 mellifer-core = { version = "0.1.0", path = "../core" }
 mellifer-protocol = { version = "0.1.0", path = "../protocol" }
+mellifer-worktree = { version = "0.1.0", path = "../worktree" }
 mellifer-ui = { version = "0.1.0", path = "../ui" }
 portable-pty = "0.9"
 serde = "1.0.230"

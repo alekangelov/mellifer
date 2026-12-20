@@ -330,3 +330,10 @@ verified and the mistakes to avoid. Re-check versions; they move.
   `workspace-write` (the common .git dir is outside the sandbox), so the
   daemon's fallback commit (`worktree::commit_all`) is what lands the work.
   Merge and proof then ran as for claude workers. Lead cost only; codex shows $0.
+- The app's Terminal tab opens the user's own shell in an agent worktree, and
+  a git-aware prompt runs git there on every line. Before spawning it,
+  `worktree::check_linked` refuses a worktree whose `.git` file, admin dir,
+  `commondir` or `config.worktree` an agent changed, and the shell gets
+  `GIT_CONFIG_COUNT/KEY/VALUE` overrides (fsmonitor off, hooks and global
+  attributes to /dev/null), which outrank every config file. An agent still
+  running can change those files later; the overrides are what stay in force.

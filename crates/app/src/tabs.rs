@@ -111,6 +111,7 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                     match &s.cwd {
                         Some(d) => TermPane::shell(
                             d,
+                            s.repo.as_deref(),
                             GridSize {
                                 cols: 100,
                                 rows: 30,

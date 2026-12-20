@@ -15,6 +15,8 @@ pub enum Error {
     Git { args: String, stderr: String },
     #[error("{0} is not inside a git repository")]
     NotARepo(PathBuf),
+    #[error("refusing to use the worktree {0}")]
+    Untrusted(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -280,6 +282,51 @@ fn admin_dir(common: &Path, wt: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Check that `wt` is either the repository `repo` itself or one of its
+/// linked worktrees whose git pointers were not changed by an agent: the
+/// worktree's `.git` must be a plain file naming the admin dir that
+/// `<common>/worktrees/` assigns to `wt`, and that admin dir's `commondir`
+/// must lead back to `repo`'s real common dir. A tampered pointer could
+/// make any git run inside `wt` (a shell prompt, an editor) load a config the
+/// agent wrote. Agents can still edit these files later; this only catches
+/// what is there when the caller is about to start something in `wt`.
+pub fn check_linked(repo: &Path, wt: &Path) -> Result<()> {
+    let bad = |why: &str| Error::Untrusted(format!("{}: {why}", wt.display()));
+    let canon = |p: &Path| std::fs::canonicalize(p).map_err(|e| bad(&e.to_string()));
+    if canon(wt)? == canon(repo)? {
+        return Ok(());
+    }
+    let common = canon(&common_dir(repo)?)?;
+    let admin = admin_dir(&common, wt).ok_or_else(|| bad("not a worktree of this repository"))?;
+    let dot_git = wt.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).map_err(|e| bad(&e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(bad(".git is not a plain file"));
+    }
+    let text = std::fs::read_to_string(&dot_git).map_err(|e| bad(&e.to_string()))?;
+    let named = text
+        .trim_end()
+        .strip_prefix("gitdir: ")
+        .map(|p| wt.join(p))
+        .ok_or_else(|| bad(".git has no gitdir line"))?;
+    if canon(&named)? != canon(&admin)? {
+        return Err(bad(".git points somewhere else"));
+    }
+    let cd = admin.join("commondir");
+    let meta = std::fs::symlink_metadata(&cd).map_err(|e| bad(&e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(bad("commondir is not a plain file"));
+    }
+    let to = std::fs::read_to_string(&cd).map_err(|e| bad(&e.to_string()))?;
+    if canon(&admin.join(to.trim_end()))? != common {
+        return Err(bad("commondir points somewhere else"));
+    }
+    if std::fs::symlink_metadata(admin.join("config.worktree")).is_ok() {
+        return Err(bad("has a config.worktree"));
+    }
+    Ok(())
+}
+
 /// Run git in `dir` and return stdout (for callers that need more than the helpers here).
 pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     git(dir, args)
@@ -400,5 +447,40 @@ mod tests {
         let files = git(&repo, &["ls-tree", "--name-only", "mellifer/t2"]).unwrap();
         assert!(files.lines().any(|f| f == "c.txt"), "{files}");
         assert!(!files.lines().any(|f| f == ".git"), "{files}");
+    }
+
+    #[test]
+    fn check_linked_catches_changed_pointers() {
+        let (d, repo) = temp_repo();
+        let wt = create(&repo, "mellifer/t3", None).unwrap();
+        check_linked(&repo, &repo).unwrap();
+        check_linked(&repo, &wt.path).unwrap();
+        let admin = common_dir(&repo)
+            .unwrap()
+            .join("worktrees")
+            .join(wt.path.file_name().unwrap());
+        let evil = d.path().join("evil");
+        git(d.path(), &["init", "-q", evil.to_str().unwrap()]).unwrap();
+        let evil_git = evil.join(".git");
+
+        let good = std::fs::read_to_string(admin.join("commondir")).unwrap();
+        std::fs::write(admin.join("commondir"), format!("{}\n", evil_git.display())).unwrap();
+        assert!(check_linked(&repo, &wt.path).is_err());
+        std::fs::write(admin.join("commondir"), good).unwrap();
+        check_linked(&repo, &wt.path).unwrap();
+
+        std::fs::write(admin.join("config.worktree"), "[core]\n").unwrap();
+        assert!(check_linked(&repo, &wt.path).is_err());
+        std::fs::remove_file(admin.join("config.worktree")).unwrap();
+
+        std::fs::write(
+            wt.path.join(".git"),
+            format!("gitdir: {}\n", evil_git.display()),
+        )
+        .unwrap();
+        assert!(check_linked(&repo, &wt.path).is_err());
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(check_linked(&repo, &other).is_err());
     }
 }

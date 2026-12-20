@@ -552,6 +552,7 @@ fn session_view(
             history: turns.len(),
             pr_url: None,
             cwd: Some(cv.crew.repo.clone()),
+            repo: Some(cv.crew.repo.clone()),
             host: st.hostname.clone(),
             asked: String::new(),
             turns,
@@ -618,6 +619,7 @@ fn session_view(
                         .filter(|p| p.exists())
                         .unwrap_or_else(|| cv.crew.repo.clone()),
                 ),
+                repo: Some(cv.crew.repo.clone()),
                 host: st.hostname.clone(),
                 asked,
                 turns,
