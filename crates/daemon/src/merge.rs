@@ -1,7 +1,7 @@
 //! Finish a goal: merge its task branches into one goal branch, run the
 //! crew's test command as proof, push, and open a PR with the user's own `gh`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -60,13 +60,13 @@ const TEST_SANDBOX: &str = r#"(version 1)
   (subpath (string-append (param "HOME") "/.azure"))
   (subpath (string-append (param "HOME") "/.kube"))
   (subpath (string-append (param "HOME") "/.docker"))
-  (subpath (string-append (param "HOME") "/.config/gh"))
-  (subpath (string-append (param "HOME") "/.config/gcloud"))
+  (subpath (string-append (param "HOME") "/.config"))
   (subpath (string-append (param "HOME") "/.mellifer"))
   (subpath (string-append (param "HOME") "/.claude"))
   (subpath (string-append (param "HOME") "/.codex"))
   (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (subpath (string-append (param "HOME") "/Library/Application Support/Claude"))
+  (subpath (string-append (param "HOME") "/Library/Application Support"))
+  (literal (string-append (param "HOME") "/.gitconfig"))
   (literal (string-append (param "HOME") "/.claude.json"))
   (literal (string-append (param "HOME") "/.netrc"))
   (literal (string-append (param "HOME") "/.npmrc"))
@@ -76,16 +76,105 @@ const TEST_SANDBOX: &str = r#"(version 1)
   (literal (string-append (param "HOME") "/.cargo/credentials.toml")))
 "#;
 
+/// The base profile plus `n` extra denied paths, passed as DENY0.. params.
+fn profile_with(n: usize) -> String {
+    let mut p = TEST_SANDBOX.to_string();
+    for i in 0..n {
+        p.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"DENY{i}\")))\n"
+        ));
+    }
+    p
+}
+
+/// Hide things that look like credentials before test output is published
+/// in a PR body.
+pub fn redact(text: &str) -> String {
+    const PREFIXES: [&str; 14] = [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "sk-ant-",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "ASIA",
+        "glpat-",
+        "npm_",
+    ];
+    let tokenish = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::with_capacity(text.len());
+    let mut in_key = false;
+    for line in text.split_inclusive('\n') {
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = true;
+        }
+        if in_key {
+            if line.contains("-----END") {
+                in_key = false;
+                out.push_str("[redacted private key]\n");
+            }
+            continue;
+        }
+        let mut rest = line;
+        'scan: while !rest.is_empty() {
+            // user:password@ in URLs
+            if let Some(i) = rest.find("://") {
+                let after = &rest[i + 3..];
+                let end = after
+                    .find(|c: char| c == '/' || c.is_whitespace())
+                    .unwrap_or(after.len());
+                if let Some(at) = after[..end].rfind('@') {
+                    out.push_str(&rest[..i + 3]);
+                    out.push_str("[redacted]@");
+                    rest = &after[at + 1..];
+                    continue 'scan;
+                }
+            }
+            for (i, _) in rest.char_indices() {
+                let boundary = i == 0 || !tokenish(rest[..i].chars().next_back().unwrap());
+                if !boundary {
+                    continue;
+                }
+                for pre in PREFIXES {
+                    if rest[i..].starts_with(pre) {
+                        let tail = &rest[i + pre.len()..];
+                        let n = tail.find(|c: char| !tokenish(c)).unwrap_or(tail.len());
+                        if n >= 12 {
+                            out.push_str(&rest[..i]);
+                            out.push_str(pre);
+                            out.push_str("[redacted]");
+                            rest = &tail[n..];
+                            continue 'scan;
+                        }
+                    }
+                }
+            }
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
 /// The crew's test command runs code the agents wrote, so it gets the same
 /// limits as a worker: sandboxed, no network, writes confined to the goal
 /// worktree, and a scrubbed environment.
-pub fn test_command(wt: &Path, cmd: &str) -> tokio::process::Command {
-    test_command_with_env(wt, cmd, |k| std::env::var_os(k), None)
+///
+/// `deny` adds paths it may not read or write at all: the repository's git
+/// config (remote URLs can carry tokens) and the daemon's home.
+pub fn test_command(wt: &Path, cmd: &str, deny: &[PathBuf]) -> tokio::process::Command {
+    test_command_with_env(wt, cmd, deny, |k| std::env::var_os(k), None)
 }
 
 fn test_command_with_env(
     wt: &Path,
     cmd: &str,
+    deny: &[PathBuf],
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     home: Option<&Path>,
 ) -> tokio::process::Command {
@@ -111,8 +200,12 @@ fn test_command_with_env(
         .arg("-D")
         .arg(format!("HOME={}", home.display()))
         .arg("-p")
-        .arg(TEST_SANDBOX)
-        .arg("/bin/sh")
+        .arg(profile_with(deny.len()));
+    for (i, p) in deny.iter().enumerate() {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        c.arg("-D").arg(format!("DENY{i}={}", p.display()));
+    }
+    c.arg("/bin/sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(&wt)
@@ -345,19 +438,21 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
     )?;
 
     let wt_path = mellifer_worktree::default_root(&crew.repo).join(branch.replace('/', "-"));
-    let wt = if wt_path.is_dir() {
-        wt_path.clone()
-    } else {
-        match mellifer_worktree::create_at(&crew.repo, &branch, None, &wt_path) {
-            Ok(w) => w.path,
-            Err(e) => {
-                return fail(d, &goal, &format!("could not make the goal worktree: {e}")).await;
-            }
+    // Always build the goal worktree fresh. A leftover one may have had
+    // agent-written tests run in it, which could have rewritten its git
+    // pointers; never run git inside it again. Its branch never got pushed
+    // (that happens only after a clean run), so start that over too.
+    if std::fs::symlink_metadata(&wt_path).is_ok() {
+        let _ = std::fs::remove_dir_all(&wt_path).or_else(|_| std::fs::remove_file(&wt_path));
+        git(&crew.repo, &["worktree", "prune"]).await;
+        git(&crew.repo, &["branch", "-D", &branch]).await;
+    }
+    let wt = match mellifer_worktree::create_at(&crew.repo, &branch, None, &wt_path) {
+        Ok(w) => w.path,
+        Err(e) => {
+            return fail(d, &goal, &format!("could not make the goal worktree: {e}")).await;
         }
     };
-    if let Err(e) = mellifer_worktree::verify_linked(&wt, &crew.repo) {
-        return fail(d, &goal, &e.to_string()).await;
-    }
     let base = git_wt(&wt, &["rev-parse", "HEAD"])
         .await
         .out
@@ -387,25 +482,31 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
                 Author::Crew,
                 &format!("Running `{cmd}` on the merged branch…"),
             )?;
-            Some(
-                run_cmd(
-                    test_command(&wt, cmd),
+            Some({
+                let mut deny = vec![d.inner.cfg.home.clone()];
+                if let Ok(common) = mellifer_worktree::common_dir(&crew.repo) {
+                    deny.push(common.join("config"));
+                }
+                let mut out = run_cmd(
+                    test_command(&wt, cmd, &deny),
                     Path::new("sandbox-exec"),
                     TEST_TIMEOUT,
                 )
-                .await,
-            )
+                .await;
+                out.out = redact(&out.out);
+                out
+            })
         }
         None => None,
     };
-    // The tests ran agent-written code in this worktree; check it before
-    // running git there again.
-    if let Err(e) = mellifer_worktree::verify_linked(&wt, &crew.repo) {
-        return fail(d, &goal, &e.to_string()).await;
-    }
-    let diff_stat = git_wt(&wt, &["diff", "--stat", &format!("{base}..HEAD")])
-        .await
-        .out;
+    // The tests ran agent-written code in the goal worktree, so git is not run
+    // inside it from here on; the main checkout knows the branch.
+    let diff_stat = git(
+        &crew.repo,
+        &["diff", "--stat", &format!("{base}..{branch}")],
+    )
+    .await
+    .out;
     let lead_cost: f64 = runs
         .iter()
         .filter(|r| r.kind == RunKind::Lead)
@@ -534,7 +635,7 @@ mod tests {
 
     async fn sandboxed(wt: &Path, cmd: &str) -> Cmd {
         run_cmd(
-            test_command(wt, cmd),
+            test_command(wt, cmd, &[]),
             Path::new("sandbox-exec"),
             Duration::from_secs(30),
         )
@@ -580,6 +681,7 @@ mod tests {
         let c = test_command_with_env(
             &wt,
             "cat \"$1\"/notes.txt; cat \"$1\"/.ssh/id_ed25519",
+            &[],
             |k| std::env::var_os(k),
             Some(&home),
         );
@@ -602,6 +704,7 @@ mod tests {
         let c = test_command_with_env(
             &std::env::temp_dir(),
             "echo \"[$ANTHROPIC_API_KEY$GH_TOKEN]\" \"$PATH\" \"$CI\"",
+            &[],
             fake,
             None,
         );
@@ -691,5 +794,42 @@ mod tests {
     fn tails() {
         assert_eq!(tail("a\nb\nc\n", 2), "b\nc");
         assert_eq!(tail("a", 5), "a");
+    }
+
+    #[tokio::test]
+    async fn extra_denied_paths_are_hidden() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/sbx-deny")
+            .join(std::process::id().to_string());
+        let wt = base.join("wt");
+        let state = base.join("state");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("db"), "SECRET").unwrap();
+        let c = test_command(
+            &wt,
+            &format!("cat '{}'/db", state.display()),
+            std::slice::from_ref(&state),
+        );
+        let out = run_cmd(c, Path::new("sandbox-exec"), Duration::from_secs(30)).await;
+        assert!(!out.out.contains("SECRET"), "{}", out.out);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redacts_credentials() {
+        let tok = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0");
+        let input = format!(
+            "ok {tok} done\nurl https://user:pw123@github.com/x.git\nkey sk-ant-api03-ABCDEFGHIJKLMNOP\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\nplain line ghp_short\n"
+        );
+        let out = redact(&input);
+        assert!(!out.contains(&tok), "{out}");
+        assert!(out.contains("ok ghp_[redacted] done"), "{out}");
+        assert!(out.contains("https://[redacted]@github.com/x.git"), "{out}");
+        assert!(!out.contains("pw123"), "{out}");
+        assert!(!out.contains("ABCDEFGHIJKLMNOP"), "{out}");
+        assert!(out.contains("[redacted private key]"), "{out}");
+        assert!(!out.contains("\nabc\n"), "{out}");
+        assert!(out.contains("plain line ghp_short"), "{out}");
     }
 }

@@ -158,6 +158,15 @@ impl Stopper {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// SIGINT the whole process group the run started (it is spawned as a
+    /// group leader). Use after the run ended to stop anything it left behind.
+    pub fn stop_group(&self) -> Result<()> {
+        match nix::sys::signal::killpg(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
+            Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// How a run ended.

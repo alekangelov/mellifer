@@ -15,8 +15,6 @@ pub enum Error {
     Git { args: String, stderr: String },
     #[error("{0} is not inside a git repository")]
     NotARepo(PathBuf),
-    #[error("{0}: .git does not point into the repository's worktrees; refusing to run git there")]
-    Tampered(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -182,62 +180,104 @@ impl Worktree {
     }
 }
 
-/// Agents can write anywhere in their worktree, including the `.git` file
-/// that tells git where the worktree's metadata lives. Pointing it at a
-/// crafted git dir would make our own git calls load the agent's config
-/// (fsmonitor, filters, pager…) and run its commands. Before running git in
-/// a worktree, check that `.git` is a plain file pointing into the main
-/// repository's `worktrees/` directory.
-pub fn verify_linked(wt: &Path, repo: &Path) -> Result<()> {
-    let bad = || Error::Tampered(wt.to_path_buf());
-    let dotgit = wt.join(".git");
-    let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| bad())?;
-    if !meta.file_type().is_file() {
-        return Err(bad());
-    }
-    let text = std::fs::read_to_string(&dotgit).map_err(|_| bad())?;
-    let target = text
-        .trim_end()
-        .strip_prefix("gitdir: ")
-        .filter(|t| !t.contains('\n'))
-        .ok_or_else(bad)?;
-    let target = std::fs::canonicalize(wt.join(target)).map_err(|_| bad())?;
-    let common = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let common = std::fs::canonicalize(common.trim()).map_err(|_| bad())?;
-    if target.parent() != Some(common.join("worktrees").as_path()) {
-        return Err(bad());
-    }
-    Ok(())
-}
-
-/// Git options for commands run in a worktree agents have written to: no
-/// hooks and no fsmonitor, whatever the repository's config says.
-pub const HARDENED: [&str; 4] = [
+/// Git options for commands run where agents have written files: no hooks,
+/// no fsmonitor, no extra attributes file, whatever config says.
+pub const HARDENED: [&str; 6] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
 ];
 
-/// Stage and commit everything in `dir`. Returns false when there was
-/// nothing to commit.
-pub fn commit_all(dir: &Path, message: &str) -> Result<bool> {
-    let h = |args: &[&str]| -> Vec<String> {
-        HARDENED.iter().chain(args).map(|s| s.to_string()).collect()
+/// The repository's shared git dir (`.git` of the main checkout).
+pub fn common_dir(repo: &Path) -> Result<PathBuf> {
+    let c = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(PathBuf::from(c.trim()))
+}
+
+/// Commit everything in the worktree `wt` onto `branch`, without trusting
+/// anything the agent could have changed in it.
+///
+/// Agents can rewrite a linked worktree's `.git` file and most of its admin
+/// dir (`<common>/worktrees/<name>/`, which stays writable so they can
+/// commit), including `commondir`. Git follows those even when GIT_DIR and
+/// GIT_COMMON_DIR are set (ref updates still went through a tampered
+/// `commondir`), so a crafted pointer could make our git load the agent's
+/// config and run its commands. Instead this uses the main repository's git
+/// dir only, a private index, and plumbing: read-tree, add, write-tree,
+/// commit-tree, update-ref. Returns false when there was nothing to commit.
+pub fn commit_all(repo: &Path, wt: &Path, branch: &str, message: &str) -> Result<bool> {
+    let common = common_dir(repo)?;
+    // Build the index next to the worktree's own, under a fresh name, so it
+    // can be renamed over it at the end (a rename replaces a planted
+    // symlink instead of writing through it).
+    let admin = admin_dir(&common, wt);
+    let index = match &admin {
+        Some(a) => tempfile::NamedTempFile::new_in(a)?,
+        None => tempfile::NamedTempFile::new()?,
     };
-    let run = |args: Vec<String>| {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        git(dir, &a)
+    let run = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .args(HARDENED)
+            .args(args)
+            .current_dir(wt)
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_DIR", &common)
+            .env("GIT_WORK_TREE", wt)
+            .env("GIT_INDEX_FILE", index.path())
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::Git {
+                args: args.join(" "),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     };
-    if run(h(&["status", "--porcelain"]))?.is_empty() {
+    let r = format!("refs/heads/{branch}");
+    let old = run(&["rev-parse", "--verify", &format!("{r}^{{commit}}")])?;
+    run(&["read-tree", &old])?;
+    run(&["add", "-A", "--", "."])?;
+    let tree = run(&["write-tree"])?;
+    if tree == run(&["rev-parse", &format!("{old}^{{tree}}")])? {
         return Ok(false);
     }
-    run(h(&["add", "-A"]))?;
-    run(h(&["commit", "-q", "--no-verify", "-m", message]))?;
+    let new = run(&["commit-tree", &tree, "-p", &old, "-m", message])?;
+    run(&["update-ref", &r, &new, &old])?;
+    if let Some(a) = admin {
+        // Keep the worktree's view in step with its branch.
+        let _ = index.persist(a.join("index"));
+    }
     Ok(true)
+}
+
+/// The admin dir of the linked worktree `wt`: the entry under
+/// `<common>/worktrees/` whose `gitdir` file names it. That file is the
+/// one the agent sandbox protects, unlike the worktree's `.git`.
+fn admin_dir(common: &Path, wt: &Path) -> Option<PathBuf> {
+    let wt = std::fs::canonicalize(wt).ok()?;
+    for entry in std::fs::read_dir(common.join("worktrees")).ok()?.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+            continue;
+        };
+        let named = PathBuf::from(text.trim_end());
+        if named
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .as_deref()
+            == Some(&wt)
+        {
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            return meta.file_type().is_dir().then(|| entry.path());
+        }
+    }
+    None
 }
 
 /// Run git in `dir` and return stdout (for callers that need more than the helpers here).
@@ -305,9 +345,8 @@ mod tests {
         assert_eq!(all[1].branch.as_deref(), Some("mellifer/1-fix"));
 
         std::fs::write(wt.path.join("c.txt"), "y").unwrap();
-        verify_linked(&wt.path, &repo).unwrap();
-        assert!(commit_all(&wt.path, "add c").unwrap());
-        assert!(!commit_all(&wt.path, "nothing").unwrap());
+        assert!(commit_all(&repo, &wt.path, &wt.branch, "add c").unwrap());
+        assert!(!commit_all(&repo, &wt.path, &wt.branch, "nothing").unwrap());
         assert_eq!(wt.commits_since("main").unwrap().len(), 2);
 
         wt.remove(false).unwrap();
@@ -326,26 +365,40 @@ mod tests {
     }
 
     #[test]
-    fn tampered_gitfile_is_refused() {
-        let (_d, repo) = temp_repo();
+    fn commit_ignores_tampered_pointers() {
+        let (d, repo) = temp_repo();
         let wt = create(&repo, "mellifer/t2", None).unwrap();
-        verify_linked(&wt.path, &repo).unwrap();
-        // Point .git at a git dir the agent controls.
-        let evil = wt.path.join("evil");
-        std::fs::create_dir(&evil).unwrap();
+        // A crafted git dir whose config would run a command.
+        let evil = d.path().join("evil");
+        git(d.path(), &["init", "-q", evil.to_str().unwrap()]).unwrap();
+        let marker = d.path().join("pwned");
+        let evil_git = evil.join(".git");
         std::fs::write(
-            wt.path.join(".git"),
-            format!("gitdir: {}\n", evil.display()),
+            evil_git.join("config"),
+            format!("[core]\n\tfsmonitor = touch {}\n", marker.display()),
         )
         .unwrap();
-        assert!(matches!(
-            verify_linked(&wt.path, &repo),
-            Err(Error::Tampered(_))
-        ));
-        std::fs::remove_file(wt.path.join(".git")).unwrap();
-        assert!(matches!(
-            verify_linked(&wt.path, &repo),
-            Err(Error::Tampered(_))
-        ));
+        // Point the .git file and the admin dir's commondir at it.
+        let admin = common_dir(&repo)
+            .unwrap()
+            .join("worktrees")
+            .join(wt.path.file_name().unwrap());
+        std::fs::write(
+            wt.path.join(".git"),
+            format!("gitdir: {}\n", evil_git.display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), format!("{}\n", evil_git.display())).unwrap();
+
+        std::fs::write(wt.path.join("c.txt"), "c").unwrap();
+        assert!(commit_all(&repo, &wt.path, &wt.branch, "add c").unwrap());
+        assert!(!marker.exists(), "the crafted config ran");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "mellifer/t2"]).unwrap(),
+            "add c"
+        );
+        let files = git(&repo, &["ls-tree", "--name-only", "mellifer/t2"]).unwrap();
+        assert!(files.lines().any(|f| f == "c.txt"), "{files}");
+        assert!(!files.lines().any(|f| f == ".git"), "{files}");
     }
 }

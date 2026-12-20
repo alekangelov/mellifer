@@ -229,3 +229,19 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - The proof sandbox also denies reads of credential stores under the real home (from getpwuid, not
   `$HOME`): ~/.ssh, ~/.gnupg, ~/.aws, ~/.config/gh, ~/.mellifer, ~/.claude, ~/.codex, Keychains,
   .netrc, .npmrc, .pypirc, .git-credentials, cargo credentials. Test output goes into the PR body.
+- Third review: checking `.git` was not enough. A worktree's admin dir
+  (`<common>/worktrees/<name>/`) must stay writable for agents to commit, and agents can rewrite
+  its `commondir` file. Probe showed git follows a tampered `commondir` for ref updates even with
+  GIT_DIR and GIT_COMMON_DIR set. So the daemon never runs porcelain git inside an agent worktree:
+  - the worker commit fallback uses plumbing on the main repo's git dir (GIT_DIR=<common>, a
+    private GIT_INDEX_FILE, read-tree/add/write-tree/commit-tree/update-ref with an expected old
+    value), then renames the fresh index over the worktree's;
+  - the merge step always deletes any leftover goal worktree and creates it fresh, runs git there
+    only before the tests, and takes `diff --stat` from the main checkout afterwards;
+  - after a run, its whole process group gets SIGINT so nothing left behind keeps writing.
+  The agent sandbox blocks writes to `.git/config`, `.git/hooks` and the admin dir's `gitdir`
+  (checked with a live haiku run), so the shared config stays trusted.
+- The proof sandbox now also denies ~/.config, ~/.gitconfig, ~/Library/Application Support, the
+  daemon's home and the repo's `.git/config` (extra paths go in as `-D DENYn=` params, never spliced
+  into the profile text), and test output is redacted (GitHub/Anthropic/OpenAI/AWS/Slack/GitLab/npm
+  token shapes, URL userinfo, private key blocks) before it reaches the PR body.

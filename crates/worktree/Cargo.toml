@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+tempfile = "3"
 thiserror = "2.0.21"
 
 [dev-dependencies]

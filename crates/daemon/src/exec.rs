@@ -172,10 +172,14 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
             d.db(|s| s.append_event(run.id, &raw))?;
         }
     }
+    let group = proc.stopper();
     let out = proc
         .wait()
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?;
+    // Anything the agent left running in its process group must not keep
+    // changing the worktree while we read it.
+    let _ = group.stop_group();
 
     let aborted = out
         .result
@@ -195,8 +199,10 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
             "mellifer: uncommitted work from run #{} ({})",
             run.id, run.title
         );
-        let committed = mellifer_worktree::verify_linked(&cwd, &crew.repo)
-            .and_then(|_| mellifer_worktree::commit_all(&cwd, &msg));
+        let committed = match branch.as_deref() {
+            Some(b) => mellifer_worktree::commit_all(&crew.repo, &cwd, b, &msg),
+            None => Ok(false),
+        };
         if let Err(e) = committed {
             status = RunStatus::Failed;
             return Ok((
