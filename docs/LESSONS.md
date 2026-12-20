@@ -189,3 +189,18 @@ verified and the mistakes to avoid. Re-check versions; they move.
   sent as `/goal …`; on a run it is a note. `--demo` shows the prototype's sample screen.
 - Checked: a goal typed into the app's composer ran end to end (lead → 1 worker → merge → tests
   pass, $0.26) and the worker's tool calls showed live in its session.
+
+## Step 7 on this Mac (2026-12-20)
+
+- `/crew` plugin: `plugin-claude/` (`.claude-plugin/plugin.json`, `commands/crew.md`, icon) plus the
+  root `.claude-plugin/marketplace.json`; both pass `claude plugin validate`. The command only may
+  run `mellifer goal|status|chat` and passes the goal as one single-quoted argument.
+  `mellifer goal` with no `--crew` uses the crew whose repo is the current git toplevel and adds
+  one named after the repo on first use; it also parses trailing `done when:` / `budget:` itself.
+  Checked headless: `claude -p --plugin-dir plugin-claude -- "/mellifer:crew … done when: … budget: $0.60"`
+  (haiku, $0.006, no denials) created goal #4, which the crew finished ($0.25).
+- Keep-awake: `caffeinate -s -w <melliferd pid>` only prevents system sleep on AC power, which is
+  the rule we want. Seen in `pmset -g assertions` while a run was live; gone once runs ended.
+- Codex runner: not done. `codex` is not installed here and needs the user's own sign-in, so
+  `codex app-server` could not be driven or recorded. Generate the exact protocol types with the
+  installed binary (`codex app-server generate-json-schema`) before writing `runner-codex`.

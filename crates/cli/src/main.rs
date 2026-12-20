@@ -29,10 +29,12 @@ struct Cli {
 enum Cmd {
     /// Give a crew a goal.
     Goal {
-        /// What to do.
+        /// What to do. May end with "done when: ..." and "budget: $N".
         text: String,
+        /// Crew to give it to (default: the crew for the current repo,
+        /// added on first use).
         #[arg(long, short)]
-        crew: String,
+        crew: Option<String>,
         /// How the crew knows it's finished.
         #[arg(long)]
         done_when: Option<String>,
@@ -347,6 +349,63 @@ fn main() {
     }
 }
 
+/// The crew whose repo is the git repo around the current directory. Adds
+/// one named after the repo if there is none yet.
+fn crew_for_cwd(c: &mut Client) -> Res<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .stderr(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err("not in a git repo: pass --crew <name>".into());
+    }
+    let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let top = std::fs::canonicalize(&top).unwrap_or(top);
+    let crews: Vec<Crew> = c.call(method::CREW_LIST, ())?;
+    if let Some(found) = crews
+        .iter()
+        .find(|k| std::fs::canonicalize(&k.repo).unwrap_or_else(|_| k.repo.clone()) == top)
+    {
+        return Ok(found.name.clone());
+    }
+    let base = mellifer_core::slug(
+        &top.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "crew".into()),
+        32,
+    );
+    let base = if base.is_empty() {
+        "crew".to_string()
+    } else {
+        base
+    };
+    let mut name = base.clone();
+    let mut n = 2;
+    while crews.iter().any(|k| k.name == name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    let added: Crew = c.call(
+        method::CREW_ADD,
+        CrewAddParams {
+            name,
+            repo: top,
+            test_cmd: None,
+            checkin_minutes: None,
+            max_parallel: None,
+            default_budget_usd: None,
+            model: None,
+        },
+    )?;
+    eprintln!(
+        "Added crew {} for {} (set a test command: mellifer crew set {} --test '<cmd>').",
+        added.name,
+        added.repo.display(),
+        added.name
+    );
+    Ok(added.name)
+}
+
 fn run(cli: Cli) -> Res<()> {
     match cli.cmd {
         Cmd::Goal {
@@ -355,7 +414,22 @@ fn run(cli: Cli) -> Res<()> {
             done_when,
             budget,
         } => {
-            let g: Goal = client()?.call(
+            let mut c = client()?;
+            let crew = match crew {
+                Some(c) => c,
+                None => crew_for_cwd(&mut c)?,
+            };
+            // Accept the chat form ("... done when: X budget: $N") in one string.
+            let (text, done_when, budget) =
+                match mellifer_core::command::parse_chat(&format!("/goal {text}")) {
+                    mellifer_core::command::ChatCommand::Goal {
+                        text: t,
+                        done_when: d,
+                        budget_usd: b,
+                    } => (t, done_when.or(d), budget.or(b)),
+                    _ => (text, done_when, budget),
+                };
+            let g: Goal = c.call(
                 method::GOAL_CREATE,
                 GoalCreateParams {
                     crew: crew.clone(),

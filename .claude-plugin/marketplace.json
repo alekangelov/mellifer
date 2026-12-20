@@ -1,0 +1,13 @@
+{
+  "name": "mellifer",
+  "owner": { "name": "Mellifer contributors" },
+  "description": "Mellifer: crews of coding agents on your Mac.",
+  "plugins": [
+    {
+      "name": "mellifer",
+      "source": "./plugin-claude",
+      "description": "Give this repo's Mellifer crew a goal with /crew.",
+      "version": "0.1.0"
+    }
+  ]
+}

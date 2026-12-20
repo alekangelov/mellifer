@@ -1,0 +1,10 @@
+{
+  "name": "mellifer",
+  "version": "0.1.0",
+  "description": "Hand a goal to a Mellifer crew on this Mac: a lead plans it, workers run in their own git worktrees, and you get a branch or PR back.",
+  "author": { "name": "Mellifer contributors" },
+  "homepage": "https://github.com/alekangelov/mellifer",
+  "repository": "https://github.com/alekangelov/mellifer",
+  "license": "MIT",
+  "keywords": ["crew", "agents", "worktrees", "goals"]
+}
