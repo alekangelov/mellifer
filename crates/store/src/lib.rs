@@ -124,7 +124,45 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE runs ADD COLUMN box_name TEXT;
     ALTER TABLE runs ADD COLUMN remote_pid INTEGER;
     "#,
+    // 4: boxes rented on the user's Hetzner account; a crew-less audit trail
+    r#"
+    ALTER TABLE boxes ADD COLUMN hetzner_id INTEGER;
+    ALTER TABLE boxes ADD COLUMN provision_state TEXT;
+    CREATE TABLE audit (
+        id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL,
+        text TEXT NOT NULL
+    );
+    "#,
 ];
+
+/// Where a rented box is in its setup (`boxes.provision_state`).
+pub mod provision {
+    /// Hetzner is creating and booting the server.
+    pub const RENTING: &str = "renting";
+    /// The server runs; cloud-init is installing git, claude and codex.
+    pub const INSTALLING: &str = "installing";
+    /// Cloud-init finished; the box is an ordinary ssh box.
+    pub const READY: &str = "ready";
+    /// Renting or installing failed (the box may still cost money).
+    pub const FAILED: &str = "failed";
+}
+
+/// How a rented box came to be: its Hetzner server and setup state.
+/// Boxes added with `box add` have neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoxRental {
+    pub hetzner_id: Option<i64>,
+    pub provision: Option<String>,
+}
+
+/// One line of the crew-less audit trail (box rent/release).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLine {
+    pub id: Id,
+    pub at: i64,
+    pub text: String,
+}
 
 /// Fields for a new crew.
 #[derive(Debug, Clone)]
@@ -812,6 +850,66 @@ impl Store {
         self.box_named(name)
     }
 
+    /// Add a box Mellifer just rented: its Hetzner server id, setup `installing`.
+    pub fn add_rented_box(
+        &self,
+        name: &str,
+        destination: &str,
+        hetzner_id: i64,
+    ) -> Result<BoxHost> {
+        let b = self.add_box(name, destination)?;
+        self.conn.execute(
+            "UPDATE boxes SET hetzner_id=?2, provision_state=?3 WHERE name=?1",
+            params![name, hetzner_id, provision::INSTALLING],
+        )?;
+        Ok(b)
+    }
+
+    /// A box's Hetzner server and setup state (both `None` for added boxes).
+    pub fn box_rental(&self, name: &str) -> Result<BoxRental> {
+        self.conn
+            .query_row(
+                "SELECT hetzner_id, provision_state FROM boxes WHERE name=?1",
+                [name],
+                |r| {
+                    Ok(BoxRental {
+                        hetzner_id: r.get(0)?,
+                        provision: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("box {name:?}")))
+    }
+
+    /// Every box's rental, by name.
+    pub fn box_rentals(&self) -> Result<std::collections::BTreeMap<String, BoxRental>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name, hetzner_id, provision_state FROM boxes")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                BoxRental {
+                    hetzner_id: r.get(1)?,
+                    provision: r.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_box_provision(&self, name: &str, state: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE boxes SET provision_state=?2 WHERE name=?1",
+            params![name, state],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("box {name:?}")));
+        }
+        Ok(())
+    }
+
     /// Remove a box and take it off every crew's list.
     pub fn remove_box(&self, name: &str) -> Result<()> {
         let n = self
@@ -828,6 +926,39 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    // ---- audit ----
+
+    /// Add a line to the crew-less audit trail (renting and releasing boxes).
+    pub fn add_audit(&self, text: &str) -> Result<AuditLine> {
+        let at = now();
+        self.conn.execute(
+            "INSERT INTO audit (at, text) VALUES (?1, ?2)",
+            params![at, text],
+        )?;
+        Ok(AuditLine {
+            id: self.conn.last_insert_rowid(),
+            at,
+            text: text.to_string(),
+        })
+    }
+
+    /// The last `limit` audit lines, oldest first.
+    pub fn audit(&self, limit: u32) -> Result<Vec<AuditLine>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, at, text FROM audit ORDER BY id DESC LIMIT ?1")?;
+        let rows = st.query_map([limit], |r| {
+            Ok(AuditLine {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                text: r.get(2)?,
+            })
+        })?;
+        let mut v: Vec<AuditLine> = rows.collect::<rusqlite::Result<_>>()?;
+        v.reverse();
+        Ok(v)
     }
 
     // ---- events ----
@@ -1033,6 +1164,33 @@ mod tests {
         s.remove_box("hz1").unwrap();
         assert_eq!(s.crew_boxes(crew.id).unwrap().0, vec!["hz2".to_string()]);
         assert!(matches!(s.remove_box("hz1"), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn rented_boxes_and_audit() {
+        let s = Store::open_in_memory().unwrap();
+        s.add_box("home", "me@desk").unwrap();
+        s.add_rented_box("pine", "mellifer@203.0.113.7", 4242)
+            .unwrap();
+        assert_eq!(s.box_rental("home").unwrap(), BoxRental::default());
+        let r = s.box_rental("pine").unwrap();
+        assert_eq!(r.hetzner_id, Some(4242));
+        assert_eq!(r.provision.as_deref(), Some(provision::INSTALLING));
+        s.set_box_provision("pine", provision::READY).unwrap();
+        let all = s.box_rentals().unwrap();
+        assert_eq!(all["pine"].provision.as_deref(), Some("ready"));
+        assert_eq!(all["home"].hetzner_id, None);
+        assert!(matches!(
+            s.set_box_provision("nope", "ready"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(s.add_rented_box("pine", "mellifer@203.0.113.8", 1).is_err());
+        s.add_audit("rented a").unwrap();
+        s.add_audit("released a").unwrap();
+        let a = s.audit(10).unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].text, "rented a");
+        assert_eq!(s.audit(1).unwrap()[0].text, "released a");
     }
 
     #[test]

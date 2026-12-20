@@ -128,6 +128,9 @@ pub mod method {
     pub const BOX_FORWARD: &str = "box.forward";
     pub const BOX_UNFORWARD: &str = "box.unforward";
     pub const BOX_FORWARDS: &str = "box.forwards";
+    pub const BOX_PRICES: &str = "box.prices";
+    pub const BOX_RENT: &str = "box.rent";
+    pub const BOX_RELEASE: &str = "box.release";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -325,9 +328,23 @@ pub struct BoxView {
     pub running: u32,
     #[serde(default)]
     pub forwards: Vec<ForwardView>,
+    /// The Hetzner server id, for a box Mellifer rented.
+    #[serde(default)]
+    pub hetzner_id: Option<i64>,
+    /// A rented box's setup: `renting`, `installing`, `ready` or `failed`.
+    /// `None` for boxes added with `box.add`.
+    #[serde(default)]
+    pub provision: Option<String>,
 }
 
 impl BoxView {
+    /// Set the rental fields.
+    pub fn with_rental(mut self, hetzner_id: Option<i64>, provision: Option<String>) -> Self {
+        self.hetzner_id = hetzner_id;
+        self.provision = provision;
+        self
+    }
+
     pub fn from_host(b: BoxHost, running: u32, forwards: Vec<ForwardView>) -> Self {
         let health = match &b.check {
             None => BoxHealth::Unknown,
@@ -343,8 +360,47 @@ impl BoxView {
             check: b.check,
             running,
             forwards,
+            hetzner_id: None,
+            provision: None,
         }
     }
+}
+
+/// One server type in one location that `box.rent` can rent, with its price.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxOffer {
+    pub server_type: String,
+    pub description: String,
+    pub cores: f64,
+    pub memory_gb: f64,
+    pub disk_gb: f64,
+    pub location: String,
+    /// Hetzner's monthly list price without VAT, in euros.
+    pub hetzner_net_eur: f64,
+    /// What Hetzner bills the user's own account per month, VAT included.
+    /// `box.rent` must be sent this exact figure as `confirm_price_eur`.
+    pub price_eur: f64,
+}
+
+/// `box.rent`: rent a server on the user's own Hetzner account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxRentParams {
+    pub name: String,
+    pub server_type: String,
+    pub location: String,
+    /// The user's public key file (`*.pub`); only that file is read.
+    pub pubkey_path: PathBuf,
+    /// The `price_eur` the user was shown. Refused unless it equals the
+    /// current quote, so a client can't rent without showing the price.
+    pub confirm_price_eur: f64,
+}
+
+/// `box.release`: delete a rented box's Hetzner server. `confirm` must be true.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxReleaseParams {
+    pub name: String,
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 /// A port on a box reachable at `127.0.0.1:<local_port>` on this Mac.

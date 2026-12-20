@@ -402,6 +402,28 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   pause → `kill -INT` over ssh → resume on the same box and session, a codex app-server
   on a box (fallback commit on the box), unhealthy boxes taking no work, option injection
   attempts, and forward/unforward/remove.
+- **Renting** (`crates/daemon/src/rent.rs`): `box.prices/rent/release` over
+  `mellifer-box-hetzner`. `box.rent` returns at once (`renting`, held in memory because
+  the server id only exists once Hetzner answers), then the box is stored `installing`
+  with `hetzner_id` and polled with `test -f /var/lib/mellifer/ready` (first contact,
+  `accept-new`; the only place host keys are auto-accepted) until `ready`, then checked.
+  A daemon restart resumes polls for `installing` boxes, but loses a rent still in
+  `renting`: that server exists on Hetzner untracked (find it with the `mellifer=1`
+  label). Tests inject a `FakeApi` and short waits with `Daemon::set_rent_settings`; the
+  ready marker is a file in the fake box home. Audit lines go to stderr (the daemon
+  log) and the `audit` table; there is no crew to post a check-in to.
+- **Sandbox on Linux boxes:** claude's sandbox needs bubblewrap and socat, and without
+  them claude silently runs commands unsandboxed. Three guards: cloud-init installs both
+  plus the AppArmor profile for `/usr/bin/bwrap` from the sandbox troubleshooting docs
+  (Ubuntu 24.04 restricts unprivileged user namespaces); the health probe reports
+  `uname -s` and `command -v bwrap/socat`, and on Linux a box missing either counts as
+  having no claude (error "bubblewrap missing: claude's sandbox can't run"); and every
+  claude run gets `sandbox.failIfUnavailable: true` (documented in the settings
+  reference), so claude exits at startup instead of running unsandboxed. The box user
+  has no sudo. Codex's `workspace-write` on Linux uses Landlock + seccomp (kernel
+  features, nothing to install); not verified on a real box.
+- Box stdout/stderr shown anywhere (check errors, step failures, run errors) goes
+  through `remote::printable` so a box can't send terminal escapes.
 - **Unverified until a real box:** real ssh auth/ControlMaster behaviour, latency
   numbers, whether a non-interactive shell finds `claude` on a fresh Hetzner box, Claude
   Code's sandbox on Linux (it needs bubblewrap; with `allowUnsandboxedCommands:false`,

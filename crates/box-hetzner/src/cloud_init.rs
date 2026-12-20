@@ -2,7 +2,12 @@
 //!
 //! It creates the `mellifer` user with the user's public key, installs git, curl,
 //! build-essential and nodejs, then installs `claude` and `codex` from their official
-//! installers, unmodified. Nothing signs in: the user runs `claude` and `codex` on the
+//! installers, unmodified. Agents run as `mellifer`, which has no sudo: nothing an
+//! agent runs gets root on the box. bubblewrap and socat are installed (with an
+//! AppArmor profile so Ubuntu 24.04 lets bubblewrap make user namespaces) because
+//! claude's sandbox needs them on Linux; the daemon runs claude with
+//! `sandbox.failIfUnavailable`, so a box without a working sandbox fails loudly
+//! instead of running agents unsandboxed. Nothing signs in: the user runs `claude` and `codex` on the
 //! box once and signs in there (docs/BUILD_GUIDE.md, "Rented boxes run Claude Code
 //! under the Commercial Terms"). Inbound traffic is limited to ssh; security updates
 //! install unattended.
@@ -40,6 +45,19 @@ cat <<'MOTD'
 MOTD
 "#;
 
+/// AppArmor profile letting `/usr/bin/bwrap` create user namespaces. Ubuntu 24.04
+/// restricts unprivileged user namespaces, which stops bubblewrap (and so claude's
+/// sandbox). Text from <https://code.claude.com/docs/en/sandbox-troubleshooting>
+/// ("Add an AppArmor profile for bubblewrap").
+pub const BWRAP_APPARMOR: &str = "abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+";
+
 /// The setup script. Kept separate from the YAML so it is readable and testable.
 fn setup_script() -> String {
     format!(
@@ -56,6 +74,12 @@ ufw allow OpenSSH
 ufw --force enable
 
 as_user() {{ su - {user} -c "$1"; }}
+
+# claude's sandbox on Linux is bubblewrap; let it make user namespaces.
+systemctl reload apparmor || apparmor_parser -r /etc/apparmor.d/bwrap || true
+as_user 'bwrap --ro-bind / / --dev /dev true' \
+  && echo "bubblewrap works" \
+  || echo "WARNING: bubblewrap cannot start; claude will refuse to run here"
 
 # claude: official native installer, as {user}.
 as_user '{claude}' || {{
@@ -120,8 +144,6 @@ users:
   - name: {user}
     gecos: Mellifer
     shell: /bin/bash
-    groups: [sudo]
-    sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true
     ssh_authorized_keys:
       - {key_yaml}
@@ -134,6 +156,8 @@ packages:
   - build-essential
   - nodejs
   - npm
+  - bubblewrap
+  - socat
   - ufw
   - unattended-upgrades
 write_files:
@@ -142,6 +166,10 @@ write_files:
     content: |
       APT::Periodic::Update-Package-Lists "1";
       APT::Periodic::Unattended-Upgrade "1";
+  - path: /etc/apparmor.d/bwrap
+    permissions: "0644"
+    content: |
+{bwrap}
   - path: /etc/update-motd.d/99-mellifer
     permissions: "0755"
     content: |
@@ -156,6 +184,7 @@ runcmd:
 "#,
         user = BOX_USER,
         motd = indent(MOTD, 6),
+        bwrap = indent(BWRAP_APPARMOR, 6),
         script = indent(&setup_script(), 6),
     )
 }
@@ -182,6 +211,8 @@ mod tests {
             "nodejs",
             "unattended-upgrades",
             "ufw",
+            "bubblewrap",
+            "socat",
         ] {
             assert!(d.contains(&format!("  - {p}\n")), "package {p}");
         }
@@ -204,6 +235,19 @@ mod tests {
         ] {
             assert!(!lower.contains(banned), "user_data mentions {banned}");
         }
+    }
+
+    #[test]
+    fn box_user_has_no_sudo_and_bwrap_may_use_user_namespaces() {
+        let d = doc();
+        let lower = d.to_lowercase();
+        assert!(!lower.contains("sudo"), "the box user must not get sudo");
+        assert!(!lower.contains("nopasswd"));
+        assert!(!d.contains("groups:"));
+        assert!(d.contains("  - path: /etc/apparmor.d/bwrap\n"));
+        assert!(d.contains("      profile bwrap /usr/bin/bwrap flags=(unconfined) {\n"));
+        assert!(d.contains("        userns,\n"));
+        assert!(d.contains("systemctl reload apparmor"));
     }
 
     #[test]

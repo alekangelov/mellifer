@@ -9,6 +9,7 @@ pub mod exec;
 pub mod launchd;
 pub mod lifecycle;
 pub mod merge;
+pub mod rent;
 pub mod server;
 
 use std::collections::HashMap;
@@ -121,6 +122,10 @@ pub(crate) struct Inner {
     pub box_cursor: Mutex<HashMap<Id, usize>>,
     /// Crews told that their workers wait for a healthy box.
     pub box_waiting: Mutex<std::collections::HashSet<Id>>,
+    /// How renting reaches Hetzner and waits (tests swap in a fake).
+    pub rent: Mutex<rent::Settings>,
+    /// Boxes Hetzner is still creating, or whose rent failed before they had an address.
+    pub renting: Mutex<std::collections::BTreeMap<String, rent::Pending>>,
 }
 
 /// Cheap handle to the daemon's shared state.
@@ -152,6 +157,8 @@ impl Daemon {
                 forwards: Mutex::new(Vec::new()),
                 box_cursor: Mutex::new(HashMap::new()),
                 box_waiting: Mutex::new(Default::default()),
+                rent: Mutex::new(rent::Settings::default()),
+                renting: Mutex::new(Default::default()),
             }),
         })
     }
@@ -194,6 +201,8 @@ impl Daemon {
             let d = self.clone();
             async move { boxes::stop_orphans(&d).await }
         });
+        // Rented boxes that were installing when the daemon stopped.
+        rent::resume(&self);
         let mut rx = self.shutdown_requested();
         while !*rx.borrow() {
             if rx.changed().await.is_err() {

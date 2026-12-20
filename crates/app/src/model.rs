@@ -22,12 +22,84 @@ pub struct Model {
     pub live: Option<std::sync::Arc<mellifer_protocol::StatusResult>>,
     /// Recent check-ins across all crews, newest last.
     pub checkins: Vec<mellifer_core::CheckIn>,
+    /// The daemon's boxes and where runs are placed (live mode).
+    pub fleet: Option<std::sync::Arc<Fleet>>,
+    /// Answers to the box commands the pages sent, by tag (live mode).
+    pub replies: std::collections::BTreeMap<String, Reply>,
+}
+
+/// Boxes as `status` reports them.
+#[derive(Debug, Clone, Default)]
+pub struct Fleet {
+    pub boxes: Vec<FleetBox>,
+    /// Run id → the box it runs (or ran) on. Runs not listed are on this Mac.
+    pub run_boxes: std::collections::BTreeMap<mellifer_core::Id, String>,
+    /// Crew id → its boxes and run mode.
+    pub crew_boxes: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::CrewBoxes>,
+}
+
+impl Fleet {
+    pub fn find(&self, name: &str) -> Option<&FleetBox> {
+        self.boxes.iter().find(|b| b.view.name == name)
+    }
+}
+
+/// One box, with the fields a newer daemon adds for rented boxes (read from
+/// the raw JSON so this app also works against a daemon without them).
+#[derive(Debug, Clone)]
+pub struct FleetBox {
+    pub view: mellifer_protocol::BoxView,
+    /// The Hetzner server id when Mellifer rented this box.
+    pub hetzner_id: Option<i64>,
+    /// `renting`, `installing`, `ready` or `failed` for a rented box.
+    pub provision: Option<String>,
+}
+
+impl FleetBox {
+    /// Still being rented or set up.
+    pub fn installing(&self) -> bool {
+        matches!(self.provision.as_deref(), Some("renting" | "installing"))
+    }
+
+    pub fn rented(&self) -> bool {
+        self.hetzner_id.is_some() || self.provision.is_some()
+    }
+
+    /// Sidebar text: latency, or why there is none.
+    pub fn meta(&self) -> String {
+        use mellifer_protocol::BoxHealth;
+        if self.installing() {
+            return "installing".into();
+        }
+        if self.provision.as_deref() == Some("failed") {
+            return "setup failed".into();
+        }
+        match (self.view.health, self.view.latency_ms) {
+            (BoxHealth::Unknown, _) => "unchecked".into(),
+            (_, _) if self.view.check.as_ref().is_some_and(|c| !c.reachable) => {
+                "unreachable".into()
+            }
+            (BoxHealth::Failing, _) => "failing".into(),
+            (BoxHealth::Ok, Some(ms)) => format!("{ms} ms"),
+            (BoxHealth::Ok, None) => "healthy".into(),
+        }
+    }
+}
+
+/// The state of one command a page sent to the daemon.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Pending,
+    Ok(serde_json::Value),
+    Err(String),
 }
 
 #[derive(Debug, Clone)]
 pub struct BoxRow {
     pub name: String,
     pub meta: String,
+    /// Unreachable or failing: the sidebar square is dimmed.
+    pub down: bool,
     pub projects: Vec<ProjectRow>,
 }
 
@@ -76,6 +148,19 @@ pub struct SessionView {
     /// Dev servers the prototype shows for this session (demo only; live
     /// mode scans the worktree's listening ports).
     pub ports: Vec<(u16, String)>,
+    /// Set when the run is on a box: the Terminal tab opens an ssh shell
+    /// there instead of a local one.
+    pub remote: Option<RemoteShell>,
+}
+
+/// Where a run on a box lives, for the Terminal tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteShell {
+    pub box_name: String,
+    /// The box's ssh destination.
+    pub destination: String,
+    /// The run's worktree, relative to the box user's home.
+    pub dir: Option<String>,
 }
 
 /// How a turn went: the colour of its dot and meta text.
@@ -258,17 +343,21 @@ impl Model {
             demo: true,
             live: None,
             checkins: Vec::new(),
+            fleet: None,
+            replies: Default::default(),
             org: s("Acme Labs"),
             need_count: 4,
             review_badge: Some(6),
             boxes: vec![
                 BoxRow {
                     name: s("alek-mac"),
+                    down: false,
                     meta: s("this Mac"),
                     projects: vec![],
                 },
                 BoxRow {
                     name: s("gpu-box"),
+                    down: false,
                     meta: s("RTX PRO 6000 · 62%"),
                     projects: vec![
                         ProjectRow {
@@ -295,6 +384,7 @@ impl Model {
                 },
                 BoxRow {
                     name: s("build-box"),
+                    down: false,
                     meta: s("CPU · 20%"),
                     projects: vec![ProjectRow {
                         key: None,
@@ -308,6 +398,7 @@ impl Model {
                 },
                 BoxRow {
                     name: s("web-box"),
+                    down: false,
                     meta: s("Work Pro · idle"),
                     projects: vec![],
                 },
@@ -421,6 +512,7 @@ impl Model {
                     turn("Ask", "stripe-test", "waiting on you", Tone::Warn, None),
                 ],
                 ports: vec![(3000, s("api dev server"))],
+                remote: None,
             }),
             files_root: s("mellifer/fix-auth-redirect"),
             files: vec![

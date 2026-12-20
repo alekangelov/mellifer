@@ -634,7 +634,13 @@ impl MainView {
                     .rounded(px(8.))
                     .gap(px(8.))
                     .child(icon("chevron-down", 12., INK))
-                    .child(div().size(px(7.)).rounded(px(2.)).bg(c(SAGE)).flex_none())
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded(px(2.))
+                            .bg(c(if b.down { DOT_PAUSED } else { SAGE }))
+                            .flex_none(),
+                    )
                     .child(
                         text(b.name.clone(), 14., INK)
                             .font_weight(FontWeight::MEDIUM)
@@ -667,7 +673,7 @@ impl MainView {
                 let pon = pkey.is_some() && m.selected == pkey;
                 tree = tree.child(
                     div()
-                        .id(SharedString::from(format!("pj-{}", p.name)))
+                        .id(SharedString::from(format!("pj-{}-{}", b.name, p.name)))
                         .rounded(px(8.))
                         .when(pon, |d| d.bg(c(HI)))
                         .when_some(pkey, |d, k| {

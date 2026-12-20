@@ -32,10 +32,16 @@ fn tools(v: &[&str]) -> Vec<String> {
 /// `--settings` JSON turning on Claude Code's sandbox (verified on this Mac:
 /// writes outside the working dir fail, network goes through a proxy that
 /// denies unknown hosts, and `dangerouslyDisableSandbox` retries are refused).
+///
+/// `failIfUnavailable` (code.claude.com/docs/en/settings-reference, "sandbox.failIfUnavailable"):
+/// without it, claude runs commands unsandboxed when the sandbox can't start (on a
+/// Linux box: bubblewrap or socat missing, or AppArmor blocking bubblewrap). With it,
+/// claude exits at startup instead, so the run fails loudly rather than unsandboxed.
 pub fn sandbox_settings(auto_allow_bash: bool) -> String {
     serde_json::json!({
         "sandbox": {
             "enabled": true,
+            "failIfUnavailable": true,
             "autoAllowBashIfSandboxed": auto_allow_bash,
             "allowUnsandboxedCommands": false
         }
@@ -147,15 +153,8 @@ fn error_text(o: &Outcome) -> Option<String> {
             .unwrap_or_else(|| "claude reported an error".into());
         return Some(msg);
     }
-    let tail: String = o
-        .stderr
-        .trim()
-        .lines()
-        .last()
-        .unwrap_or("")
-        .chars()
-        .take(300)
-        .collect();
+    // stderr can come from a box over ssh: no control characters (terminal escapes).
+    let tail = mellifer_core::remote::printable(o.stderr.trim().lines().last().unwrap_or(""), 300);
     Some(if tail.is_empty() {
         format!("claude exited with {:?} and no result", o.exit_code)
     } else {
@@ -312,7 +311,10 @@ async fn drive_codex(
         denials: serde_json::to_value(&out.denials).unwrap_or_else(|_| serde_json::json!([])),
         succeeded: out.succeeded(),
         aborted: out.interrupted(),
-        error: out.error_text(),
+        // May carry a box's stderr: no control characters (terminal escapes).
+        error: out
+            .error_text()
+            .map(|e| mellifer_core::remote::printable(&e, 2000)),
     })
 }
 
@@ -523,6 +525,7 @@ mod tests {
         let s: serde_json::Value = serde_json::from_str(cfg.settings.as_deref().unwrap()).unwrap();
         assert_eq!(s["sandbox"]["enabled"], true);
         assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
+        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
         assert_eq!(cfg.model.as_deref(), Some("sonnet"));
     }
 
@@ -540,6 +543,7 @@ mod tests {
         assert_eq!(s["sandbox"]["enabled"], true);
         assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], true);
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
         assert!(!cfg.allowed_tools.iter().any(|t| t.starts_with("Bash")));
         let args = cfg.args();
         assert_eq!(&args[args.len() - 2..], ["--", "--do it"]);

@@ -44,6 +44,37 @@ pub struct TabsState {
     pub hist_pv: Option<usize>,
     hist_for: Option<String>,
     pub browser: Browser,
+    /// A terminal on a whole box (Boxes › Terminal) shown in the Terminal
+    /// tab instead of the session's shell, until another session is picked.
+    pub box_term: Option<BoxTerm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxTerm {
+    pub name: String,
+    pub destination: String,
+}
+
+/// Boxes › Terminal: open `ssh -t <dest>` in the session's Terminal tab.
+pub fn open_box_terminal(
+    v: &mut MainView,
+    name: &str,
+    destination: &str,
+    cx: &mut Context<MainView>,
+) {
+    v.stabs.box_term = Some(BoxTerm {
+        name: name.to_string(),
+        destination: destination.to_string(),
+    });
+    // A finished pane for this box starts over.
+    let key = format!("box:{name}");
+    if v.stabs.terms.get(&key).is_some_and(|p| p.exited()) {
+        v.stabs.terms.remove(&key);
+    }
+    v.stabs.terms.errors.remove(&key);
+    v.tab = TAB_TERMINAL;
+    v.stabs.focus_term = true;
+    v.go(Page::Session, cx);
 }
 
 #[derive(Default)]
@@ -70,6 +101,9 @@ pub struct Port {
 
 /// Session key used for the terminal pane.
 fn pane_key(v: &MainView, s: &SessionView) -> String {
+    if let Some(b) = &v.stabs.box_term {
+        return format!("box:{}", b.name);
+    }
     if v.model.demo {
         format!("demo:{}", s.title)
     } else {
@@ -84,6 +118,9 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
         return;
     }
     if v.stabs.hist_for != v.model.selected {
+        if v.stabs.hist_for.is_some() {
+            v.stabs.box_term = None;
+        }
         v.stabs.hist_for = v.model.selected.clone();
         v.stabs.hist_sel = None;
         v.stabs.hist_pv = None;
@@ -92,14 +129,25 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
         v.stabs.browser.scanned = false;
         v.stabs.browser.log.clear();
     }
-    let Some(s) = v.model.session.clone() else {
-        return;
+    let s = match (v.model.session.clone(), &v.stabs.box_term) {
+        (Some(s), _) => s,
+        (None, Some(b)) => SessionView {
+            host: b.name.clone(),
+            ..SessionView::default()
+        },
+        (None, None) => return,
     };
     match v.tab {
         TAB_TERMINAL => {
             let key = pane_key(v, &s);
             if v.stabs.terms.get(&key).is_none() && !v.stabs.terms.errors.contains_key(&key) {
-                let pane = if v.model.demo {
+                let size = GridSize {
+                    cols: 100,
+                    rows: 30,
+                };
+                let pane = if let Some(b) = &v.stabs.box_term {
+                    TermPane::ssh(&b.destination, None, size)
+                } else if v.model.demo {
                     Ok(TermPane::fixed(
                         &demo_terminal(&s),
                         GridSize {
@@ -107,16 +155,12 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                             rows: 60,
                         },
                     ))
+                } else if let Some(r) = &s.remote {
+                    // A run on a box: a shell in its worktree there.
+                    TermPane::ssh(&r.destination, r.dir.as_deref(), size)
                 } else {
                     match &s.cwd {
-                        Some(d) => TermPane::shell(
-                            d,
-                            s.repo.as_deref(),
-                            GridSize {
-                                cols: 100,
-                                rows: 30,
-                            },
-                        ),
+                        Some(d) => TermPane::shell(d, s.repo.as_deref(), size),
                         None => Err(anyhow::anyhow!("This session has no folder to open.")),
                     }
                 };

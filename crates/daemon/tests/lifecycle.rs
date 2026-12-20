@@ -117,7 +117,8 @@ fn fake_ssh(dir: &Path) -> PathBuf {
     write_exe(
         &path,
         &format!(
-            "#!/bin/sh\nFAKE_SSH_HOME='{home}' FAKE_SSH_PATH='{bin}' FAKE_SSH_LOG='{log}' exec '{fx}' \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{argv}'\nFAKE_SSH_HOME='{home}' FAKE_SSH_PATH='{bin}' FAKE_SSH_LOG='{log}' exec '{fx}' \"$@\"\n",
+            argv = dir.join("ssh-argv.log").display(),
             home = dir.join("boxhome").display(),
             bin = dir.display(),
             log = dir.join("ssh.log").display(),
@@ -1020,4 +1021,287 @@ async fn ports_forward_through_the_control_master() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---- renting boxes: a fake Hetzner project, the fake ssh for the box ----
+
+const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEsJHHZjTMysXhyV4B3eKTFkVQosFfm1E/QrqWxXsW6G test@mellifer";
+
+/// Use a fake Hetzner project and short waits; the ready marker lives in the
+/// fake box's home. Returns the fake and the marker path.
+fn fake_hetzner(e: &Env) -> (std::sync::Arc<mellifer_box_hetzner::fake::FakeApi>, PathBuf) {
+    let mut api = mellifer_box_hetzner::fake::FakeApi::new();
+    api.polls_to_boot = 1;
+    let api = std::sync::Arc::new(api);
+    let marker = e.dir.join("boxhome/ready-marker");
+    e.d.set_rent_settings(mellifer_daemon::rent::Settings {
+        fake: Some(api.clone()),
+        ready_marker: marker.to_string_lossy().into_owned(),
+        ready_poll: Duration::from_millis(50),
+        ready_timeout: Duration::from_secs(60),
+        boot_timeout: Duration::from_secs(10),
+        boot_poll: Duration::from_millis(10),
+    });
+    std::fs::create_dir_all(e.dir.join("boxhome")).unwrap();
+    std::fs::write(e.dir.join("id_ed25519.pub"), format!("{PUBKEY}\n")).unwrap();
+    (api, marker)
+}
+
+fn box_entry(d: &Daemon, name: &str) -> Option<Value> {
+    let list = call(d, method::BOX_LIST, Value::Null);
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == name)
+        .cloned()
+}
+
+fn provision_of(d: &Daemon, name: &str) -> Option<String> {
+    box_entry(d, name).and_then(|b| b["provision"].as_str().map(str::to_string))
+}
+
+fn rent_params(e: &Env, name: &str, price: f64) -> Value {
+    json!({"name": name, "server_type": "cx33", "location": "fsn1",
+           "pubkey_path": e.dir.join("id_ed25519.pub"), "confirm_price_eur": price})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rent_installs_then_ready_then_usable_and_release_removes_it() {
+    let e = setup(0.01, "");
+    let (api, marker) = fake_hetzner(&e);
+
+    let offers = acall(&e.d, method::BOX_PRICES, Value::Null).await;
+    assert_eq!(offers[0]["server_type"], "cx33");
+    assert_eq!(offers[0]["hetzner_net_eur"], 8.99);
+    assert_eq!(offers[0]["price_eur"], 10.70);
+
+    // A price the user wasn't shown is refused, and nothing is created.
+    for wrong in [12.0, 8.99, 0.0] {
+        let r = api::handle_async(&e.d, method::BOX_RENT, rent_params(&e, "pine", wrong)).await;
+        let err = r.unwrap_err().message;
+        assert!(err.contains("€10.70/month"), "{err}");
+    }
+    // Only *.pub files are read.
+    let mut p = rent_params(&e, "pine", 10.70);
+    p["pubkey_path"] = json!(e.dir.join("id_ed25519"));
+    assert!(api::handle_async(&e.d, method::BOX_RENT, p).await.is_err());
+    assert!(api.created().is_empty());
+
+    let b = acall(&e.d, method::BOX_RENT, rent_params(&e, "pine", 10.70)).await;
+    assert_eq!(b["provision"], "renting");
+    // The same name can't be rented twice at once.
+    assert!(
+        api::handle_async(&e.d, method::BOX_RENT, rent_params(&e, "pine", 10.70))
+            .await
+            .is_err()
+    );
+    wait_for("installing", || {
+        provision_of(&e.d, "pine").as_deref() == Some("installing")
+    })
+    .await;
+    let b = box_entry(&e.d, "pine").unwrap();
+    let id = b["hetzner_id"].as_i64().unwrap();
+    assert_eq!(api.created().len(), 1);
+    assert_eq!(api.created()[0].labels["mellifer"], "1");
+    assert!(
+        b["destination"]
+            .as_str()
+            .unwrap()
+            .starts_with("mellifer@203.0.113.")
+    );
+    // Still installing while the marker is missing: no work for it yet.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(provision_of(&e.d, "pine").as_deref(), Some("installing"));
+    assert_ne!(box_entry(&e.d, "pine").unwrap()["health"], "ok");
+
+    std::fs::write(&marker, "done").unwrap();
+    wait_for("ready", || {
+        provision_of(&e.d, "pine").as_deref() == Some("ready")
+    })
+    .await;
+    wait_for("checked", || {
+        box_entry(&e.d, "pine").unwrap()["health"] == "ok"
+    })
+    .await;
+    let b = box_entry(&e.d, "pine").unwrap();
+    assert_eq!(b["check"]["claude"], "9.9.9 (fake claude)");
+    assert_eq!(b["hetzner_id"], id);
+
+    // accept-new only on the first contact (the readiness poll), never elsewhere.
+    let argv = std::fs::read_to_string(e.dir.join("ssh-argv.log")).unwrap();
+    let (first, rest): (Vec<&str>, Vec<&str>) =
+        argv.lines().partition(|l| l.contains("ready-marker"));
+    assert!(!first.is_empty());
+    assert!(
+        first
+            .iter()
+            .all(|l| l.contains("StrictHostKeyChecking=accept-new")),
+        "{argv}"
+    );
+    assert!(
+        rest.iter().all(|l| !l.contains("StrictHostKeyChecking")),
+        "{argv}"
+    );
+
+    // The audit trail has the rent, with type and price, and no token.
+    let audit: Vec<String> =
+        e.d.db(|s| s.audit(50))
+            .unwrap()
+            .into_iter()
+            .map(|a| a.text)
+            .collect();
+    assert!(
+        audit
+            .iter()
+            .any(|t| t.contains("renting box pine") && t.contains("cx33") && t.contains("€10.70")),
+        "{audit:?}"
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|t| t.contains(&format!("Hetzner server {id}"))),
+        "{audit:?}"
+    );
+
+    // Release needs confirm, then deletes the server and the box.
+    assert!(
+        api::handle_async(&e.d, method::BOX_RELEASE, json!({"name": "pine"}))
+            .await
+            .is_err()
+    );
+    assert!(api.deleted().is_empty());
+    acall(
+        &e.d,
+        method::BOX_RELEASE,
+        json!({"name": "pine", "confirm": true}),
+    )
+    .await;
+    assert_eq!(api.deleted(), vec![id as u64]);
+    assert!(box_entry(&e.d, "pine").is_none());
+    let audit = e.d.db(|s| s.audit(50)).unwrap();
+    assert!(audit.last().unwrap().text.contains("released box pine"));
+
+    // A box added by hand is never released (only removed).
+    acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "desk", "destination": "me@desk"}),
+    )
+    .await;
+    let err = api::handle_async(
+        &e.d,
+        method::BOX_RELEASE,
+        json!({"name": "desk", "confirm": true}),
+    )
+    .await
+    .unwrap_err()
+    .message;
+    assert!(err.contains("box rm"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_is_refused_while_runs_are_live_on_the_box() {
+    let e = setup(0.01, "");
+    set_plan(&e.dir, &["SLOW job"]);
+    let (api, marker) = fake_hetzner(&e);
+    std::fs::write(&marker, "done").unwrap();
+    acall(&e.d, method::BOX_RENT, rent_params(&e, "oak", 10.70)).await;
+    wait_for("healthy", || {
+        box_entry(&e.d, "oak").is_some_and(|b| b["health"] == "ok")
+    })
+    .await;
+    call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["oak"], "run_mode": "box"}),
+    );
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "slow"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("worker on the box", || {
+        box_entry(&e.d, "oak").is_some_and(|b| b["running"] == 1)
+    })
+    .await;
+    let err = api::handle_async(
+        &e.d,
+        method::BOX_RELEASE,
+        json!({"name": "oak", "confirm": true}),
+    )
+    .await
+    .unwrap_err()
+    .message;
+    assert!(err.contains("run(s) going"), "{err}");
+    assert!(api.deleted().is_empty());
+
+    call(&e.d, method::PAUSE, json!({"goal_id": gid}));
+    wait_for("worker stopped", || {
+        box_entry(&e.d, "oak").is_some_and(|b| b["running"] == 0)
+    })
+    .await;
+    acall(
+        &e.d,
+        method::BOX_RELEASE,
+        json!({"name": "oak", "confirm": true}),
+    )
+    .await;
+    assert_eq!(api.deleted().len(), 1);
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rent_without_a_token_says_how_to_set_one() {
+    // No fake: the real client would be used, but there's no token, so
+    // nothing is sent anywhere.
+    let e = setup(0.01, "");
+    if std::env::var_os("HCLOUD_TOKEN").is_some() {
+        return; // never risk the real API from a test
+    }
+    let err = api::handle_async(&e.d, method::BOX_PRICES, Value::Null)
+        .await
+        .unwrap_err()
+        .message;
+    assert_eq!(
+        err,
+        "Set HCLOUD_TOKEN or ~/.mellifer/hcloud-token (0600) to rent boxes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_box_without_sandbox_tools_is_not_healthy_for_claude() {
+    let e = setup(0.01, "");
+    // The fake box says it is Linux.
+    write_exe(&e.dir.join("uname"), "#!/bin/sh\necho Linux\n");
+    let b = acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "lx", "destination": "root@lx"}),
+    )
+    .await;
+    assert_eq!(b["health"], "failing", "{b}");
+    assert!(b["check"]["claude"].is_null(), "{b}");
+    let err = b["check"]["error"].as_str().unwrap();
+    assert!(
+        err.contains("bubblewrap and socat missing: claude's sandbox can't run"),
+        "{err}"
+    );
+    assert!(err.contains("9.9.9 (fake claude)"), "{err}");
+
+    write_exe(&e.dir.join("bwrap"), "#!/bin/sh\nexit 0\n");
+    let b = acall(&e.d, method::BOX_CHECK, json!({"name": "lx"})).await;
+    assert!(
+        b["check"]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("socat missing"),
+        "{b}"
+    );
+    write_exe(&e.dir.join("socat"), "#!/bin/sh\nexit 0\n");
+    let b = acall(&e.d, method::BOX_CHECK, json!({"name": "lx"})).await;
+    assert_eq!(b["health"], "ok", "{b}");
+    assert_eq!(b["check"]["claude"], "9.9.9 (fake claude)");
 }

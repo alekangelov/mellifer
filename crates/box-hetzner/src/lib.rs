@@ -14,7 +14,7 @@
 //! Renting costs the user money. Callers show [`Boxes::quote`] (or [`Boxes::prices`])
 //! and get a yes before calling [`Boxes::rent`].
 //!
-//! # Intended CLI use (not wired up yet)
+//! # CLI use (wired up in crates/daemon/src/rent.rs and crates/cli)
 //!
 //! ```text
 //! $ mellifer box prices

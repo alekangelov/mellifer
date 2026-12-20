@@ -18,8 +18,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use mellifer_core::remote::{
-    REMOTE_PATH, Remote, check_script, git_url, remote_repo, remote_worktree, sh_c, shell_quote,
-    ssh_options, validate_box_name, validate_destination,
+    REMOTE_PATH, Remote, check_script, git_url, printable, remote_repo, remote_worktree, sh_c,
+    shell_quote, ssh_options, validate_box_name, validate_destination,
 };
 use mellifer_core::{Agent, BoxCheck, BoxHost, Crew};
 use mellifer_protocol::ForwardView;
@@ -57,7 +57,7 @@ impl Out {
         if line.is_empty() {
             format!("exited with {:?}", self.code)
         } else {
-            line.chars().take(300).collect()
+            printable(line, 300)
         }
     }
 }
@@ -139,6 +139,35 @@ async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout: Duration) 
 
 /// `ssh <opts> <dest> -- sh -c '<script>'`.
 pub async fn ssh_sh(d: &Daemon, host: &BoxHost, script: &str, timeout: Duration) -> Out {
+    ssh_sh_with(d, host, &[], script, timeout).await
+}
+
+/// [`ssh_sh`] for the first contact with a box Mellifer just created: accept and
+/// remember its host key (`StrictHostKeyChecking=accept-new`).
+///
+/// Why only here: a server we created a minute ago has a host key nobody has seen
+/// yet, so there is nothing to verify it against, and BatchMode would refuse the
+/// unknown key forever. `accept-new` records it in the user's known_hosts on first
+/// contact and still refuses a key that *changed* (Hetzner reuses IPs, so a stale
+/// entry for the address fails loudly instead of being overwritten). Every other
+/// ssh call keeps the user's own host key policy.
+pub async fn ssh_sh_first_contact(
+    d: &Daemon,
+    host: &BoxHost,
+    script: &str,
+    timeout: Duration,
+) -> Out {
+    let extra = ["-o".to_string(), "StrictHostKeyChecking=accept-new".into()];
+    ssh_sh_with(d, host, &extra, script, timeout).await
+}
+
+async fn ssh_sh_with(
+    d: &Daemon,
+    host: &BoxHost,
+    extra: &[String],
+    script: &str,
+    timeout: Duration,
+) -> Out {
     if let Err(e) = checked(host) {
         return Out {
             code: None,
@@ -148,6 +177,7 @@ pub async fn ssh_sh(d: &Daemon, host: &BoxHost, script: &str, timeout: Duration)
     }
     let mut c = tokio::process::Command::new(&d.inner.cfg.ssh_bin);
     c.args(opts(d))
+        .args(extra)
         .arg(&host.destination)
         .arg("--")
         .arg(sh_c(&format!("{REMOTE_PATH}; {script}")));
@@ -178,10 +208,12 @@ async fn ssh_ctl(d: &Daemon, host: &BoxHost, ctl: &str, extra: &[String]) -> Out
 pub async fn check(d: &Daemon, name: &str) -> Result<BoxHost> {
     let host = d.db(|s| s.box_named(name))?;
     let start = Instant::now();
-    let out = ssh_sh(d, &host, &check_script(), CHECK_TIMEOUT).await;
+    let out = ssh_sh(d, &host, &probe_script(), CHECK_TIMEOUT).await;
     let latency = start.elapsed().as_millis() as u64;
     let mut c = if out.ok() {
-        BoxCheck::from_probe(&out.stdout)
+        let mut c = BoxCheck::from_probe(&out.stdout);
+        apply_sandbox_gap(&mut c, &out.stdout);
+        c
     } else {
         BoxCheck {
             error: Some(format!("ssh {}: {}", host.destination, out.why())),
@@ -191,6 +223,63 @@ pub async fn check(d: &Daemon, name: &str) -> Result<BoxHost> {
     c.at = mellifer_store::now();
     c.latency_ms = out.ok().then_some(latency);
     d.db(|s| s.set_box_check(name, &c))
+}
+
+/// The health probe: [`check_script`] plus the OS and, for claude's sandbox on
+/// Linux, where `bwrap` and `socat` are.
+fn probe_script() -> String {
+    format!(
+        "{}; printf 'os\\t%s\\n' \"$(uname -s 2>/dev/null)\"; \
+         for t in bwrap socat; do printf '%s\\t%s\\n' \"$t\" \"$(command -v \"$t\" 2>/dev/null)\"; done",
+        check_script()
+    )
+}
+
+/// What keeps claude's sandbox from running on the box, if anything: on Linux it
+/// needs bubblewrap (`bwrap`) and `socat`. `None` on other systems or when both exist.
+pub fn sandbox_gap(probe_out: &str) -> Option<String> {
+    let mut os = "";
+    let (mut bwrap, mut socat) = (false, false);
+    for line in probe_out.lines() {
+        let Some((k, v)) = line.split_once('\t') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "os" => os = v,
+            "bwrap" => bwrap = !v.is_empty(),
+            "socat" => socat = !v.is_empty(),
+            _ => {}
+        }
+    }
+    if os != "Linux" {
+        return None;
+    }
+    let what = match (bwrap, socat) {
+        (true, true) => return None,
+        (false, true) => "bubblewrap missing",
+        (true, false) => "socat missing",
+        (false, false) => "bubblewrap and socat missing",
+    };
+    Some(format!(
+        "{what}: claude's sandbox can't run (install with: sudo apt-get install bubblewrap socat)"
+    ))
+}
+
+/// A Linux box without claude's sandbox tools is not healthy for claude workers:
+/// claude counts as missing there (codex, sandboxed by Landlock/seccomp, still counts).
+fn apply_sandbox_gap(c: &mut BoxCheck, probe_out: &str) {
+    let Some(gap) = sandbox_gap(probe_out) else {
+        return;
+    };
+    let msg = match c.claude.take() {
+        Some(v) => format!("{gap}; claude {v} is there but won't be used"),
+        None => gap,
+    };
+    c.error = Some(match c.error.take() {
+        Some(e) => format!("{e}; {msg}"),
+        None => msg,
+    });
 }
 
 /// Mark a box unreachable after ssh failed to connect during work, so it
@@ -210,18 +299,25 @@ fn mark_unreachable(d: &Daemon, host: &BoxHost, why: &str) {
 /// Re-check, in the background, boxes some crew uses whose last check is
 /// older than `max_age` seconds. One check per box at a time.
 pub fn recheck_stale(d: &Daemon, max_age: i64) {
-    let Ok((boxes, crews)) = d.db(|s| {
+    let Ok((boxes, crews, rentals)) = d.db(|s| {
         let crews: Vec<_> = s
             .crews()?
             .into_iter()
             .map(|c| s.crew_boxes(c.id).map(|(b, _)| b))
             .collect::<mellifer_store::Result<_>>()?;
-        Ok((s.boxes()?, crews))
+        Ok((s.boxes()?, crews, s.box_rentals()?))
     }) else {
         return;
     };
     let now = mellifer_store::now();
     for b in boxes {
+        // A rented box still installing is checked by its readiness poll, which
+        // also makes the first contact (and records its host key).
+        let installing = rentals.get(&b.name).and_then(|r| r.provision.as_deref())
+            == Some(mellifer_store::provision::INSTALLING);
+        if installing {
+            continue;
+        }
         let used = crews.iter().any(|list| list.contains(&b.name));
         let stale = b.check.as_ref().is_none_or(|c| now - c.at >= max_age);
         if !used || !stale {

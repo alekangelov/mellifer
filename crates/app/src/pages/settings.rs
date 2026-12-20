@@ -733,7 +733,7 @@ fn section(v: &MainView, sec: Sec, cx: &mut Context<MainView>) -> Div {
         Sec::Policies => policies(v, cx),
         Sec::Notif => notif(v, cx),
         Sec::Boxes if demo => boxes_demo(v, cx),
-        Sec::Boxes => boxes_live(v),
+        Sec::Boxes => boxes_live(v, cx),
         Sec::Integ => integ(demo, cx),
         Sec::Cli if demo => cli_demo(v, cx),
         Sec::Cli => cli_live(),
@@ -1525,62 +1525,116 @@ fn boxes_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
         ]))
 }
 
-fn boxes_live(v: &MainView) -> Div {
-    let mut out = div().flex().flex_col().child(h2("Boxes")).child(
-        lead2("The machines your crews run on. This build runs everything on this Mac.").mb(px(0.)),
-    );
-    match v.model.live.as_deref() {
-        Some(s) => {
-            let max: u32 = s.crews.iter().map(|c| c.crew.max_parallel).sum();
-            out = out.child(bxc(
-                &s.hostname,
-                &format!("melliferd {}", s.version),
-                "this Mac",
-                [
-                    ("Runs now", format!("{} of {max}", s.running)),
-                    ("Queued", s.queued.to_string()),
-                    ("Crews", s.crews.len().to_string()),
-                    (
-                        "Keep awake",
-                        if s.keeping_awake {
-                            "on".into()
-                        } else {
-                            "off".into()
-                        },
+fn boxes_live(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let mut out = div().flex().flex_col().child(head_with(
+        "Boxes",
+        "The machines your crews run on: this Mac, and any box it reaches with your own ssh.",
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                btn(BtnKind::Default, "Rent or manage boxes")
+                    .id("set-rent")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.go(super::Page::Boxes, cx)),
                     ),
-                ],
-                "~/.mellifer/d.sock",
-                None,
-            ));
-            if !s.crews.is_empty() {
-                out = out.child(h3("Worker runs at once")).child(scard(
-                    s.crews
-                        .iter()
-                        .map(|cv| {
-                            srow(
-                                cv.crew.name.clone(),
-                                None,
-                                text(cv.crew.max_parallel.to_string(), 14., INK)
-                                    .font_family(mono()),
-                            )
-                        })
-                        .collect(),
-                ));
-            }
-            out.child(
-                text(
-                    "Change these with mellifer crew set <name> --parallel N. Remote boxes come later.",
-                    13.5,
-                    MUTE,
-                )
-                .mt(px(14.)),
             )
-        }
-        None => out.child(div().flex().min_h(px(260.)).child(empty(
+            .child(
+                btn(BtnKind::Primary, "Connect your own")
+                    .id("set-connect-box")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let st = &mut this.pages.boxes;
+                        st.connect_open = !st.connect_open;
+                        cx.notify();
+                    })),
+            ),
+    ));
+    let Some(s) = v.model.live.as_deref() else {
+        return out.child(div().flex().min_h(px(260.)).child(empty(
             "melliferd isn't running",
             "Start it with mellifer daemon start, and this Mac shows up here.",
-        ))),
+        )));
+    };
+    if v.pages.boxes.connect_open {
+        out = out.child(super::boxes::connect_panel(v, cx).mt(px(14.)));
     }
+    let max: u32 = s.crews.iter().map(|c| c.crew.max_parallel).sum();
+    out = out.child(bxc(
+        &s.hostname,
+        &format!("melliferd {}", s.version),
+        "this Mac",
+        [
+            ("Runs now", format!("{} of {max}", s.running)),
+            ("Queued", s.queued.to_string()),
+            ("Crews", s.crews.len().to_string()),
+            (
+                "Keep awake",
+                if s.keeping_awake {
+                    "on".into()
+                } else {
+                    "off".into()
+                },
+            ),
+        ],
+        "~/.mellifer/d.sock",
+        None,
+    ));
+    let fleet = v.model.fleet.clone().unwrap_or_default();
+    for fb in &fleet.boxes {
+        let b = &fb.view;
+        let ver = |x: &Option<String>| {
+            x.as_deref()
+                .map(super::boxes::short_version)
+                .unwrap_or_else(|| "missing".into())
+        };
+        let (git, claude, codex) = match &b.check {
+            Some(c) if c.reachable => (ver(&c.git), ver(&c.claude), ver(&c.codex)),
+            _ => ("?".into(), "?".into(), "?".into()),
+        };
+        out = out.child(bxc(
+            &b.name,
+            if fb.rented() { "rented" } else { "your own" },
+            &fb.meta(),
+            [
+                ("Agents running", b.running.to_string()),
+                ("git", git),
+                ("claude", claude),
+                ("codex", codex),
+            ],
+            &format!("ssh {}", b.destination),
+            None,
+        ));
+    }
+    if !s.crews.is_empty() {
+        out = out.child(h3("Worker runs at once")).child(scard(
+            s.crews
+                .iter()
+                .map(|cv| {
+                    let placing = fleet
+                        .crew_boxes
+                        .get(&cv.crew.id)
+                        .filter(|cb| !cb.boxes.is_empty())
+                        .map(|cb| format!("{} · {}", cb.run_mode, cb.boxes.join(", ")))
+                        .unwrap_or_else(|| "local".into());
+                    srow(
+                        cv.crew.name.clone(),
+                        Some(&placing),
+                        text(cv.crew.max_parallel.to_string(), 14., INK).font_family(mono()),
+                    )
+                })
+                .collect(),
+        ));
+    }
+    out.child(
+        text(
+            "Change these with mellifer crew set <name> --parallel N --boxes a,b --run overflow.",
+            13.5,
+            MUTE,
+        )
+        .mt(px(14.)),
+    )
 }
 
 fn integ(demo: bool, cx: &mut Context<MainView>) -> Div {

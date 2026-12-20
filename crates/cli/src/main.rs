@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use mellifer_core::{Agent, CheckIn, Crew, Goal, GoalStatus, Run, RunKind, RunMode, usd};
 use mellifer_protocol::{
-    BoxAddParams, BoxForwardParams, BoxHealth, BoxNameParams, BoxUnforwardParams, BoxView,
-    ChatListParams, ChatSendParams, Client, ClientError, CrewAddParams, CrewInfo, CrewUpdateParams,
-    EventView, ForwardView, GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams,
-    RunParams, StatusInfo, TargetParams, method,
+    BoxAddParams, BoxForwardParams, BoxHealth, BoxNameParams, BoxOffer, BoxReleaseParams,
+    BoxRentParams, BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams, Client,
+    ClientError, CrewAddParams, CrewInfo, CrewUpdateParams, EventView, ForwardView,
+    GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams, RunParams, StatusInfo,
+    TargetParams, method,
 };
 use serde_json::Value;
 
@@ -187,6 +188,13 @@ fn print_box(b: &BoxView) {
         "{:<12} {:<28} {:<9} {:>7}  {} running",
         b.name, b.destination, health, latency, b.running
     );
+    if let Some(state) = &b.provision {
+        let id = b
+            .hetzner_id
+            .map(|i| format!(", Hetzner server {i}"))
+            .unwrap_or_default();
+        println!("             rented: {state}{id}");
+    }
     if let Some(c) = &b.check {
         let tool = |name: &str, v: &Option<String>| {
             format!("{name} {}", v.as_deref().unwrap_or("missing"))
@@ -242,6 +250,101 @@ enum BoxCmd {
     Forward { name: String, port: String },
     /// Stop forwarding a local port.
     Unforward { name: String, local_port: u16 },
+    /// Server types you can rent on your Hetzner account, with monthly prices.
+    Prices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rent a box on your own Hetzner account (needs HCLOUD_TOKEN or
+    /// ~/.mellifer/hcloud-token). Asks before it spends money.
+    Rent {
+        /// Short name: lowercase letters, digits and '-'.
+        name: String,
+        /// Hetzner server type, e.g. cx33 (see `mellifer box prices`).
+        #[arg(long = "type")]
+        server_type: String,
+        /// Hetzner location, e.g. fsn1.
+        #[arg(long)]
+        location: String,
+        /// Your ssh public key (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Don't ask (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete a rented box's Hetzner server and everything on it.
+    Release {
+        name: String,
+        /// Don't ask (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
+/// `~/x` → `$HOME/x`.
+fn expand_tilde(p: PathBuf) -> PathBuf {
+    match p.strip_prefix("~") {
+        Ok(rest) => home().join(rest),
+        Err(_) => p,
+    }
+}
+
+/// The first of ~/.ssh/id_ed25519.pub, id_ecdsa.pub, id_rsa.pub that exists.
+fn default_pubkey(home: &std::path::Path) -> Option<PathBuf> {
+    ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+        .iter()
+        .map(|f| home.join(".ssh").join(f))
+        .find(|p| p.is_file())
+}
+
+/// Ask a yes/no question on the terminal. Without a terminal, refuse unless
+/// `--yes` was given.
+fn confirm(question: &str, yes: bool) -> Res<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("not a terminal: pass --yes to confirm".into());
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(is_yes(&line))
+}
+
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn eur(v: f64) -> String {
+    format!("€{v:.2}")
+}
+
+fn print_offers(offers: &[BoxOffer]) {
+    println!(
+        "{:<8} {:>4} {:>6} {:>7}  {:<6} {:>12} {:>12}",
+        "TYPE", "CPU", "RAM", "DISK", "WHERE", "HETZNER/MO", "PRICE/MO"
+    );
+    for o in offers {
+        println!(
+            "{:<8} {:>4} {:>5}G {:>6}G  {:<6} {:>12} {:>12}",
+            o.server_type,
+            o.cores,
+            o.memory_gb,
+            o.disk_gb,
+            o.location,
+            eur(o.hetzner_net_eur),
+            eur(o.price_eur)
+        );
+    }
+    println!("\nThe last column is what Hetzner bills your own account, VAT included.");
 }
 
 #[derive(Subcommand)]
@@ -890,6 +993,135 @@ fn run(cli: Cli) -> Res<()> {
                 f.local_port, f.box_name, f.remote_port
             );
         }
+        Cmd::Box(BoxCmd::Prices { json }) => {
+            let offers: Vec<BoxOffer> = client()?.call(method::BOX_PRICES, ())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&offers)?);
+            } else {
+                print_offers(&offers);
+            }
+        }
+        Cmd::Box(BoxCmd::Rent {
+            name,
+            server_type,
+            location,
+            key,
+            yes,
+        }) => {
+            let key = match key {
+                Some(k) => expand_tilde(k),
+                None => default_pubkey(&home()).ok_or(
+                    "no ssh public key found in ~/.ssh (id_ed25519.pub, id_ecdsa.pub, \
+                     id_rsa.pub); pass --key <file.pub>",
+                )?,
+            };
+            let key = std::path::absolute(&key)?;
+            let mut c = client()?;
+            let offers: Vec<BoxOffer> = c.call(method::BOX_PRICES, ())?;
+            let offer = offers
+                .iter()
+                .find(|o| o.server_type == server_type && o.location == location)
+                .ok_or_else(|| {
+                    format!("Hetzner has no {server_type} in {location}; see: mellifer box prices")
+                })?;
+            println!(
+                "{} in {}: {} cores, {} GB RAM, {} GB disk. {}/month before VAT. Key: {}",
+                offer.server_type,
+                offer.location,
+                offer.cores,
+                offer.memory_gb,
+                offer.disk_gb,
+                eur(offer.hetzner_net_eur),
+                key.display()
+            );
+            let q = format!(
+                "Rent {} in {}? Hetzner bills your account {}/month with VAT.",
+                offer.server_type,
+                offer.location,
+                eur(offer.price_eur)
+            );
+            if !confirm(&q, yes)? {
+                println!("Not renting.");
+                return Ok(());
+            }
+            let b: BoxView = c.call(
+                method::BOX_RENT,
+                BoxRentParams {
+                    name: name.clone(),
+                    server_type: offer.server_type.clone(),
+                    location: offer.location.clone(),
+                    pubkey_path: key,
+                    confirm_price_eur: offer.price_eur,
+                },
+            )?;
+            println!(
+                "Renting {} (this takes a few minutes; Ctrl-C is safe, it carries on).",
+                b.name
+            );
+            let mut last = b.provision.clone();
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let boxes: Vec<BoxView> = c.call(method::BOX_LIST, ())?;
+                let Some(b) = boxes.into_iter().find(|b| b.name == name) else {
+                    return Err(format!("box {name} disappeared").into());
+                };
+                if b.provision != last {
+                    last = b.provision.clone();
+                    match b.provision.as_deref() {
+                        Some("installing") => println!(
+                            "Server is up at {}; installing git, claude and codex…",
+                            b.destination
+                        ),
+                        Some("ready") => {
+                            print_box(&b);
+                            println!(
+                                "\n{name} is ready. Sign in once on the box: ssh {}, then run \
+                                 `claude` and `codex`. Then: mellifer box check {name}",
+                                b.destination
+                            );
+                            break;
+                        }
+                        Some("failed") => {
+                            print_box(&b);
+                            return Err(format!(
+                                "renting {name} failed. If a server was created it still costs \
+                                 money: mellifer box release {name}"
+                            )
+                            .into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Cmd::Box(BoxCmd::Release { name, yes }) => {
+            let mut c = client()?;
+            let boxes: Vec<BoxView> = c.call(method::BOX_LIST, ())?;
+            let b = boxes
+                .iter()
+                .find(|b| b.name == name)
+                .ok_or_else(|| format!("no box named {name:?}"))?;
+            let Some(id) = b.hetzner_id else {
+                return Err(format!(
+                    "box {name} wasn't rented by Mellifer; remove it with: mellifer box rm {name}"
+                )
+                .into());
+            };
+            let q =
+                format!("Release {name}? This deletes Hetzner server {id} and everything on it.");
+            if !confirm(&q, yes)? {
+                println!("Not releasing.");
+                return Ok(());
+            }
+            let _: bool = c.call(
+                method::BOX_RELEASE,
+                BoxReleaseParams {
+                    name: name.clone(),
+                    confirm: true,
+                },
+            )?;
+            println!("Released {name}; Hetzner server {id} is deleted.");
+        }
         Cmd::Daemon(DaemonCmd::Start) => match Client::connect_default() {
             Ok(_) => println!("melliferd is already running."),
             Err(_) => {
@@ -955,6 +1187,67 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["mellifer", "box", "add", "hz1", "root@h"]).is_ok());
         assert!(Cli::try_parse_from(["mellifer", "box", "forward", "hz1", "3000:8080"]).is_ok());
+    }
+
+    #[test]
+    fn rent_and_release_commands() {
+        let cli = Cli::try_parse_from([
+            "mellifer",
+            "box",
+            "rent",
+            "pine",
+            "--type",
+            "cx33",
+            "--location",
+            "fsn1",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Box(BoxCmd::Rent {
+                name,
+                server_type,
+                location,
+                key,
+                yes,
+            }) => {
+                assert_eq!((name.as_str(), server_type.as_str()), ("pine", "cx33"));
+                assert_eq!(location, "fsn1");
+                assert!(key.is_none());
+                assert!(!yes);
+            }
+            _ => panic!("wrong command"),
+        }
+        assert!(
+            Cli::try_parse_from(["mellifer", "box", "rent", "pine", "--location", "fsn1"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["mellifer", "box", "release", "pine", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["mellifer", "box", "prices", "--json"]).is_ok());
+        assert!(is_yes(" Y\n") && is_yes("yes") && !is_yes("") && !is_yes("n"));
+        // Without a terminal, only --yes confirms.
+        assert!(confirm("x?", true).unwrap());
+    }
+
+    #[test]
+    fn default_key_prefers_ed25519() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(default_pubkey(d.path()), None);
+        std::fs::create_dir(d.path().join(".ssh")).unwrap();
+        std::fs::write(d.path().join(".ssh/id_rsa.pub"), "x").unwrap();
+        assert_eq!(
+            default_pubkey(d.path()),
+            Some(d.path().join(".ssh/id_rsa.pub"))
+        );
+        std::fs::write(d.path().join(".ssh/id_ed25519.pub"), "x").unwrap();
+        assert_eq!(
+            default_pubkey(d.path()),
+            Some(d.path().join(".ssh/id_ed25519.pub"))
+        );
+        // The private key is never picked.
+        std::fs::write(d.path().join(".ssh/id_ecdsa"), "x").unwrap();
+        assert_ne!(
+            default_pubkey(d.path()),
+            Some(d.path().join(".ssh/id_ecdsa"))
+        );
     }
 
     #[test]

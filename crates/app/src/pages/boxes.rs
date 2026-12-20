@@ -1,19 +1,26 @@
 //! The boxes page. Reference: docs/screenshots/prototype-boxes.png.
 //!
 //! Demo: the prototype's fleet (`FLEET`, the "this computer" panel, the
-//! attached rented boxes and the internal price table). Live: one box, this
-//! Mac, from the daemon's `status`.
+//! attached rented boxes and the internal price table). Live: this Mac and
+//! the daemon's boxes (reached over the user's own ssh), with connect, rent,
+//! check, forward, terminal and remove/release.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled, canvas, div,
-    point, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, point, prelude::FluentBuilder, px,
 };
-use mellifer_core::RunStatus;
-use mellifer_protocol::StatusResult;
-use mellifer_ui::{BtnKind, button, button_sm, c, color::*, hsla, mono_text, text};
+use gpui_component::input::{InputEvent, InputState};
+use mellifer_core::{RunStatus, remote};
+use mellifer_protocol::{BoxHealth, BoxView, StatusResult, method};
+use mellifer_ui::{
+    BtnKind, Tone, button, button_sm, c, color::*, hsla, mono_text, pill_tone, text,
+};
+use serde_json::{Value, json};
 
-use super::{empty, kpi, kpis, lab, rank, say, toggle, top};
+use super::{empty, kpi, kpis, lab, rank, say, text_box, toggle, top};
+use crate::live::{Command, box_method};
+use crate::model::{Fleet, Reply};
 use crate::toast;
 use crate::view::MainView;
 
@@ -36,6 +43,26 @@ pub struct State {
     folders: usize,
     /// Demo: when "Sync now" last ran ("today, 14:05").
     synced: Option<String>,
+    /// Live: the "Connect your own" form is open.
+    pub(crate) connect_open: bool,
+    /// Live: why the connect form's input was refused before sending.
+    pub(crate) connect_err: Option<String>,
+    /// Live: the "Rent a box" panel is open.
+    rent_open: bool,
+    /// Live: chosen location chip.
+    rent_loc: Option<String>,
+    /// Live: chosen (server type, location).
+    rent_pick: Option<(String, String)>,
+    /// Live: showing the price confirmation.
+    rent_confirm: bool,
+    /// Live: the name and key confirmed for renting.
+    rent_name: Option<String>,
+    rent_key: String,
+    rent_err: Option<String>,
+    /// Live: the box whose port-forward input is open.
+    fwd_open: Option<String>,
+    /// Live: the box waiting for remove/release confirmation.
+    confirm_rm: Option<String>,
 }
 
 impl Default for State {
@@ -47,6 +74,17 @@ impl Default for State {
             asleep: Vec::new(),
             folders: 0,
             synced: None,
+            connect_open: false,
+            connect_err: None,
+            rent_open: false,
+            rent_loc: None,
+            rent_pick: None,
+            rent_confirm: false,
+            rent_name: None,
+            rent_key: DEFAULT_PUBKEY.into(),
+            rent_err: None,
+            fwd_open: None,
+            confirm_rm: None,
         }
     }
 }
@@ -70,8 +108,8 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     if v.model.demo {
         return render_demo(v, cx);
     }
-    match &v.model.live {
-        Some(s) => render_live(s),
+    match v.model.live.clone() {
+        Some(s) => render_live(v, &s, cx),
         None => page()
             .child(top("Boxes", None, div()))
             .child(empty(
@@ -136,13 +174,279 @@ pub(crate) fn live_box(s: &StatusResult) -> LiveBox {
     }
 }
 
-fn render_live(s: &StatusResult) -> AnyElement {
+/// The text boxes of the live forms (made in `pages::Inputs::new`).
+pub struct Inputs {
+    /// Connect your own: box name.
+    pub name: Entity<InputState>,
+    /// Connect your own: ssh destination.
+    pub dest: Entity<InputState>,
+    /// Forward a port: `remote[:local]`.
+    pub port: Entity<InputState>,
+    /// Rent a box: name.
+    pub rent_name: Entity<InputState>,
+    /// Rent a box: public key path.
+    pub rent_key: Entity<InputState>,
+}
+
+impl Inputs {
+    pub fn new(window: &mut Window, cx: &mut Context<MainView>) -> Inputs {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("build-box"));
+        let dest = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("user@host, an ssh alias or ssh://host:22")
+        });
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder("3000 or 3000:8080"));
+        let rent_name = cx.new(|cx| InputState::new(window, cx).placeholder("cloud-box"));
+        let rent_key = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_PUBKEY));
+        for s in [&name, &dest] {
+            cx.subscribe_in(s, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    connect(this, window, cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe_in(&port, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev
+                && let Some(b) = this.pages.boxes.fwd_open.clone()
+            {
+                forward(this, &b, window, cx);
+            }
+        })
+        .detach();
+        Inputs {
+            name,
+            dest,
+            port,
+            rent_name,
+            rent_key,
+        }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        [
+            &self.name,
+            &self.dest,
+            &self.port,
+            &self.rent_name,
+            &self.rent_key,
+        ]
+        .into_iter()
+    }
+}
+
+const DEFAULT_PUBKEY: &str = "~/.ssh/id_ed25519.pub";
+
+/// Tags of the answers in `Model::replies`.
+const T_ADD: &str = "box.add";
+const T_PRICES: &str = "box.prices";
+const T_RENT: &str = "box.rent";
+
+fn tag(kind: &str, name: &str) -> String {
+    format!("{kind}:{name}")
+}
+
+/// One server type at one location, from `box.prices`. Parsed leniently so
+/// a daemon that adds or drops a field doesn't break the list.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Offer {
+    pub server_type: String,
+    pub description: String,
+    pub cores: f64,
+    pub memory_gb: f64,
+    pub disk_gb: f64,
+    pub location: String,
+    /// What Hetzner charges per month, before VAT.
+    pub hetzner_net_eur: f64,
+    /// What the user pays per month.
+    pub price_eur: f64,
+}
+
+/// The offers in a `box.prices` answer (a list, or `{offers: [...]}`).
+pub(crate) fn parse_offers(v: &Value) -> Vec<Offer> {
+    let list = v
+        .as_array()
+        .or_else(|| v["offers"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    list.into_iter()
+        .filter_map(|o| serde_json::from_value::<Offer>(o).ok())
+        .filter(|o| !o.server_type.is_empty())
+        .collect()
+}
+
+/// Distinct locations, in the order they first appear.
+pub(crate) fn locations(offers: &[Offer]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for o in offers {
+        if !out.contains(&o.location) {
+            out.push(o.location.clone());
+        }
+    }
+    out
+}
+
+/// `€4.51`, or `€12` for whole euros.
+pub(crate) fn eur(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("€{}", thousands(v.round() as u64))
+    } else {
+        format!("€{v:.2}")
+    }
+}
+
+/// `git version 2.43.0` → `2.43.0`; `2.1.353 (Claude Code)` → `2.1.353`.
+pub(crate) fn short_version(s: &str) -> String {
+    s.split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(s)
+        .trim_end_matches(',')
+        .to_string()
+}
+
+/// `3000` → (3000, None); `3000:8080` → (3000, Some(8080)).
+pub(crate) fn parse_port(s: &str) -> Option<(u16, Option<u16>)> {
+    let s = s.trim().trim_start_matches(':');
+    match s.split_once(':') {
+        Some((r, l)) => {
+            let r: u16 = r.trim().parse().ok().filter(|p| *p > 0)?;
+            let l: u16 = l.trim().parse().ok().filter(|p| *p > 0)?;
+            Some((r, Some(l)))
+        }
+        None => Some((s.parse().ok().filter(|p: &u16| *p > 0)?, None)),
+    }
+}
+
+/// `~/x` → `$HOME/x`, so the daemon gets an absolute path.
+fn expand_home(p: &str) -> String {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if !home.is_empty() => format!("{home}/{rest}"),
+        _ => p.to_string(),
+    }
+}
+
+/// Send a box command; its answer shows up under `tag`.
+fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+    v.model.replies.insert(tag.to_string(), Reply::Pending);
+    v.backend.send(Command::Rpc {
+        tag: tag.to_string(),
+        method: method.to_string(),
+        params,
+    });
+}
+
+fn reply<'a>(v: &'a MainView, tag: &str) -> Option<&'a Reply> {
+    v.model.replies.get(tag)
+}
+
+fn pending(v: &MainView, tag: &str) -> bool {
+    matches!(reply(v, tag), Some(Reply::Pending))
+}
+
+fn input_value(s: &Entity<InputState>, cx: &App) -> String {
+    s.read(cx).value().trim().to_string()
+}
+
+/// "Connect your own": check the name and destination here, then `box.add`.
+fn connect(v: &mut MainView, _window: &mut Window, cx: &mut Context<MainView>) {
+    let name = input_value(&v.inputs.bx.name, cx);
+    let dest = input_value(&v.inputs.bx.dest, cx);
+    let st = &mut v.pages.boxes;
+    st.connect_err = None;
+    if let Err(e) = remote::validate_box_name(&name) {
+        st.connect_err = Some(e.to_string());
+    } else if let Err(e) = remote::validate_destination(&dest) {
+        st.connect_err = Some(e.to_string());
+    }
+    if v.pages.boxes.connect_err.is_some() {
+        cx.notify();
+        return;
+    }
+    rpc(
+        v,
+        T_ADD,
+        method::BOX_ADD,
+        json!({"name": name, "destination": dest}),
+    );
+    cx.notify();
+}
+
+fn forward(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let raw = input_value(&v.inputs.bx.port, cx);
+    let t = tag("forward", name);
+    match parse_port(&raw) {
+        Some((remote, local)) => {
+            rpc(
+                v,
+                &t,
+                method::BOX_FORWARD,
+                json!({"name": name, "remote_port": remote, "local_port": local}),
+            );
+            v.inputs
+                .bx
+                .port
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            v.pages.boxes.fwd_open = None;
+        }
+        None => {
+            v.model.replies.insert(
+                t,
+                Reply::Err(format!("{raw:?} is not a port: use 3000 or 3000:8080")),
+            );
+        }
+    }
+    cx.notify();
+}
+
+fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> AnyElement {
+    let st = &v.pages.boxes;
     let b = live_box(s);
+    let fleet = v.model.fleet.clone().unwrap_or_default();
+    let n_rented = fleet.boxes.iter().filter(|b| b.rented()).count();
+    let n_own = fleet.boxes.len() - n_rented;
+    let on_mac = s
+        .crews
+        .iter()
+        .flat_map(|cv| cv.goals.iter())
+        .flat_map(|g| g.runs.iter())
+        .filter(|r| r.status == RunStatus::Running && !fleet.run_boxes.contains_key(&r.id))
+        .count();
+    let on_boxes = b.running_runs - on_mac.min(b.running_runs);
+
     let right = div()
         .flex()
         .gap(px(8.))
-        .child(button(BtnKind::Default).child("Connect your own"))
-        .child(button(BtnKind::Primary).child("Rent a box"));
+        .child(
+            button(BtnKind::Default)
+                .id("bx-connect")
+                .cursor_pointer()
+                .child("Connect your own")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    let st = &mut this.pages.boxes;
+                    st.connect_open = !st.connect_open;
+                    st.rent_open = false;
+                    if st.connect_open {
+                        this.inputs.bx.name.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            button(BtnKind::Primary)
+                .id("bx-rent")
+                .cursor_pointer()
+                .child("Rent a box")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let st = &mut this.pages.boxes;
+                    st.rent_open = !st.rent_open;
+                    st.connect_open = false;
+                    st.rent_confirm = false;
+                    if st.rent_open && !matches!(reply(this, T_PRICES), Some(Reply::Ok(_))) {
+                        rpc(this, T_PRICES, box_method::PRICES, json!({}));
+                    }
+                    cx.notify();
+                })),
+        );
 
     let mut crews = div()
         .flex_1()
@@ -154,8 +458,14 @@ fn render_live(s: &StatusResult) -> AnyElement {
         crews = crews
             .child(text("No crews yet. Add one with mellifer crew add.", 13., MUTE).mt(px(8.)));
     }
-    for (name, repo) in &b.crews {
-        crews = crews.child(prm(name.clone(), repo.clone(), toggle(true)));
+    for ((name, repo), cv) in b.crews.iter().zip(&s.crews) {
+        let placing = fleet
+            .crew_boxes
+            .get(&cv.crew.id)
+            .filter(|cb| cb.run_mode != remote::RunMode::Local && !cb.boxes.is_empty())
+            .map(|cb| format!(" · workers {} → {}", cb.run_mode, cb.boxes.join(", ")))
+            .unwrap_or_default();
+        crews = crews.child(prm(name.clone(), format!("{repo}{placing}"), toggle(true)));
     }
 
     let sleeps = div()
@@ -171,6 +481,7 @@ fn render_live(s: &StatusResult) -> AnyElement {
         ));
 
     let panel = div()
+        .flex_none()
         .bg(c(RAI))
         .rounded(px(14.))
         .border_1()
@@ -202,31 +513,850 @@ fn render_live(s: &StatusResult) -> AnyElement {
         )
         .child(div().flex().gap(px(22.)).child(crews).child(sleeps));
 
-    let body = rank("boxes-rank")
-        .child(panel)
-        .child(kpis(vec![
-            kpi(
-                "Running now",
-                b.running_runs.to_string(),
-                Some("runs on this Mac".into()),
-            ),
-            kpi(
-                "Agents running",
-                b.agents_running.to_string(),
-                Some(format!("{} queued", b.queued).into()),
-            ),
-            kpi("Rented boxes", "—", Some("not in this build".into())),
-            kpi("Your own boxes", "1", Some("this Mac".into())),
-        ]))
-        .child(div().py(px(40.)).flex().child(empty(
-            "Rented and remote boxes are not in this build",
-            "Every crew runs on this Mac for now.",
+    let mut body = rank("boxes-rank");
+    if st.connect_open {
+        body = body.child(connect_panel(v, cx));
+    }
+    if st.rent_open {
+        body = body.child(rent_panel(v, cx));
+    }
+    body = body.child(panel).child(kpis(vec![
+        kpi(
+            "Running now",
+            b.running_runs.to_string(),
+            Some(format!("{on_mac} on this Mac · {on_boxes} on boxes").into()),
+        ),
+        kpi(
+            "Agents running",
+            b.agents_running.to_string(),
+            Some(format!("{} queued", b.queued).into()),
+        ),
+        kpi(
+            "Rented boxes",
+            n_rented.to_string(),
+            Some("on your Hetzner account".into()),
+        ),
+        kpi(
+            "Your own boxes",
+            (n_own + 1).to_string(),
+            Some(if n_own == 0 {
+                "this Mac".into()
+            } else {
+                format!("this Mac + {n_own} over ssh").into()
+            }),
+        ),
+    ]));
+    if fleet.boxes.is_empty() {
+        body = body.child(div().py(px(40.)).flex().child(empty(
+            "No boxes yet",
+            "Connect a machine you can ssh into, or rent one on your own Hetzner account. Until then every crew runs on this Mac.",
         )));
+    } else {
+        body = body.child(live_table(v, &fleet, cx));
+    }
+    body = body.child(text(
+        "Boxes are reached with your own ssh: no open ports on this Mac and nothing extra on the box. Code moves with git over ssh; merges, proof and pull requests stay on this Mac. Sign in to claude or codex on a box yourself, once.",
+        13.5,
+        MUTE,
+    ));
 
+    let total = fleet.boxes.len() + 1;
+    let sub = if fleet.boxes.is_empty() {
+        "1 box · this Mac".to_string()
+    } else {
+        format!("{total} boxes · this Mac + {} over ssh", fleet.boxes.len())
+    };
     page()
-        .child(top("Boxes", Some("1 box · this Mac".into()), right))
+        .child(top("Boxes", Some(sub.into()), right))
         .child(body)
         .into_any_element()
+}
+
+/// The panel card used by the live forms.
+fn form_card() -> Div {
+    div()
+        .flex_none()
+        .bg(c(RAI))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(c(LINE))
+        .py(px(16.))
+        .px(px(18.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+}
+
+fn err_text(e: impl Into<SharedString>) -> Div {
+    text(e, 13., RED).line_height(px(19.))
+}
+
+/// One line about a check: tools and versions, or why it failed.
+fn check_line(view: &BoxView) -> (String, bool) {
+    match &view.check {
+        None => ("Not checked yet.".into(), false),
+        Some(c) if !c.reachable => (
+            c.error
+                .clone()
+                .unwrap_or_else(|| "ssh could not reach it.".into()),
+            false,
+        ),
+        Some(c) => {
+            let v = |n: &str, x: &Option<String>| match x {
+                Some(x) => format!("{n} {}", short_version(x)),
+                None => format!("no {n}"),
+            };
+            let mut s = format!(
+                "{} · {} · {}",
+                v("git", &c.git),
+                v("claude", &c.claude),
+                v("codex", &c.codex)
+            );
+            if let Some(ms) = c.latency_ms {
+                s.push_str(&format!(" · {ms} ms"));
+            }
+            if let Some(e) = &c.error {
+                s.push_str(&format!(" · {e}"));
+            }
+            (s, c.healthy())
+        }
+    }
+}
+
+/// "Connect your own": name + ssh destination → `box.add`, then the check.
+/// Also used by Settings › Boxes.
+pub(crate) fn connect_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let st = &v.pages.boxes;
+    let busy = pending(v, T_ADD);
+    let mut card = form_card()
+        .child(h4("Connect your own box"))
+        .child(text(
+            "Any machine this Mac can reach with ssh: a Linux server, a desktop under the desk, another Mac. Mellifer runs your own ssh with your config and agent, and never reads your keys.",
+            13.,
+            MUTE,
+        ).line_height(px(19.)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(text_box(v, &v.inputs.bx.name).w(px(180.)).flex_none())
+                .child(text_box(v, &v.inputs.bx.dest).flex_1().min_w_0())
+                .child(
+                    button(BtnKind::Primary)
+                        .id("bx-add-go")
+                        .cursor_pointer()
+                        .child(if busy { "Checking…" } else { "Connect" })
+                        .when(!busy, |b| {
+                            b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                connect(this, window, cx)
+                            }))
+                        }),
+                ),
+        )
+        .child(text(
+            "Name: lowercase letters, digits and -. Destination: what you'd type after ssh. The check runs ssh, git --version and claude --version on the box.",
+            12.5,
+            DIM,
+        ));
+    if let Some(e) = &st.connect_err {
+        card = card.child(err_text(e.clone()));
+    }
+    match reply(v, T_ADD) {
+        Some(Reply::Err(e)) => card = card.child(err_text(e.clone())),
+        Some(Reply::Ok(val)) => {
+            if let Ok(view) = serde_json::from_value::<BoxView>(val.clone()) {
+                let (line, ok) = check_line(&view);
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(pill_tone(
+                            if ok { "healthy" } else { "failing" },
+                            if ok { Tone::Sage } else { Tone::Red },
+                        ))
+                        .child(mono_text(view.name.clone(), 13., INK))
+                        .child(text(line, 13., if ok { MUTE } else { RED })),
+                );
+                if view.check.as_ref().is_some_and(|c| c.claude.is_none()) {
+                    card = card.child(text(
+                        format!(
+                            "Install claude on the box and sign in there once: ssh {} then run claude.",
+                            view.destination
+                        ),
+                        12.5,
+                        DIM,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    card
+}
+
+/// "Rent a box": prices → pick → confirm the exact monthly price → `box.rent`.
+fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let st = &v.pages.boxes;
+    let mut card = form_card().child(
+        div()
+            .flex()
+            .items_center()
+            .child(h4("Rent a box on your Hetzner account"))
+            .child(
+                text(
+                    "melliferd uses your own HCLOUD_TOKEN. You can release it here any time.",
+                    12.5,
+                    MUTE,
+                )
+                .ml_auto(),
+            ),
+    );
+
+    // After renting: follow the new box in the status.
+    if let Some(r) = reply(v, T_RENT) {
+        let name = st.rent_name.clone().unwrap_or_default();
+        match r {
+            Reply::Pending => {
+                return card.child(text(format!("Renting {name} from Hetzner…"), 13.5, INK2));
+            }
+            Reply::Err(e) => {
+                card = card.child(err_text(e.clone()));
+            }
+            Reply::Ok(_) => {
+                let fleet = v.model.fleet.clone().unwrap_or_default();
+                let state = fleet
+                    .find(&name)
+                    .map(|b| match b.provision.as_deref() {
+                        Some("renting") => "renting the server…".to_string(),
+                        Some("installing") => {
+                            "installing git, claude and codex (a few minutes)…".to_string()
+                        }
+                        Some("failed") => "setup failed; see the box's check below".to_string(),
+                        Some("ready") | None => match b.view.health {
+                            BoxHealth::Ok => "ready".to_string(),
+                            _ => b.meta(),
+                        },
+                        Some(o) => o.to_string(),
+                    })
+                    .unwrap_or_else(|| "waiting for melliferd…".into());
+                return card
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(mono_text(name.clone(), 14., INK).font_weight(FontWeight::SEMIBOLD))
+                            .child(text(state, 13.5, INK2)),
+                    )
+                    .child(text(
+                        "When it's ready, sign in once on the box: open its Terminal and run claude.",
+                        12.5,
+                        DIM,
+                    ))
+                    .child(
+                        div().flex().child(
+                            button_sm(BtnKind::Default)
+                                .id("bx-rent-done")
+                                .cursor_pointer()
+                                .child("Done")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.backend.clear_reply(T_RENT);
+                                    this.model.replies.remove(T_RENT);
+                                    let st = &mut this.pages.boxes;
+                                    st.rent_open = false;
+                                    st.rent_confirm = false;
+                                    st.rent_pick = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
+        }
+    }
+
+    let offers = match reply(v, T_PRICES) {
+        None | Some(Reply::Pending) => {
+            return card.child(text("Loading prices from Hetzner…", 13.5, MUTE));
+        }
+        Some(Reply::Err(e)) => {
+            return card.child(err_text(e.clone())).child(
+                div().flex().child(
+                    button_sm(BtnKind::Default)
+                        .id("bx-prices-retry")
+                        .cursor_pointer()
+                        .child("Try again")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            rpc(this, T_PRICES, box_method::PRICES, json!({}));
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        Some(Reply::Ok(val)) => parse_offers(val),
+    };
+    if offers.is_empty() {
+        return card.child(text("Hetzner returned no server types.", 13.5, MUTE));
+    }
+    let locs = locations(&offers);
+    let loc = st
+        .rent_loc
+        .clone()
+        .filter(|l| locs.contains(l))
+        .unwrap_or_else(|| locs[0].clone());
+    let picked = st
+        .rent_pick
+        .as_ref()
+        .and_then(|(t, l)| {
+            offers
+                .iter()
+                .find(|o| &o.server_type == t && &o.location == l)
+        })
+        .cloned();
+
+    if st.rent_confirm
+        && let Some(o) = &picked
+    {
+        let name = st.rent_name.clone().unwrap_or_default();
+        let price = o.price_eur;
+        return card
+            .child(
+                text(
+                    format!(
+                        "Rent {} in {} as {name} for {} a month with VAT?",
+                        o.server_type,
+                        o.location,
+                        eur(price)
+                    ),
+                    15.,
+                    INK,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(text(
+                format!(
+                    "Hetzner bills your own account ({} before VAT), by the hour until you release the box. {}",
+                    eur(o.hetzner_net_eur),
+                    o.description
+                ),
+                13.,
+                MUTE,
+            ))
+            .when_some(st.rent_err.clone(), |d, e| d.child(err_text(e)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        button(BtnKind::Primary)
+                            .id("bx-rent-go")
+                            .cursor_pointer()
+                            .child(format!("Rent for {} a month", eur(price)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let st = &this.pages.boxes;
+                                let Some((t, l)) = st.rent_pick.clone() else {
+                                    return;
+                                };
+                                let name = st.rent_name.clone().unwrap_or_default();
+                                let key = expand_home(&st.rent_key);
+                                rpc(
+                                    this,
+                                    T_RENT,
+                                    box_method::RENT,
+                                    json!({
+                                        "name": name,
+                                        "server_type": t,
+                                        "location": l,
+                                        "pubkey_path": key,
+                                        "confirm_price_eur": price,
+                                    }),
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button(BtnKind::Ghost)
+                            .id("bx-rent-back")
+                            .cursor_pointer()
+                            .child("Back")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pages.boxes.rent_confirm = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+    }
+
+    // Location chips.
+    let mut chips = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.))
+        .items_center()
+        .child(lab("Location").mr(px(6.)));
+    for (ix, l) in locs.iter().enumerate() {
+        let on = *l == loc;
+        let l2 = l.clone();
+        chips = chips.child(
+            div()
+                .id(("bx-loc", ix))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(c(if on { BORDER_STRONG } else { LINE2 }))
+                .when(on, |d| d.bg(c(HI)))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(mono_text(l.clone(), 12.5, if on { INK } else { MUTE }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pages.boxes.rent_loc = Some(l2.clone());
+                    cx.notify();
+                })),
+        );
+    }
+    card = card.child(chips);
+
+    // Server types at that location.
+    let mut list = div().flex().flex_col();
+    for (ix, o) in offers.iter().filter(|o| o.location == loc).enumerate() {
+        let on = picked
+            .as_ref()
+            .is_some_and(|p| p.server_type == o.server_type && p.location == o.location);
+        let pick = (o.server_type.clone(), o.location.clone());
+        list = list.child(
+            div()
+                .id(("bx-offer", ix))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .px(px(10.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(c(HI)))
+                .when(!on, |d| d.hover(|s| s.bg(c(HOVER))))
+                .child(radio(on))
+                .child(
+                    mono_text(o.server_type.clone(), 13.5, INK)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(80.))
+                        .flex_none(),
+                )
+                .child(
+                    text(
+                        format!(
+                            "{} vCPU · {} GB · {} GB disk",
+                            o.cores, o.memory_gb, o.disk_gb
+                        ),
+                        13.,
+                        INK2,
+                    )
+                    .w(px(220.))
+                    .flex_none(),
+                )
+                .child(
+                    text(o.description.clone(), 12.5, MUTE)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(mono_text(
+                            format!("{} / month incl. VAT", eur(o.price_eur)),
+                            13.5,
+                            INK,
+                        ))
+                        .child(mono_text(
+                            format!("Hetzner {} net", eur(o.hetzner_net_eur)),
+                            11.5,
+                            DIM,
+                        )),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pages.boxes.rent_pick = Some(pick.clone());
+                    cx.notify();
+                })),
+        );
+    }
+    card = card.child(list);
+
+    card.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(lab("Name"))
+            .child(text_box(v, &v.inputs.bx.rent_name).w(px(180.)).flex_none())
+            .child(lab("Public key"))
+            .child(text_box(v, &v.inputs.bx.rent_key).flex_1().min_w_0())
+            .child(
+                button(BtnKind::Primary)
+                    .id("bx-rent-next")
+                    .cursor_pointer()
+                    .child("Continue")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let name = this.inputs.bx.rent_name.read(cx).value().trim().to_string();
+                        let key = this.inputs.bx.rent_key.read(cx).value().trim().to_string();
+                        let st = &mut this.pages.boxes;
+                        st.rent_err = None;
+                        if st.rent_pick.is_none() {
+                            st.rent_err = Some("Pick a server type first.".into());
+                        } else if let Err(e) = remote::validate_box_name(&name) {
+                            st.rent_err = Some(e.to_string());
+                        } else if key.is_empty() {
+                            st.rent_err = Some("Give the public key the box should accept.".into());
+                        } else {
+                            st.rent_name = Some(name);
+                            st.rent_key = key;
+                            st.rent_confirm = true;
+                        }
+                        cx.notify();
+                    })),
+            ),
+    )
+    .when_some(st.rent_err.clone(), |d, e| d.child(err_text(e)))
+}
+
+/// Live fleet table column widths: box, status, agents, tools, forwards.
+const LW: [f32; 5] = [230., 150., 80., 250., 170.];
+
+fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
+    let st = &v.pages.boxes;
+    let head = |t: &'static str, w: f32| text(t, 13., MUTE).w(px(w)).flex_none();
+    let mut t = div().flex_none().flex().flex_col().gap(px(8.)).child(
+        flt_row()
+            .px(px(16.))
+            .pb(px(2.))
+            .child(head("Box", LW[0]))
+            .child(head("Status", LW[1]))
+            .child(head("Agents", LW[2]))
+            .child(head("Tools", LW[3]))
+            .child(head("Forwards", LW[4])),
+    );
+    for (ix, fb) in fleet.boxes.iter().enumerate() {
+        let b = &fb.view;
+        let name = b.name.clone();
+        let healthy = b.health == BoxHealth::Ok && !fb.installing();
+        let (label, tone) = if fb.installing() {
+            ("installing", Tone::Amb)
+        } else {
+            match b.health {
+                BoxHealth::Ok => ("healthy", Tone::Sage),
+                BoxHealth::Failing => ("failing", Tone::Red),
+                BoxHealth::Unknown => ("unchecked", Tone::Mute),
+            }
+        };
+        let own = !fb.rented();
+        let badge = div()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c(LINE2))
+            .when(own, |d| d.border_dashed())
+            .child(
+                text(
+                    if own { "Your own" } else { "Rented" },
+                    12.,
+                    if own { MUTE } else { INK2 },
+                )
+                .line_height(px(15.)),
+            );
+        let tools: Div = match &b.check {
+            Some(ch) if ch.reachable => {
+                let line = |n: &'static str, x: &Option<String>| {
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(mono_text(n, 12.5, MUTE).w(px(48.)).flex_none())
+                        .child(match x {
+                            Some(x) => mono_text(short_version(x), 12.5, INK2),
+                            None => mono_text("missing", 12.5, RED),
+                        })
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(line("git", &ch.git))
+                    .child(line("claude", &ch.claude))
+                    .child(line("codex", &ch.codex))
+            }
+            Some(ch) => text(
+                ch.error.clone().unwrap_or_else(|| "unreachable".into()),
+                12.5,
+                RED,
+            ),
+            None => text("not checked yet", 12.5, DIM),
+        };
+        let mut fwd = div().flex().flex_col().gap(px(3.));
+        if b.forwards.is_empty() {
+            fwd = fwd.child(mono_text("none", 12.5, DIM));
+        }
+        for (fi, f) in b.forwards.iter().enumerate() {
+            let n2 = name.clone();
+            let local = f.local_port;
+            fwd = fwd.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(mono_text(
+                        format!(":{} → localhost:{}", f.remote_port, f.local_port),
+                        12.5,
+                        INK2,
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("bx-unfwd-{ix}-{fi}")))
+                            .cursor_pointer()
+                            .child(mono_text("×", 13., MUTE))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                rpc(
+                                    this,
+                                    &tag("forward", &n2),
+                                    method::BOX_UNFORWARD,
+                                    json!({"name": n2, "local_port": local}),
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        let status = div()
+            .w(px(LW[1]))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(ecg(!healthy))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(pill_tone(label, tone))
+                    .when_some(b.latency_ms.filter(|_| healthy), |d, ms| {
+                        d.child(mono_text(format!("{ms} ms"), 12.5, MUTE))
+                    }),
+            );
+
+        let top_line = flt_row()
+            .items_start()
+            .child(
+                div()
+                    .w(px(LW[0]))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                mono_text(name.clone(), 14.5, INK)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(badge),
+                    )
+                    .child(
+                        mono_text(b.destination.clone(), 12.5, MUTE)
+                            .mt(px(3.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    ),
+            )
+            .child(status)
+            .child(
+                mono_text(
+                    format!(
+                        "{} agent{}",
+                        b.running,
+                        if b.running == 1 { "" } else { "s" }
+                    ),
+                    13.5,
+                    INK,
+                )
+                .w(px(LW[2]))
+                .flex_none(),
+            )
+            .child(tools.w(px(LW[3])).flex_none())
+            .child(fwd.w(px(LW[4])).flex_none());
+
+        // Actions.
+        let checking = pending(v, &tag("check", &name));
+        let n_check = name.clone();
+        let n_fwd = name.clone();
+        let n_term = name.clone();
+        let d_term = b.destination.clone();
+        let n_rm = name.clone();
+        let release = fb.hetzner_id.is_some();
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                button_sm(BtnKind::Default)
+                    .id(SharedString::from(format!("bx-check-{ix}")))
+                    .cursor_pointer()
+                    .child(if checking { "Checking…" } else { "Check" })
+                    .when(!checking, |d| {
+                        d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            rpc(
+                                this,
+                                &tag("check", &n_check),
+                                method::BOX_CHECK,
+                                json!({"name": n_check}),
+                            );
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .child(
+                button_sm(BtnKind::Default)
+                    .id(SharedString::from(format!("bx-fwd-{ix}")))
+                    .cursor_pointer()
+                    .child("Forward a port")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let st = &mut this.pages.boxes;
+                        st.fwd_open = if st.fwd_open.as_deref() == Some(n_fwd.as_str()) {
+                            None
+                        } else {
+                            Some(n_fwd.clone())
+                        };
+                        if st.fwd_open.is_some() {
+                            this.inputs.bx.port.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button_sm(BtnKind::Default)
+                    .id(SharedString::from(format!("bx-term-{ix}")))
+                    .cursor_pointer()
+                    .child("Terminal")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        crate::tabs::open_box_terminal(this, &n_term, &d_term, cx);
+                    })),
+            )
+            .child(
+                button_sm(BtnKind::Ghost)
+                    .id(SharedString::from(format!("bx-rm-{ix}")))
+                    .cursor_pointer()
+                    .child(if release { "Release" } else { "Remove" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.pages.boxes.confirm_rm = Some(n_rm.clone());
+                        cx.notify();
+                    })),
+            );
+        if st.fwd_open.as_deref() == Some(name.as_str()) {
+            let n_go = name.clone();
+            actions = actions
+                .child(div().w(px(10.)))
+                .child(text_box(v, &v.inputs.bx.port).w(px(170.)).h(px(30.)))
+                .child(
+                    button_sm(BtnKind::Primary)
+                        .id(SharedString::from(format!("bx-fwd-go-{ix}")))
+                        .cursor_pointer()
+                        .child("Forward")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            forward(this, &n_go, window, cx);
+                        })),
+                )
+                .child(text("remote port[:local port], on localhost", 12.5, DIM));
+        }
+
+        let mut row = div()
+            .flex_none()
+            .py(px(14.))
+            .px(px(16.))
+            .border_1()
+            .border_color(c(LINE))
+            .rounded(px(13.))
+            .bg(c(RAI))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(top_line)
+            .child(actions);
+
+        for kind in ["check", "forward", "remove"] {
+            if let Some(Reply::Err(e)) = reply(v, &tag(kind, &name)) {
+                row = row.child(err_text(e.clone()));
+            }
+        }
+        if st.confirm_rm.as_deref() == Some(name.as_str()) {
+            let n_yes = name.clone();
+            let msg = if release {
+                format!(
+                    "Release {name}? This deletes the Hetzner server and its disk, and its billing stops. Work on it that isn't fetched back is lost."
+                )
+            } else {
+                format!(
+                    "Remove {name} from Mellifer? The machine itself is untouched; crews stop placing work on it."
+                )
+            };
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(8.))
+                    .px(px(12.))
+                    .rounded(px(9.))
+                    .bg(c(REDB))
+                    .child(text(msg, 13., INK).flex_1().min_w_0())
+                    .child(
+                        button_sm(BtnKind::Default)
+                            .id(SharedString::from(format!("bx-rm-yes-{ix}")))
+                            .cursor_pointer()
+                            .text_color(c(RED))
+                            .child(if release { "Release" } else { "Remove" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let t = tag("remove", &n_yes);
+                                if release {
+                                    rpc(
+                                        this,
+                                        &t,
+                                        box_method::RELEASE,
+                                        json!({"name": n_yes, "confirm": true}),
+                                    );
+                                } else {
+                                    rpc(this, &t, method::BOX_REMOVE, json!({"name": n_yes}));
+                                }
+                                this.pages.boxes.confirm_rm = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button_sm(BtnKind::Ghost)
+                            .id(SharedString::from(format!("bx-rm-no-{ix}")))
+                            .cursor_pointer()
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pages.boxes.confirm_rm = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        t = t.child(row);
+    }
+    t
 }
 
 // ------------------------------------------------------------------ demo
@@ -1297,6 +2427,38 @@ mod tests {
         assert!(b.awake);
         assert_eq!(b.running_runs, 2);
         assert_eq!(b.crews, vec![("stats crew".into(), "/tmp/stats".into())]);
+    }
+
+    #[test]
+    fn offers_parse_leniently() {
+        let v = serde_json::json!([
+            {"server_type": "cx32", "description": "Shared vCPU", "cores": 4, "memory_gb": 8,
+             "disk_gb": 80, "location": "fsn1", "hetzner_net_eur": 6.8, "price_eur": 9},
+            {"server_type": "cx32", "location": "nbg1", "price_eur": 9.5},
+            {"description": "no type"},
+            "junk"
+        ]);
+        let o = parse_offers(&v);
+        assert_eq!(o.len(), 2);
+        assert_eq!(o[0].cores, 4.);
+        assert_eq!(locations(&o), vec!["fsn1", "nbg1"]);
+        assert_eq!(parse_offers(&serde_json::json!({"offers": v})).len(), 2);
+        assert_eq!(eur(9.), "€9");
+        assert_eq!(eur(9.5), "€9.50");
+        assert_eq!(eur(1299.), "€1,299");
+    }
+
+    #[test]
+    fn ports_and_versions() {
+        assert_eq!(parse_port("3000"), Some((3000, None)));
+        assert_eq!(parse_port(" :3000:8080 "), Some((3000, Some(8080))));
+        assert_eq!(parse_port("0"), None);
+        assert_eq!(parse_port("x"), None);
+        assert_eq!(parse_port("3000:"), None);
+        assert_eq!(short_version("git version 2.43.0"), "2.43.0");
+        assert_eq!(short_version("2.1.353 (Claude Code)"), "2.1.353");
+        assert_eq!(short_version("codex-cli 0.179.0"), "0.179.0");
+        assert_eq!(short_version("weird"), "weird");
     }
 
     #[test]

@@ -35,10 +35,33 @@ mellifer box add <name> <ssh-destination>     # checks ssh, git, claude, codex
 mellifer box list                              # health, latency, running work
 mellifer box rm <name>
 mellifer box forward <name> <port>[:<local>]   # port to localhost
-mellifer box rent <name> --type cx32 --location fsn1   # needs HCLOUD_TOKEN
-mellifer box release <name>                    # deletes the Hetzner server
+mellifer box prices                            # types, locations, monthly prices
+mellifer box rent <name> --type cx33 --location fsn1 [--key ~/.ssh/id_ed25519.pub] [--yes]
+mellifer box release <name> [--yes]            # deletes the Hetzner server
 mellifer crew set <crew> --boxes a,b --run overflow
 ```
 
 Renting and releasing cost the user money: the CLI asks for confirmation and
-the app shows the price before it calls Hetzner.
+the app shows the price before it calls Hetzner. `box.rent` refuses unless
+`confirm_price_eur` equals the current quote, so no client can rent without
+having shown the price.
+
+## Renting (`box.prices`, `box.rent`, `box.release`)
+
+- Token: `HCLOUD_TOKEN` in the daemon's environment, or `~/.mellifer/hcloud-token`
+  (mode 0600). Never logged, stored or returned.
+- A rented box goes `renting` (Hetzner creates and boots it; in daemon memory) →
+  `installing` (in the store with its Hetzner id; cloud-init runs) → `ready`
+  (`/var/lib/mellifer/ready` exists over ssh, polled every 10 s for up to 15 min;
+  then checked like `box add`) or `failed`. `box.list` shows `provision` and
+  `hetzner_id`.
+- Host keys: the readiness poll is the box's first contact and the only ssh call
+  with `StrictHostKeyChecking=accept-new` (a server created a minute ago has no key
+  to verify against; a *changed* key is still refused, since Hetzner reuses IPs).
+- The box user `mellifer` has no sudo. bubblewrap and socat are installed with an
+  AppArmor profile for bwrap, because claude's sandbox needs them on Linux.
+- `box.release` needs `confirm: true`, refuses while runs are live on the box and
+  only deletes servers labelled `mellifer=1`. Boxes added by hand are removed with
+  `box rm`, never released.
+- Rent and release go to the daemon log and the `audit` table (name, type, price,
+  Hetzner id).

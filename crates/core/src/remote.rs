@@ -50,6 +50,13 @@ pub struct BoxCheck {
     pub error: Option<String>,
 }
 
+/// `text` with every control character (C0, DEL, C1) dropped, cut to `max`
+/// characters. Box output is shown in terminals and the app; a hostile box
+/// must not be able to send escape sequences through it.
+pub fn printable(text: &str, max: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
 impl BoxCheck {
     /// Takes new work for `agent`: reachable, with git and that agent.
     pub fn healthy_for(&self, agent: crate::Agent) -> bool {
@@ -77,7 +84,8 @@ impl BoxCheck {
                 continue;
             };
             let v = version.trim();
-            let v = (!v.is_empty()).then(|| v.chars().take(120).collect::<String>());
+            let v = printable(v, 120);
+            let v = (!v.is_empty()).then_some(v);
             match tool.trim() {
                 "git" => c.git = v,
                 "claude" => c.claude = v,
@@ -354,6 +362,15 @@ pub fn pick_round_robin(boxes: &[(String, bool)], cursor: usize) -> Option<usize
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_output_cannot_carry_escapes() {
+        let c =
+            BoxCheck::from_probe("git\tgit version 2.4\u{1b}]0;pwned\u{7}\u{9b}31m\nclaude\t1.0\n");
+        let g = c.git.unwrap();
+        assert!(!g.chars().any(char::is_control), "{g:?}");
+        assert_eq!(printable("a\u{1b}[2Jb\r\n", 10), "a[2Jb");
+    }
+
     use super::*;
 
     #[test]

@@ -199,6 +199,21 @@ impl TermPane {
         Self::spawn(cmd, size)
     }
 
+    /// A shell on a box over the user's own `ssh` (their config, agent and
+    /// known_hosts): `ssh -t <dest>`, or with `dir`,
+    /// `ssh -t <dest> -- cd <dir> && exec $SHELL -l`. The destination is
+    /// checked the way the daemon checks it before it reaches argv.
+    pub fn ssh(dest: &str, dir: Option<&str>, size: GridSize) -> anyhow::Result<TermPane> {
+        let args = ssh_args(dest, dir)?;
+        let bin = std::env::var_os("MELLIFER_SSH").unwrap_or_else(|| "ssh".into());
+        let mut cmd = CommandBuilder::new(bin);
+        cmd.args(args);
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.cwd(home);
+        }
+        Self::spawn(cmd, size)
+    }
+
     /// Run `cmd` in a new PTY of `size`.
     pub fn spawn(mut cmd: CommandBuilder, size: GridSize) -> anyhow::Result<TermPane> {
         cmd.env("TERM", "xterm-256color");
@@ -796,10 +811,59 @@ pub fn git_hardening_env() -> Vec<(String, String)> {
     env
 }
 
+/// Arguments for `ssh` opening a terminal on `dest`, in `dir` when given
+/// (absolute, or relative to the box user's home). `--` ends ssh's options
+/// before the remote command, so nothing after the destination is read as one.
+pub fn ssh_args(dest: &str, dir: Option<&str>) -> anyhow::Result<Vec<String>> {
+    mellifer_core::remote::validate_destination(dest).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut a = vec!["-t".to_string(), dest.to_string()];
+    if let Some(d) = dir.filter(|d| !d.is_empty()) {
+        let q = mellifer_core::remote::shell_quote(d);
+        let target = if d.starts_with('/') {
+            q
+        } else {
+            format!("\"$HOME\"/{q}")
+        };
+        a.push("--".into());
+        a.push(format!("cd {target} && exec \"$SHELL\" -l"));
+    }
+    Ok(a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn ssh_args_check_the_destination_and_end_options() {
+        assert_eq!(ssh_args("me@box", None).unwrap(), vec!["-t", "me@box"]);
+        assert_eq!(
+            ssh_args("ssh://me@box:2222", Some(".mellifer/worktrees/1-x/b")).unwrap(),
+            vec![
+                "-t",
+                "ssh://me@box:2222",
+                "--",
+                "cd \"$HOME\"/'.mellifer/worktrees/1-x/b' && exec \"$SHELL\" -l"
+            ]
+        );
+        assert_eq!(
+            ssh_args("box", Some("/srv/it's")).unwrap()[3],
+            "cd '/srv/it'\\''s' && exec \"$SHELL\" -l"
+        );
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "ssh://-oProxyCommand=x",
+            "me@box x",
+            "box;rm",
+            "box$(id)",
+            "a\nb",
+        ] {
+            assert!(ssh_args(bad, None).is_err(), "{bad:?} accepted");
+        }
+        assert!(ssh_args("[fe80::1%en0]", None).is_ok());
+    }
 
     fn listener() -> Listener {
         Listener {

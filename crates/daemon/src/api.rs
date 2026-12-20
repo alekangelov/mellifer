@@ -2,18 +2,18 @@
 
 use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, parse_chat};
 use mellifer_protocol::{
-    APP_ERROR, BoxAddParams, BoxForwardParams, BoxNameParams, BoxUnforwardParams, BoxView,
-    ChatListParams, ChatSendParams, CrewAddParams, CrewBoxes, CrewInfo, CrewUpdateParams, CrewView,
-    EventView, GoalBudgetParams, GoalCreateParams, GoalView, INVALID_PARAMS, METHOD_NOT_FOUND,
-    PingResult, RpcError, RunEventsParams, RunParams, StatusInfo, StatusResult, TargetParams,
-    method,
+    APP_ERROR, BoxAddParams, BoxForwardParams, BoxNameParams, BoxReleaseParams, BoxRentParams,
+    BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams, CrewAddParams, CrewBoxes,
+    CrewInfo, CrewUpdateParams, CrewView, EventView, GoalBudgetParams, GoalCreateParams, GoalView,
+    INVALID_PARAMS, METHOD_NOT_FOUND, PingResult, RpcError, RunEventsParams, RunParams, StatusInfo,
+    StatusResult, TargetParams, method,
 };
 use mellifer_store::NewCrew;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Daemon, Error, boxes, lifecycle};
+use crate::{Daemon, Error, boxes, lifecycle, rent};
 
 type R = Result<Value, RpcError>;
 
@@ -117,12 +117,21 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             let p: BoxUnforwardParams = params(p)?;
             ok(boxes::unforward(d, &p.name, p.local_port).await?)
         }
+        method::BOX_PRICES => ok(rent::prices(d).await?),
+        method::BOX_RENT => {
+            let p: BoxRentParams = params(p)?;
+            ok(rent::rent(d, p).await?)
+        }
+        method::BOX_RELEASE => {
+            let p: BoxReleaseParams = params(p)?;
+            ok(rent::release(d, p).await?)
+        }
         _ => handle(d, m, p),
     }
 }
 
 /// Runs live on box `name` right now.
-fn box_running(d: &Daemon, name: &str) -> u32 {
+pub(crate) fn box_running(d: &Daemon, name: &str) -> u32 {
     d.inner
         .live
         .lock()
@@ -135,18 +144,18 @@ fn box_running(d: &Daemon, name: &str) -> u32 {
 }
 
 fn box_view(d: &Daemon, name: &str) -> Result<BoxView, Error> {
-    let host = d.db(|s| s.box_named(name))?;
+    let (host, r) = d.db(|s| Ok((s.box_named(name)?, s.box_rental(name)?)))?;
     let fw = boxes::forwards(d)
         .into_iter()
         .filter(|f| f.box_name == name)
         .collect();
-    Ok(BoxView::from_host(host, box_running(d, name), fw))
+    Ok(BoxView::from_host(host, box_running(d, name), fw).with_rental(r.hetzner_id, r.provision))
 }
 
 pub fn box_views(d: &Daemon) -> Result<Vec<BoxView>, Error> {
-    let hosts = d.db(|s| s.boxes())?;
+    let (hosts, mut rentals) = d.db(|s| Ok((s.boxes()?, s.box_rentals()?)))?;
     let fw = boxes::forwards(d);
-    Ok(hosts
+    let mut v: Vec<BoxView> = hosts
         .into_iter()
         .map(|h| {
             let mine = fw
@@ -155,9 +164,18 @@ pub fn box_views(d: &Daemon) -> Result<Vec<BoxView>, Error> {
                 .cloned()
                 .collect();
             let running = box_running(d, &h.name);
-            BoxView::from_host(h, running, mine)
+            let r = rentals.remove(&h.name).unwrap_or_default();
+            BoxView::from_host(h, running, mine).with_rental(r.hetzner_id, r.provision)
         })
-        .collect())
+        .collect();
+    // Boxes Hetzner is still creating (not in the store yet).
+    for p in rent::pending_views(d) {
+        if !v.iter().any(|b| b.name == p.name) {
+            v.push(p);
+        }
+    }
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(v)
 }
 
 /// `status`: the plain status plus boxes, where each run is, and each

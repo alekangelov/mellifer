@@ -160,6 +160,8 @@ pub struct Inputs {
     pub invite: Entity<InputState>,
     /// Team › Bot orgs crew message boxes, one per demo crew.
     pub crew: [Entity<InputState>; 3],
+    /// Boxes (live): connect, forward and rent forms.
+    pub bx: boxes::Inputs,
     /// The page text box that has keyboard focus, for its focus border.
     pub focused: Option<gpui::EntityId>,
 }
@@ -225,8 +227,13 @@ impl Inputs {
             )
             .detach();
         }
+        let bx = boxes::Inputs::new(window, cx);
         // The focus border (`.fi:focus`).
-        for i in [&name, &search, &invite].into_iter().chain(crew.iter()) {
+        for i in [&name, &search, &invite]
+            .into_iter()
+            .chain(crew.iter())
+            .chain(bx.all())
+        {
             cx.subscribe_in(i, window, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Focus => {
                     this.inputs.focused = Some(state.entity_id());
@@ -247,6 +254,7 @@ impl Inputs {
             search,
             invite,
             crew,
+            bx,
             focused: None,
         }
     }
