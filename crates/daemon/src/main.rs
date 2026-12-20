@@ -1,11 +1,155 @@
-//! melliferd: scheduler, crews, check-ins, socket server
+//! melliferd: the Mellifer background daemon.
 
-fn main() {
-    println!("melliferd {}", env!("CARGO_PKG_VERSION"));
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use mellifer_daemon::{Config, Daemon, launchd};
+
+#[derive(Parser)]
+#[command(name = "melliferd", version, about = "Mellifer background daemon")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_builds() {}
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon (in the foreground unless --detach).
+    Run {
+        /// Start in the background, detached from this terminal, and return.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Install and load a launchd agent so the daemon starts at login.
+    InstallLaunchd,
+    /// Unload and remove the launchd agent.
+    UninstallLaunchd,
+    /// Print the launchd plist without installing it.
+    Plist,
+}
+
+const DETACHED_ENV: &str = "MELLIFERD_DETACHED";
+
+fn detach() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = Config::from_env();
+    std::fs::create_dir_all(&cfg.home)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cfg.home.join("melliferd.log"))?;
+    let child = Command::new(std::env::current_exe()?)
+        .arg("run")
+        .env(DETACHED_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    println!("melliferd started (pid {})", child.id());
+    Ok(())
+}
+
+fn launchctl(args: &[&str]) -> bool {
+    Command::new("launchctl")
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn install() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = Config::from_env();
+    std::fs::create_dir_all(&cfg.home)?;
+    let exe = std::env::current_exe()?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let plist = launchd::plist(&exe, &path, &cfg.home.join("melliferd.log"));
+    let dest = launchd::plist_path();
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&dest, plist)?;
+    let domain = format!("gui/{}", nix::unistd::getuid());
+    launchctl(&["bootout", &format!("{domain}/{}", launchd::LABEL)]);
+    if !launchctl(&["bootstrap", &domain, &dest.to_string_lossy()]) {
+        return Err(format!("launchctl bootstrap {domain} {} failed", dest.display()).into());
+    }
+    println!("installed {}", dest.display());
+    Ok(())
+}
+
+fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
+    let domain = format!("gui/{}", nix::unistd::getuid());
+    launchctl(&["bootout", &format!("{domain}/{}", launchd::LABEL)]);
+    let dest = launchd::plist_path();
+    if dest.exists() {
+        std::fs::remove_file(&dest)?;
+    }
+    println!("removed {}", dest.display());
+    Ok(())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os(DETACHED_ENV).is_some() {
+        // Leave the terminal's session so closing it can't hang us up.
+        let _ = nix::unistd::setsid();
+    }
+    // Ignore SIGHUP; stop cleanly (runs get SIGINT) on SIGINT/SIGTERM.
+    let d = Daemon::new(Config::from_env())?;
+    let d2 = d.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut hup), Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = hup.recv() => {}
+                _ = int.recv() => { d2.request_shutdown(); }
+                _ = term.recv() => { d2.request_shutdown(); }
+            }
+        }
+    });
+    eprintln!(
+        "melliferd {} listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        d.config().socket.display()
+    );
+    d.serve(Duration::from_secs(20)).await?;
+    eprintln!("melliferd stopped");
+    Ok(())
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let r = match cli.cmd {
+        Cmd::Run { detach: true } => detach(),
+        Cmd::Run { detach: false } => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(Into::into)
+            .and_then(|rt| rt.block_on(run())),
+        Cmd::InstallLaunchd => install(),
+        Cmd::UninstallLaunchd => uninstall(),
+        Cmd::Plist => {
+            let cfg = Config::from_env();
+            let exe = std::env::current_exe().unwrap_or_default();
+            print!(
+                "{}",
+                launchd::plist(
+                    &exe,
+                    &std::env::var("PATH").unwrap_or_default(),
+                    &cfg.home.join("melliferd.log")
+                )
+            );
+            Ok(())
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("melliferd: {e}");
+        std::process::exit(1);
+    }
 }

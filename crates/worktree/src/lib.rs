@@ -180,6 +180,22 @@ impl Worktree {
     }
 }
 
+/// Stage and commit everything in `dir`. Returns false when there was
+/// nothing to commit.
+pub fn commit_all(dir: &Path, message: &str) -> Result<bool> {
+    if git(dir, &["status", "--porcelain"])?.is_empty() {
+        return Ok(false);
+    }
+    git(dir, &["add", "-A"])?;
+    git(dir, &["commit", "-q", "--no-verify", "-m", message])?;
+    Ok(true)
+}
+
+/// Run git in `dir` and return stdout (for callers that need more than the helpers here).
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    git(dir, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +254,11 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].branch.as_deref(), Some("main"));
         assert_eq!(all[1].branch.as_deref(), Some("mellifer/1-fix"));
+
+        std::fs::write(wt.path.join("c.txt"), "y").unwrap();
+        assert!(commit_all(&wt.path, "add c").unwrap());
+        assert!(!commit_all(&wt.path, "nothing").unwrap());
+        assert_eq!(wt.commits_since("main").unwrap().len(), 2);
 
         wt.remove(false).unwrap();
         assert!(!wt.path.exists());

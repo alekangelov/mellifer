@@ -1,0 +1,170 @@
+//! melliferd: owns every crew, goal and run. Serves JSON-RPC on
+//! `~/.mellifer/d.sock`, runs a queue of `claude -p` runs, merges finished
+//! goals and posts check-ins. Knows nothing about UI.
+
+pub mod api;
+pub mod awake;
+pub mod exec;
+pub mod launchd;
+pub mod lifecycle;
+pub mod merge;
+pub mod server;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mellifer_core::Id;
+use mellifer_runner_claude::Stopper;
+use mellifer_store::Store;
+use tokio::sync::{Notify, watch};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Store(#[from] mellifer_store::Error),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where things live and which binaries to run.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub home: PathBuf,
+    pub socket: PathBuf,
+    pub db: PathBuf,
+    /// The user's own `claude`. `MELLIFER_CLAUDE` overrides (tests use a fake).
+    pub claude_bin: PathBuf,
+    /// The user's own `gh`. `MELLIFER_GH` overrides.
+    pub gh_bin: PathBuf,
+    /// Runs at once across all crews.
+    pub max_live: usize,
+    /// How often the scheduler wakes without being poked.
+    pub tick: Duration,
+    /// Hold `caffeinate` while runs are live.
+    pub keep_awake: bool,
+}
+
+fn bin_from_env(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let home = mellifer_protocol::home_dir();
+        Self {
+            socket: home.join("d.sock"),
+            db: home.join("mellifer.db"),
+            home,
+            claude_bin: bin_from_env("MELLIFER_CLAUDE", "claude"),
+            gh_bin: bin_from_env("MELLIFER_GH", "gh"),
+            max_live: 6,
+            tick: Duration::from_secs(5),
+            keep_awake: cfg!(target_os = "macos"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveRun {
+    pub stopper: Option<Stopper>,
+    /// Set by pause/stop so the end of the run is recorded as `stopped`.
+    pub stop_requested: bool,
+}
+
+pub(crate) struct Inner {
+    pub cfg: Config,
+    store: Mutex<Store>,
+    pub live: Mutex<HashMap<Id, LiveRun>>,
+    pub wake: Notify,
+    pub shutdown: watch::Sender<bool>,
+    pub awake: Mutex<awake::KeepAwake>,
+    /// Goals being merged right now.
+    pub merging: Mutex<std::collections::HashSet<Id>>,
+}
+
+/// Cheap handle to the daemon's shared state.
+#[derive(Clone)]
+pub struct Daemon {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl Daemon {
+    pub fn new(cfg: Config) -> Result<Daemon> {
+        let store = Store::open(&cfg.db)?;
+        let recovered = store.recover_interrupted()?;
+        if recovered > 0 {
+            eprintln!(
+                "melliferd: {recovered} run(s) left running by a previous daemon are now stopped"
+            );
+        }
+        let (tx, _) = watch::channel(false);
+        Ok(Daemon {
+            inner: Arc::new(Inner {
+                cfg,
+                store: Mutex::new(store),
+                live: Mutex::new(HashMap::new()),
+                wake: Notify::new(),
+                shutdown: tx,
+                awake: Mutex::new(awake::KeepAwake::default()),
+                merging: Mutex::new(Default::default()),
+            }),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.inner.cfg
+    }
+
+    /// Run `f` with the store locked. Never call `db` again inside `f`.
+    pub fn db<T>(&self, f: impl FnOnce(&Store) -> mellifer_store::Result<T>) -> Result<T> {
+        let store = self.inner.store.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(f(&store)?)
+    }
+
+    /// Poke the scheduler.
+    pub fn wake(&self) {
+        self.inner.wake.notify_one();
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.inner.live.lock().map(|l| l.len()).unwrap_or(0)
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.inner.shutdown.send(true);
+    }
+
+    pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
+        self.inner.shutdown.subscribe()
+    }
+
+    /// Serve the socket and run the scheduler until shut down. On the way
+    /// out, live runs get SIGINT and up to `grace` to record their result.
+    pub async fn serve(self, grace: Duration) -> Result<()> {
+        let listener = server::bind(&self.inner.cfg.socket)?;
+        let srv = tokio::spawn(server::accept_loop(self.clone(), listener));
+        let sched = tokio::spawn(lifecycle::scheduler(self.clone()));
+        let mut rx = self.shutdown_requested();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        srv.abort();
+        lifecycle::stop_all(&self);
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.live_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        sched.abort();
+        self.inner.awake.lock().map(|mut a| a.release()).ok();
+        let _ = std::fs::remove_file(&self.inner.cfg.socket);
+        Ok(())
+    }
+}

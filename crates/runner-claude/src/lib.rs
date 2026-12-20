@@ -247,6 +247,11 @@ impl Run {
     /// The next event, or `None` when stdout closes. Lines that are not JSON
     /// come back as `Event::Other(Value::String(line))`.
     pub async fn next_event(&mut self) -> Result<Option<Event>> {
+        Ok(self.next_raw().await?.map(|(_, ev)| ev))
+    }
+
+    /// Like [`Run::next_event`], with the raw JSON line too.
+    pub async fn next_raw(&mut self) -> Result<Option<(String, Event)>> {
         loop {
             let Some(line) = self.lines.next_line().await? else {
                 return Ok(None);
@@ -257,14 +262,15 @@ impl Run {
             if let Some(f) = self.record.as_mut() {
                 writeln!(f, "{line}")?;
             }
-            let ev = parse_line(&line).unwrap_or(Event::Other(serde_json::Value::String(line)));
+            let ev = parse_line(&line)
+                .unwrap_or_else(|_| Event::Other(serde_json::Value::String(line.clone())));
             if let Some(id) = ev.session_id() {
                 self.session_id = Some(id.to_string());
             }
             if let Event::Result(r) = &ev {
                 self.result = Some(r.clone());
             }
-            return Ok(Some(ev));
+            return Ok(Some((line, ev)));
         }
     }
 
