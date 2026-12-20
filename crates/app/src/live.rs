@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::model::{
     BoxRow, FeedItem, FileKind, FileRow, Model, ProjectRow, SessionRow, SessionView, StatusBar,
+    Tone, Turn, turns_from_feed,
 };
 
 pub enum Command {
@@ -81,6 +82,14 @@ impl Backend {
         }
         s.dirty = false;
         Some(s.model.clone())
+    }
+
+    /// Demo: rename the workspace (Settings › General › Workspace name), so
+    /// the sidebar keeps the new name when the model is polled again.
+    pub fn set_org(&self, org: &str) {
+        if self.tx.is_none() {
+            self.shared.lock().unwrap().model.org = org.to_string();
+        }
     }
 
     pub fn send(&self, cmd: Command) {
@@ -503,6 +512,24 @@ fn session_view(
     let sel = selected?;
     if let Some(name) = sel.strip_prefix("crew:") {
         let cv = st.crews.iter().find(|c| c.crew.name == name)?;
+        // The crew chat's checkpoints are its goals, oldest first.
+        let mut goals: Vec<_> = cv.goals.iter().collect();
+        goals.sort_by_key(|g| g.goal.id);
+        let turns: Vec<Turn> = goals
+            .iter()
+            .map(|g| Turn {
+                kind: format!("#{}", g.goal.id),
+                target: g.goal.text.lines().next().unwrap_or("").to_string(),
+                meta: g.goal.status.as_str().to_string(),
+                tone: match g.goal.status {
+                    mellifer_core::GoalStatus::Failed => Tone::Bad,
+                    mellifer_core::GoalStatus::Paused => Tone::Warn,
+                    _ => Tone::Ok,
+                },
+                said: None,
+                diff: Vec::new(),
+            })
+            .collect();
         let feed = checkins
             .iter()
             .map(|c| match c.author {
@@ -522,8 +549,13 @@ fn session_view(
                 cv.crew.model.clone().unwrap_or_else(|| "default".into())
             ),
             worktree: format!("repo · {}", cv.crew.repo.display()),
-            history: cv.goals.len(),
+            history: turns.len(),
             pr_url: None,
+            cwd: Some(cv.crew.repo.clone()),
+            host: st.hostname.clone(),
+            asked: String::new(),
+            turns,
+            ports: Vec::new(),
         });
     }
     let id: i64 = sel.strip_prefix("run:")?.parse().ok()?;
@@ -549,6 +581,11 @@ fn session_view(
             if let Some(e) = &r.error {
                 feed.push(FeedItem::System(e.clone()));
             }
+            let turns = turns_from_feed(&feed);
+            let asked = match r.kind {
+                RunKind::Lead => g.goal.text.clone(),
+                RunKind::Worker => r.title.clone(),
+            };
             return Some(SessionView {
                 title: run_name(r),
                 dot: Some(run_dot(r.status)),
@@ -573,8 +610,18 @@ fn session_view(
                     Some(b) => format!("worktree · {b}"),
                     None => format!("repo · {}", cv.crew.repo.display()),
                 },
-                history: g.runs.len(),
+                history: turns.len(),
                 pr_url: g.goal.pr_url.clone(),
+                cwd: Some(
+                    r.worktree
+                        .clone()
+                        .filter(|p| p.exists())
+                        .unwrap_or_else(|| cv.crew.repo.clone()),
+                ),
+                host: st.hostname.clone(),
+                asked,
+                turns,
+                ports: Vec::new(),
             });
         }
     }

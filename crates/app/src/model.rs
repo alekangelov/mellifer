@@ -62,6 +62,92 @@ pub struct SessionView {
     pub worktree: String,
     pub history: usize,
     pub pr_url: Option<String>,
+    /// Where the Terminal tab's shell starts: the run's worktree, else the
+    /// crew's repo. `None` in demo mode.
+    pub cwd: Option<std::path::PathBuf>,
+    /// The machine the session runs on (prompt, browser bar).
+    pub host: String,
+    /// What the session was asked to do (first line of the terminal demo).
+    pub asked: String,
+    /// Checkpoints for the History tab, oldest first.
+    pub turns: Vec<Turn>,
+    /// Dev servers the prototype shows for this session (demo only; live
+    /// mode scans the worktree's listening ports).
+    pub ports: Vec<(u16, String)>,
+}
+
+/// How a turn went: the colour of its dot and meta text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tone {
+    #[default]
+    Ok,
+    Warn,
+    Bad,
+}
+
+/// One checkpoint in the History tab (the prototype's `turns` rows).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Turn {
+    pub kind: String,
+    pub target: String,
+    pub meta: String,
+    pub tone: Tone,
+    /// What the agent said at this turn; `code` in backticks.
+    pub said: Option<String>,
+    /// Diff lines: (`'c'` context, `'m'` removed, `'p'` added; line number; text).
+    pub diff: Vec<(char, String, String)>,
+}
+
+/// Build the History tab's turns from a session feed: every tool call is a
+/// checkpoint, and agent prose is attached to the turn before it.
+pub fn turns_from_feed(feed: &[FeedItem]) -> Vec<Turn> {
+    let mut out: Vec<Turn> = Vec::new();
+    let mut lead: Option<String> = None;
+    for item in feed {
+        match item {
+            FeedItem::Tool {
+                ok,
+                name,
+                target,
+                meta,
+            } => {
+                out.push(Turn {
+                    kind: name.clone(),
+                    target: target.clone(),
+                    meta: meta.clone(),
+                    tone: if *ok { Tone::Ok } else { Tone::Bad },
+                    said: lead.take(),
+                    diff: Vec::new(),
+                });
+            }
+            FeedItem::Prose(t) => {
+                let slot = match out.last_mut() {
+                    Some(last) => &mut last.said,
+                    None => &mut lead,
+                };
+                match slot {
+                    Some(s) => {
+                        s.push('\n');
+                        s.push_str(t);
+                    }
+                    None => *slot = Some(t.clone()),
+                }
+            }
+            FeedItem::User(_) | FeedItem::System(_) => {}
+        }
+    }
+    out
+}
+
+fn turn(kind: &str, target: &str, meta: &str, tone: Tone, said: Option<&str>) -> Turn {
+    Turn {
+        kind: kind.into(),
+        target: target.into(),
+        meta: meta.into(),
+        tone,
+        said: said.map(str::to_string),
+        diff: Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +368,56 @@ impl Model {
                 worktree: s("worktree · mellifer/fix-auth-redirect"),
                 history: 6,
                 pr_url: None,
+                cwd: None,
+                host: s("gpu-box"),
+                asked: s(
+                    "Login redirects loop forever once the session cookie expires. Find the cause, fix it, then run the auth tests and the login smoke test.",
+                ),
+                turns: vec![
+                    turn(
+                        "Read",
+                        "src/auth/middleware.ts",
+                        "184 lines",
+                        Tone::Ok,
+                        Some("The middleware treats `/login` like any protected route."),
+                    ),
+                    turn("Read", "src/auth/session.ts", "96 lines", Tone::Ok, None),
+                    Turn {
+                        diff: vec![
+                            ('c', s("38"), s("export function requireSession(req) {")),
+                            (
+                                'm',
+                                s("41"),
+                                s("  if (!session) return redirect('/login?next=' + req.url)"),
+                            ),
+                            ('p', s("41"), s("  if (!session && !isAuthRoute(req)) {")),
+                            (
+                                'p',
+                                s("42"),
+                                s("    return redirect(loginUrl(req, { maxDepth: 1 }))"),
+                            ),
+                        ],
+                        ..turn(
+                            "Edit",
+                            "src/auth/middleware.ts",
+                            "+12 −4",
+                            Tone::Ok,
+                            Some("I’ll skip auth routes and cap the redirect depth."),
+                        )
+                    },
+                    turn("Edit", "test/auth.spec.ts", "+12", Tone::Ok, None),
+                    turn(
+                        "Bash",
+                        "pnpm test auth",
+                        "14 passed",
+                        Tone::Ok,
+                        Some(
+                            "Auth tests pass. The smoke test creates a checkout session, so I’ve asked for `stripe-test`.",
+                        ),
+                    ),
+                    turn("Ask", "stripe-test", "waiting on you", Tone::Warn, None),
+                ],
+                ports: vec![(3000, s("api dev server"))],
             }),
             files_root: s("mellifer/fix-auth-redirect"),
             files: vec![
@@ -399,5 +535,28 @@ mod tests {
             .sum();
         assert_eq!(sessions, 8);
         assert_eq!(m.files.len(), 24);
+        let s = m.session.unwrap();
+        assert_eq!(s.turns.len(), s.history);
+    }
+
+    #[test]
+    fn feed_turns_attach_prose() {
+        let feed = vec![
+            FeedItem::User("do it".into()),
+            FeedItem::Prose("Looking first.".into()),
+            tool("Read", "a.rs", "3 lines"),
+            FeedItem::Prose("Found it.".into()),
+            FeedItem::Tool {
+                ok: false,
+                name: "Bash".into(),
+                target: "rm -rf /".into(),
+                meta: "denied or failed".into(),
+            },
+        ];
+        let t = turns_from_feed(&feed);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].said.as_deref(), Some("Looking first.\nFound it."));
+        assert_eq!(t[1].tone, Tone::Bad);
+        assert_eq!(t[1].said, None);
     }
 }

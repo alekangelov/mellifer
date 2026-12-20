@@ -6,7 +6,8 @@
 //! Boxes and CLI & automations show what this Mellifer really has; the rest
 //! keep the prototype's controls, which only change local state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -18,7 +19,8 @@ use mellifer_ui::{
     BtnKind, Tone, avatar, button, button_sm, c, color::*, icon, kbd, mono, pill_tone, tag, text,
 };
 
-use super::{drag_space, empty, seg, select_box, toggle};
+use super::{drag_space, empty, say, seg, toggle};
+use crate::toast;
 use crate::view::MainView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,7 +52,93 @@ pub struct State {
     yaml: bool,
     /// General › Open on launch, an index into `LAUNCH`.
     launch: usize,
+    /// The other `<select>`s (`SET[k]`), by key, when changed from their
+    /// default.
+    sel: HashMap<&'static str, usize>,
+    /// Agents installed from "Install on …" (demo).
+    installed: HashSet<&'static str>,
+    /// Automations added with "New automation" (demo).
+    new_autos: usize,
+    /// The theme from Plugins & themes, if one is on (demo).
+    plug_theme: Option<usize>,
+    /// Plugins installed or removed (demo), by name.
+    plug_flips: HashSet<&'static str>,
 }
+
+const MODELS_CLAUDE: [&str; 3] = ["Claude Opus", "Claude Sonnet", "Claude Haiku"];
+const MODELS_CODEX: [&str; 1] = ["Codex"];
+const EFFORT: [&str; 5] = [
+    "Minimal · 0.4× cost",
+    "Low · 0.7× cost",
+    "Medium · 1× cost",
+    "High · 1.6× cost",
+    "Max · 2.5× cost",
+];
+const LOOP_N: [&str; 3] = ["after 2 repeats", "after 3 repeats", "after 5 repeats"];
+const N_WAIT: [&str; 3] = ["Notify right away", "After 1 minute", "After 5 minutes"];
+const IDLE: [&str; 4] = ["15 minutes", "30 minutes", "1 hour", "Never"];
+const CLI_W: [&str; 3] = ["2", "4", "8"];
+
+/// Policy rules (demo): (title, detail, toggle key).
+const RULES: [(&str, &str, &str); 5] = [
+    (
+        "stripe-test on api-server",
+        "POST /v1/checkout/* · approve once each time",
+        "rule0",
+    ),
+    (
+        "aws-prod everywhere",
+        "Needs two people to approve",
+        "rule1",
+    ),
+    (
+        "Network allowlist",
+        "registry.npmjs.org, github.com/acme/*",
+        "rule2",
+    ),
+    ("infra/prod/**", "Agents can never write here", "rule3"),
+    (
+        "Project budgets",
+        "Pause agents at 100% of the monthly cap",
+        "rule4",
+    ),
+];
+
+/// Automations (demo): (name, when, where, bot, next run, toggle key).
+const AUTOS: [(&str, &str, &str, &str, &str, &str); 4] = [
+    (
+        "Bump dependencies",
+        "Every night at 02:00",
+        "api-server, web",
+        "deps-bot",
+        "in 3 h",
+        "auto0",
+    ),
+    (
+        "Triage new issues",
+        "Weekdays at 09:00",
+        "all projects",
+        "platform-lead",
+        "Mon 09:00",
+        "auto1",
+    ),
+    (
+        "Sweep flaky tests",
+        "When CI flags a flaky test",
+        "api-server",
+        "flaky-bot",
+        "on trigger",
+        "auto2",
+    ),
+    (
+        "Refresh eval baselines",
+        "Sundays at 04:00",
+        "ml-evals",
+        "eval-bot",
+        "paused",
+        "auto3",
+    ),
+];
 
 const LAUNCH: [&str; 4] = [
     "Next session that needs you",
@@ -109,6 +197,60 @@ impl State {
     pub(crate) fn reduce_motion(&self) -> bool {
         self.on("rm")
     }
+
+    fn pick(&self, key: &'static str, default: usize) -> usize {
+        self.sel.get(key).copied().unwrap_or(default)
+    }
+}
+
+/// A settings `<select>` (`data-sel`): picking saves, with a "Saved" toast.
+fn sdrop(
+    v: &MainView,
+    cx: &mut Context<MainView>,
+    key: &'static str,
+    options: &'static [&'static str],
+    default: usize,
+    w: f32,
+) -> gpui::Stateful<Div> {
+    let on = v.pages.settings.pick(key, default).min(options.len() - 1);
+    super::dropdown(
+        format!("set-sel-{key}"),
+        options,
+        on,
+        (w, 36.),
+        v,
+        cx,
+        Rc::new(move |this: &mut MainView, i| {
+            this.pages.settings.sel.insert(key, i);
+            toast::push(this, "Saved");
+        }),
+    )
+}
+
+/// The toast a settings toggle shows, as in the prototype: agents and
+/// automations say what changed, policy rules open a review, the rest save.
+fn toggle_toast(key: &str, on: bool) -> String {
+    if let Some(a) = AGENTS.iter().find(|a| a.key == key) {
+        return format!("{} {}", a.name, if on { "turned on" } else { "turned off" });
+    }
+    if let Some(i) = key
+        .strip_prefix("rule")
+        .and_then(|i| i.parse::<usize>().ok())
+    {
+        let rule = RULES.get(i).map(|r| r.0).unwrap_or("rule");
+        return format!(
+            "{}: {rule} · opens a policy change for review",
+            if on { "Turned on" } else { "Turned off" }
+        );
+    }
+    if let Some(i) = key
+        .strip_prefix("auto")
+        .and_then(|i| i.parse::<usize>().ok())
+    {
+        let name = AUTOS.get(i).map(|a| a.0).unwrap_or("Automation");
+        return format!("{name} {}", if on { "on" } else { "paused" });
+    }
+    "Saved".into()
 }
 
 /// Nav entries in the prototype's order: (section, label, group, icon).
@@ -195,7 +337,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 ),
         )
         .child(
-            super::text_box(&v.inputs.search)
+            super::text_box(v, &v.inputs.search)
                 .h(px(38.))
                 .flex_none()
                 .mb(px(6.)),
@@ -452,10 +594,12 @@ fn tg(st: &State, key: &'static str, cx: &mut Context<MainView>) -> impl IntoEle
         .cursor_pointer()
         .child(toggle(st.on(key)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            let f = &mut this.pages.settings.flips;
-            if !f.remove(key) {
-                f.insert(key);
+            let st = &mut this.pages.settings;
+            if !st.flips.remove(key) {
+                st.flips.insert(key);
             }
+            let msg = toggle_toast(key, st.on(key));
+            toast::push(this, msg);
             cx.notify();
         }))
 }
@@ -590,7 +734,7 @@ fn section(v: &MainView, sec: Sec, cx: &mut Context<MainView>) -> Div {
         Sec::Notif => notif(v, cx),
         Sec::Boxes if demo => boxes_demo(v, cx),
         Sec::Boxes => boxes_live(v),
-        Sec::Integ => integ(demo),
+        Sec::Integ => integ(demo, cx),
         Sec::Cli if demo => cli_demo(v, cx),
         Sec::Cli => cli_live(),
         Sec::Team if demo => team_demo(v, cx),
@@ -605,7 +749,7 @@ fn section(v: &MainView, sec: Sec, cx: &mut Context<MainView>) -> Div {
                 "Just you",
                 "Each person runs Mellifer on their own machine, signed in to their own claude.",
             ))),
-        Sec::Plugins if demo => plugins_demo(),
+        Sec::Plugins if demo => plugins_demo(v, cx),
         Sec::Plugins => plugins_live(),
         Sec::Keys => keys(),
         Sec::Start => start(v),
@@ -634,7 +778,7 @@ fn general(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 }),
                 // Live, the name is this Mac's; there's nothing to rename.
                 if v.model.demo {
-                    super::text_box(&v.inputs.name).w(px(240.)).flex_none()
+                    super::text_box(v, &v.inputs.name).w(px(240.)).flex_none()
                 } else {
                     field(name, 240., false)
                 },
@@ -648,7 +792,10 @@ fn general(v: &MainView, cx: &mut Context<MainView>) -> Div {
                     st.theme,
                     30.,
                     cx,
-                    |v, i| v.pages.settings.theme = i,
+                    |v, i| {
+                        v.pages.settings.theme = i;
+                        toast::push(v, "Saved");
+                    },
                 ),
             ),
             srow(
@@ -661,7 +808,10 @@ fn general(v: &MainView, cx: &mut Context<MainView>) -> Div {
                     (218., 36.),
                     v,
                     cx,
-                    std::rc::Rc::new(|this: &mut MainView, i| this.pages.settings.launch = i),
+                    Rc::new(|this: &mut MainView, i| {
+                        this.pages.settings.launch = i;
+                        toast::push(this, "Saved");
+                    }),
                 ),
             ),
             srow(
@@ -815,28 +965,50 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
     let mut rows: Vec<Div> = AGENTS
         .iter()
         .map(|a| {
+            let boxes = if st.installed.contains(a.key) {
+                [true, true]
+            } else {
+                a.boxes
+            };
             let sub = div()
                 .flex()
                 .flex_wrap()
                 .gap(px(6.))
                 .mt(px(7.))
                 .items_center()
-                .child(bxs("gpu-box", a.boxes[0]))
-                .child(bxs("build-box", a.boxes[1]))
+                .child(bxs("gpu-box", boxes[0]))
+                .child(bxs("build-box", boxes[1]))
                 .child(text(a.models, 12.5, MUTE));
-            let right = if a.boxes.iter().all(|b| *b) {
+            let right = if boxes.iter().all(|b| *b) {
                 tg(st, a.key, cx).into_any_element()
             } else {
                 let missing: Vec<&str> = ["gpu-box", "build-box"]
                     .iter()
-                    .zip(a.boxes)
+                    .zip(boxes)
                     .filter(|(_, ok)| !ok)
                     .map(|(n, _)| *n)
                     .collect();
+                let (key, name) = (a.key, a.name);
                 btn_sm(
                     BtnKind::Default,
                     &format!("Install on {}", missing.join(" and ")),
                 )
+                .id(key)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let st = &mut this.pages.settings;
+                    st.installed.insert(key);
+                    if !st.on(key) && !st.flips.remove(key) {
+                        st.flips.insert(key);
+                    }
+                    let extra = if key == "ag-gemini" {
+                        " Add a Google AI key to use it."
+                    } else {
+                        ""
+                    };
+                    toast::push(this, format!("{name} installed on every box.{extra}"));
+                    cx.notify();
+                }))
                 .into_any_element()
             };
             agc(
@@ -855,7 +1027,12 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
         None,
         None,
         "Any command-line agent that takes a prompt and edits files. Mellifer adds checkpoints, the broker and budgets around it.",
-        btn_sm(BtnKind::Default, "Add…"),
+        say(
+            btn_sm(BtnKind::Default, "Add…"),
+            "set-add-custom",
+            "Point Mellifer at the command, for example: aider --yes. It runs inside a box like any other agent.",
+            cx,
+        ),
     ));
     let on_agents: Vec<&'static str> = ["Claude Code", "Codex"]
         .into_iter()
@@ -869,12 +1046,12 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
         _ => &["Claude Code"],
     };
     let agent_pick = st.agent.min(on_agents.len().saturating_sub(1));
-    let model = if on_agents.get(agent_pick) == Some(&"Codex") {
-        "Codex"
+    let models: &'static [&'static str] = if on_agents.get(agent_pick) == Some(&"Codex") {
+        &MODELS_CODEX
     } else {
-        "Claude Opus"
+        &MODELS_CLAUDE
     };
-    let keyr = |n: &str, r: &str, m: &str, u: &str| {
+    let keyr = |n: &'static str, r: &str, m: &str, u: &str, cx: &mut Context<MainView>| {
         div()
             .flex()
             .items_center()
@@ -895,14 +1072,21 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             .child(text(m.to_string(), 13.5, DIM).font_family(mono()))
             .child(div().flex_1())
             .child(text(u.to_string(), 13., MUTE))
-            .child(btn_sm(BtnKind::Default, "Rotate"))
+            .child(say(
+                btn_sm(BtnKind::Default, "Rotate"),
+                ("set-rotate", n.len()),
+                format!(
+                    "{n} key rotated in the broker. Running agents pick it up on their next call."
+                ),
+                cx,
+            ))
     };
     let loop_ctl = div()
         .flex()
         .items_center()
         .gap(px(10.))
         .when(st.on("loop"), |d| {
-            d.child(select_box("after 3 repeats", 160.))
+            d.child(sdrop(v, cx, "loopN", &LOOP_N, 1, 160.))
         })
         .child(tg(st, "loop", cx));
     div()
@@ -924,11 +1108,22 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
                     v.pages.settings.agent = i
                 }),
             ),
-            srow("Default model", None, select_box(model, 150.)),
+            srow(
+                "Default model",
+                None,
+                sdrop(
+                    v,
+                    cx,
+                    if models.len() == 1 { "model-codex" } else { "model" },
+                    models,
+                    0,
+                    150.,
+                ),
+            ),
             srow(
                 "Default effort",
                 Some("Higher effort thinks longer and costs more per turn."),
-                select_box("High · 1.6× cost", 170.),
+                sdrop(v, cx, "effort", &EFFORT, 3, 170.),
             ),
             srow(
                 "Budget per session",
@@ -960,8 +1155,8 @@ fn agents_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
         .child(lead2(
             "Stored in the broker. Agents use them through it and never see the value.",
         ).mt(px(0.)).mb(px(10.)))
-        .child(keyr("Anthropic", "mellifer://anthropic", "sk-ant-…3f2a", "used 2 min ago"))
-        .child(keyr("OpenAI", "mellifer://openai", "sk-…9c1d", "used 14 min ago"))
+        .child(keyr("Anthropic", "mellifer://anthropic", "sk-ant-…3f2a", "used 2 min ago", cx))
+        .child(keyr("OpenAI", "mellifer://openai", "sk-…9c1d", "used 14 min ago", cx))
 }
 
 /// One crew as a settings row: name, repo and proof command, and its model.
@@ -1105,29 +1300,6 @@ fn policies(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 rule(t, s, pill_tone("Built in", Tone::Mute).into_any_element())
             }));
     }
-    let rules: [(&str, &str, &'static str); 5] = [
-        (
-            "stripe-test on api-server",
-            "POST /v1/checkout/* · approve once each time",
-            "rule0",
-        ),
-        (
-            "aws-prod everywhere",
-            "Needs two people to approve",
-            "rule1",
-        ),
-        (
-            "Network allowlist",
-            "registry.npmjs.org, github.com/acme/*",
-            "rule2",
-        ),
-        ("infra/prod/**", "Agents can never write here", "rule3"),
-        (
-            "Project budgets",
-            "Pause agents at 100% of the monthly cap",
-            "rule4",
-        ),
-    ];
     let pol = [
         "# .mellifer/policy.yaml",
         "egress:",
@@ -1159,7 +1331,7 @@ fn policies(v: &MainView, cx: &mut Context<MainView>) -> Div {
                     cx.notify();
                 })),
         ));
-    for (t, s, k) in rules {
+    for (t, s, k) in RULES {
         out = out.child(rule(t, s, tg(st, k, cx).into_any_element()));
     }
     if st.yaml {
@@ -1195,7 +1367,7 @@ fn notif(v: &MainView, cx: &mut Context<MainView>) -> Div {
             srow(
                 "Wait before notifying",
                 Some("Skips requests you answer while you are already in the app."),
-                select_box("Notify right away", 180.),
+                sdrop(v, cx, "nWait", &N_WAIT, 0, 180.),
             ),
             srow(
                 "Quiet hours",
@@ -1295,8 +1467,20 @@ fn boxes_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             div()
                 .flex()
                 .gap(px(8.))
-                .child(btn(BtnKind::Default, "Rent or manage boxes"))
-                .child(btn(BtnKind::Primary, "Connect a box")),
+                .child(
+                    btn(BtnKind::Default, "Rent or manage boxes")
+                        .id("set-rent")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.go(super::Page::Boxes, cx)
+                        })),
+                )
+                .child(say(
+                    btn(BtnKind::Primary, "Connect a box"),
+                    "set-connect-box",
+                    "Paired. The new box shows up once its health check passes.",
+                    cx,
+                )),
         ))
         .child(bxc(
             "gpu-box",
@@ -1329,7 +1513,7 @@ fn boxes_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             srow(
                 "Pause idle agents after",
                 Some("A paused agent keeps its worktree and resumes where it stopped."),
-                select_box("30 minutes", 150.),
+                sdrop(v, cx, "idle", &IDLE, 1, 150.),
             ),
             srow(
                 "Warm environment snapshots",
@@ -1399,7 +1583,7 @@ fn boxes_live(v: &MainView) -> Div {
     }
 }
 
-fn integ(demo: bool) -> Div {
+fn integ(demo: bool, cx: &mut Context<MainView>) -> Div {
     let ic2 = |name: &'static str| {
         div()
             .size(px(36.))
@@ -1413,7 +1597,7 @@ fn integ(demo: bool) -> Div {
             .justify_center()
             .child(icon(name, 17., INK2))
     };
-    let row = |ic: &'static str, n: &str, desc: &str, b: Div| {
+    let row = |ic: &'static str, n: &str, desc: &str, b: gpui::Stateful<Div>| {
         div()
             .flex()
             .items_center()
@@ -1427,25 +1611,45 @@ fn integ(demo: bool) -> Div {
                 "github",
                 "GitHub",
                 "Pull requests, checks and merge train for acme/*",
-                btn_sm(BtnKind::Ghost, "✓ Connected"),
+                say(
+                    btn_sm(BtnKind::Ghost, "✓ Connected"),
+                    "int-gh",
+                    "GitHub is connected to acme",
+                    cx,
+                ),
             ),
             row(
                 "slack",
                 "Slack",
                 "Approve and deny from #eng-agents",
-                btn_sm(BtnKind::Default, "Connect"),
+                say(
+                    btn_sm(BtnKind::Default, "Connect"),
+                    "int-slack",
+                    "Opens Slack to authorize Mellifer",
+                    cx,
+                ),
             ),
             row(
                 "linear",
                 "Linear",
                 "Start agents from issues, post results back",
-                btn_sm(BtnKind::Default, "Connect"),
+                say(
+                    btn_sm(BtnKind::Default, "Connect"),
+                    "int-linear",
+                    "Opens Linear to authorize Mellifer",
+                    cx,
+                ),
             ),
             row(
                 "import",
                 "Conductor",
                 "Import sessions and worktrees you already have",
-                btn_sm(BtnKind::Default, "Import…"),
+                say(
+                    btn_sm(BtnKind::Default, "Import…"),
+                    "int-conductor",
+                    "Found 16 Conductor worktrees. Pick which to import from the sidebar.",
+                    cx,
+                ),
             ),
         ]
     } else {
@@ -1454,19 +1658,23 @@ fn integ(demo: bool) -> Div {
                 "github",
                 "GitHub",
                 "Pushes goal branches and opens pull requests with your own gh sign-in.",
-                btn_sm(BtnKind::Ghost, "Uses gh"),
+                btn_sm(BtnKind::Ghost, "Uses gh").id("int-gh"),
             ),
             row(
                 "slack",
                 "Slack",
                 "Not in this build yet.",
-                btn_sm(BtnKind::Default, "Not yet").opacity(0.5),
+                btn_sm(BtnKind::Default, "Not yet")
+                    .opacity(0.5)
+                    .id("int-slack"),
             ),
             row(
                 "linear",
                 "Linear",
                 "Not in this build yet.",
-                btn_sm(BtnKind::Default, "Not yet").opacity(0.5),
+                btn_sm(BtnKind::Default, "Not yet")
+                    .opacity(0.5)
+                    .id("int-linear"),
             ),
         ]
     };
@@ -1482,40 +1690,6 @@ fn integ(demo: bool) -> Div {
 
 fn cli_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
     let st = &v.pages.settings;
-    let autos: [(&str, &str, &str, &str, &str, &'static str); 4] = [
-        (
-            "Bump dependencies",
-            "Every night at 02:00",
-            "api-server, web",
-            "deps-bot",
-            "in 3 h",
-            "auto0",
-        ),
-        (
-            "Triage new issues",
-            "Weekdays at 09:00",
-            "all projects",
-            "platform-lead",
-            "Mon 09:00",
-            "auto1",
-        ),
-        (
-            "Sweep flaky tests",
-            "When CI flags a flaky test",
-            "api-server",
-            "flaky-bot",
-            "on trigger",
-            "auto2",
-        ),
-        (
-            "Refresh eval baselines",
-            "Sundays at 04:00",
-            "ml-evals",
-            "eval-bot",
-            "paused",
-            "auto3",
-        ),
-    ];
     div()
         .flex()
         .flex_col()
@@ -1546,7 +1720,7 @@ fn cli_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             srow(
                 "Workers an agent can start",
                 Some("Per session, on top of your box limits."),
-                select_box("4", 70.),
+                sdrop(v, cx, "cliW", &CLI_W, 1, 70.),
             ),
             srow(
                 "Agents can schedule automations",
@@ -1560,8 +1734,8 @@ fn cli_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             ),
         ]))
         .child(h3("Automations"))
-        .child(scard(
-            autos
+        .child(scard({
+            let mut rows: Vec<Div> = AUTOS
                 .iter()
                 .map(|(n, when, wh, bot, next, k)| {
                     let next = if st.on(k) {
@@ -1575,9 +1749,31 @@ fn cli_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
                         tg(st, k, cx),
                     )
                 })
-                .collect(),
-        ))
-        .child(div().mt(px(12.)).flex().child(btn(BtnKind::Default, "New automation")))
+                .collect();
+            if st.new_autos > 0 {
+                let next = if st.on("autoNew") { "Fri 16:00" } else { "paused" };
+                rows.push(srow(
+                    "Weekly dead code sweep",
+                    Some(&format!(
+                        "Fridays at 16:00 · web · runs as a11y-bot · next: {next}"
+                    )),
+                    tg(st, "autoNew", cx),
+                ));
+            }
+            rows
+        }))
+        .child(
+            div().mt(px(12.)).flex().child(
+                btn(BtnKind::Default, "New automation")
+                    .id("set-auto-new")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pages.settings.new_autos += 1;
+                        toast::push(this, "Automation added");
+                        cx.notify();
+                    })),
+            ),
+        )
 }
 
 fn cli_live() -> Div {
@@ -1661,51 +1857,50 @@ fn team_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 .child(tile("Next invoice", "Jan 1", 22., None)),
         )
         .child(h3("Members"))
-        .children(members.iter().map(|(n, e, r, s)| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .py(px(11.))
-                .border_b_1()
-                .border_color(c(LINE))
-                .child(avatar(n[..1].to_string(), 30., false))
-                .child(
+        .children(
+            members
+                .iter()
+                .map(|(n, e, r, s)| (n.to_string(), e.to_string(), *r, *s))
+                .chain(super::team::invited_list(v).iter().map(|e| {
+                    let local = e.split('@').next().unwrap_or(e);
+                    let mut n: String =
+                        local.chars().take(1).flat_map(char::to_uppercase).collect();
+                    n.extend(local.chars().skip(1));
+                    (n, e.clone(), "Member", "invited")
+                }))
+                .map(|(n, e, r, s)| {
                     div()
                         .flex()
-                        .flex_col()
-                        .child(text(n.to_string(), 14., INK))
-                        .child(text(e.to_string(), 13., MUTE)),
-                )
-                .child(div().flex_1())
-                .child(text(s.to_string(), 13., MUTE))
-                .child(
-                    div()
-                        .w(px(70.))
-                        .flex()
-                        .justify_center()
-                        .child(tag(r.to_string())),
-                )
-        }))
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(11.))
+                        .border_b_1()
+                        .border_color(c(LINE))
+                        .child(avatar(n.chars().take(1).collect::<String>(), 30., false))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(text(n.to_string(), 14., INK))
+                                .child(text(e.to_string(), 13., MUTE)),
+                        )
+                        .child(div().flex_1())
+                        .child(text(s.to_string(), 13., MUTE))
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .flex()
+                                .justify_center()
+                                .child(tag(r.to_string())),
+                        )
+                }),
+        )
         .child(
             div()
                 .flex()
                 .gap(px(8.))
                 .mt(px(14.))
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(36.))
-                        .px(px(12.))
-                        .rounded(px(9.))
-                        .bg(c(SEG))
-                        .border_1()
-                        .border_color(c(LINE2))
-                        .flex()
-                        .items_center()
-                        .child(text("name@acme.dev", 14., DIM)),
-                )
-                .child(btn(BtnKind::Default, "Invite")),
+                .child(super::team::invite_row(v, cx).flex_1()),
         )
         .child(h3("Security"))
         .child(scard(vec![
@@ -1717,12 +1912,17 @@ fn team_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
             srow(
                 "Audit log",
                 Some("Every approval, rewind and secret use, exportable."),
-                btn_sm(BtnKind::Default, "Export CSV"),
+                say(
+                    btn_sm(BtnKind::Default, "Export CSV"),
+                    "set-audit-csv",
+                    "Audit log exported",
+                    cx,
+                ),
             ),
         ]))
 }
 
-fn plc(swatch: Option<&[u32]>, name: &str, desc: &str, foot: &str, b: Div) -> Div {
+fn plc(swatch: Option<&[u32]>, name: &str, desc: &str, foot: &str, b: impl IntoElement) -> Div {
     div()
         .flex_1()
         .flex_basis(px(0.))
@@ -1770,7 +1970,56 @@ fn plg(cards: Vec<Div>) -> Div {
     row
 }
 
-fn plugins_demo() -> Div {
+fn plugins_demo(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let st = &v.pages.settings;
+    let theme = |ix: usize, cx: &mut Context<MainView>| {
+        let name = ["Midnight", "Hive"][ix];
+        if st.plug_theme == Some(ix) {
+            btn_sm(BtnKind::Ghost, "✓ In use")
+                .id(("plg-th", ix))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.pages.settings.plug_theme = None;
+                    cx.notify();
+                }))
+        } else {
+            btn_sm(BtnKind::Default, "Use theme")
+                .id(("plg-th", ix))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pages.settings.plug_theme = Some(ix);
+                    toast::push(this, format!("{name} theme on"));
+                    cx.notify();
+                }))
+        }
+    };
+    // (name, installed by default)
+    let plug = |name: &'static str, default: bool, cx: &mut Context<MainView>| {
+        let on = default != st.plug_flips.contains(name);
+        let b = if on {
+            btn_sm(BtnKind::Default, "Remove")
+        } else {
+            btn_sm(BtnKind::Primary, "Install")
+        };
+        let foot = if on { "Installed" } else { "by the community" };
+        let el = b.id(name).cursor_pointer().on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                let f = &mut this.pages.settings.plug_flips;
+                if !f.remove(name) {
+                    f.insert(name);
+                }
+                if !on {
+                    toast::push(this, format!("{name} installed"));
+                }
+                cx.notify();
+            },
+        ));
+        (foot, el)
+    };
+    let (f1, b1) = plug("Sentry issues", true, cx);
+    let (f2, b2) = plug("Postgres explorer", false, cx);
+    let (f3, b3) = plug("Vim keys", false, cx);
+    let (f4, b4) = plug("Rust analyzer", false, cx);
     div()
         .flex()
         .flex_col()
@@ -1780,18 +2029,18 @@ fn plugins_demo() -> Div {
         ))
         .child(h3("Themes").mt(px(12.)))
         .child(plg(vec![
-            plc(Some(&[0x0A0D14, 0x151A25, 0x2B3444, 0xA7C9AE]), "Midnight", "A deep blue dark theme", "by the community", btn_sm(BtnKind::Default, "Use theme")),
-            plc(Some(&[0x0F0C08, 0x1C170F, 0x3A3021, 0xE8C27A]), "Hive", "Warm dark theme with honey accents", "by the community", btn_sm(BtnKind::Default, "Use theme")),
+            plc(Some(&[0x0A0D14, 0x151A25, 0x2B3444, 0xA7C9AE]), "Midnight", "A deep blue dark theme", "by the community", theme(0, cx)),
+            plc(Some(&[0x0F0C08, 0x1C170F, 0x3A3021, 0xE8C27A]), "Hive", "Warm dark theme with honey accents", "by the community", theme(1, cx)),
         ]))
         .child(h3("Panels"))
         .child(plg(vec![
-            plc(None, "Sentry issues", "See the errors behind a task next to the agent", "Installed", btn_sm(BtnKind::Default, "Remove")),
-            plc(None, "Postgres explorer", "Browse tables on the box the agent uses", "by the community", btn_sm(BtnKind::Primary, "Install")),
+            plc(None, "Sentry issues", "See the errors behind a task next to the agent", f1, b1),
+            plc(None, "Postgres explorer", "Browse tables on the box the agent uses", f2, b2),
         ]))
         .child(h3("Editors"))
-        .child(plg(vec![plc(None, "Vim keys", "Vim motions in the editor and the composer", "by the community", btn_sm(BtnKind::Primary, "Install"))]))
+        .child(plg(vec![plc(None, "Vim keys", "Vim motions in the editor and the composer", f3, b3)]))
         .child(h3("Languages"))
-        .child(plg(vec![plc(None, "Rust analyzer", "Go to definition and inline errors for Rust", "by the community", btn_sm(BtnKind::Primary, "Install"))]))
+        .child(plg(vec![plc(None, "Rust analyzer", "Go to definition and inline errors for Rust", f4, b4)]))
 }
 
 fn plugins_live() -> Div {
@@ -1950,6 +2199,17 @@ mod tests {
         assert!(matches(Sec::Keys, "keyboard"));
         assert!(!matches(Sec::Keys, "quiet"));
         assert!(NAV.iter().all(|n| !matches(n.0, "zzz")));
+    }
+
+    #[test]
+    fn toggles_say_what_changed() {
+        assert_eq!(toggle_toast("ag-codex", false), "Codex turned off");
+        assert_eq!(
+            toggle_toast("rule3", true),
+            "Turned on: infra/prod/** · opens a policy change for review"
+        );
+        assert_eq!(toggle_toast("auto0", false), "Bump dependencies paused");
+        assert_eq!(toggle_toast("quiet", true), "Saved");
     }
 
     #[test]

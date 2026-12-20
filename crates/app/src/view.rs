@@ -35,7 +35,10 @@ pub struct MainView {
     input: Entity<InputState>,
     feed_scroll: ScrollHandle,
     irail: usize,
-    tab: usize,
+    /// Session tab: Conversation, Terminal, Browser, History.
+    pub(crate) tab: usize,
+    /// State of the Terminal, Browser and History tabs (tabs.rs).
+    pub(crate) stabs: crate::tabs::TabsState,
     /// The view in the main card.
     pub(crate) page: Page,
     /// The agent view to return to from the sessions rail icon.
@@ -56,6 +59,8 @@ pub struct MainView {
     /// Bumped on every page change so a sleeping timer from the last page
     /// ends instead of delaying the new page's first frame.
     tick_gen: u64,
+    /// The toast at the bottom of the window.
+    pub(crate) toasts: crate::toast::Toasts,
 }
 
 impl MainView {
@@ -135,6 +140,7 @@ impl MainView {
             feed_scroll,
             irail: 1,
             tab: 0,
+            stabs: Default::default(),
             page: Page::Session,
             last_agent_view: Page::Session,
             pages: States::default(),
@@ -146,6 +152,7 @@ impl MainView {
             inputs,
             ticking: false,
             tick_gen: 0,
+            toasts: Default::default(),
         }
     }
 
@@ -383,6 +390,7 @@ fn feed_len(m: &Model) -> usize {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_ticker(cx);
+        crate::tabs::prepare(self, window, cx);
         let overlay = match self.overlay {
             Overlay::None => None,
             Overlay::Help => Some(overlay::help(window.viewport_size(), cx)),
@@ -424,6 +432,7 @@ impl Render for MainView {
             })
             .child(self.render_status())
             .children(overlay)
+            .child(crate::toast::render(self, window, cx))
     }
 }
 
@@ -802,12 +811,14 @@ impl MainView {
             .map(|d| {
                 if self.page == Page::Session {
                     d.child(self.render_top(&session, cx)).child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.render_conversation(&session))
-                            .child(self.render_inspector(cx)),
+                        div().flex().flex_1().min_h_0().map(|d| {
+                            if self.tab == 0 {
+                                d.child(self.render_conversation(&session))
+                                    .child(self.render_inspector(cx))
+                            } else {
+                                d.child(crate::tabs::body(self, &session, cx))
+                            }
+                        }),
                     )
                 } else {
                     d.child(
@@ -974,6 +985,7 @@ impl MainView {
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.tab = ix;
+                        this.stabs.focus_term = ix == crate::tabs::TAB_TERMINAL;
                         cx.notify();
                     })),
             );
@@ -1351,7 +1363,7 @@ fn feed_item(item: &FeedItem) -> AnyElement {
 
 /// Prose with `code` chips. Plain prose wraps natively; prose with chips is
 /// laid out word by word so the chips sit inline. Each line is a paragraph.
-fn prose(t: &str, size: f32, color: u32) -> Div {
+pub(crate) fn prose(t: &str, size: f32, color: u32) -> Div {
     let lh = px((size * 1.65).round());
     let base = div()
         .font_family(SANS)

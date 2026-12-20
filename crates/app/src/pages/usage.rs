@@ -441,6 +441,7 @@ fn demo_aside(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
             .child(text("limits reset on a timer", 13., DIM).ml_auto()),
     );
     for (ix, (name, who, h5, wk, resets)) in accs.iter().enumerate() {
+        let who: &'static str = who;
         let head = div()
             .flex()
             .items_center()
@@ -458,6 +459,10 @@ fn demo_aside(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                             .child(button_sm(BtnKind::Default).child("Switch"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.pages.usage.acc = ix;
+                                crate::toast::push(
+                                    this,
+                                    format!("Switched to {who}. Running agents keep going."),
+                                );
                                 cx.notify();
                             })),
                     )
@@ -472,7 +477,7 @@ fn demo_aside(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .child(head)
-                .child(mono_text(*who, 12., MUTE))
+                .child(mono_text(who, 12., MUTE))
                 .child(
                     div()
                         .flex()

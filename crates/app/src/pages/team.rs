@@ -30,7 +30,27 @@ pub struct State {
     t: f32,
     /// People table picks (demo): (member, 0 role | 1 team) → option.
     picks: std::collections::HashMap<(usize, usize), usize>,
+    /// The crew conversation so far, oldest first (demo, at most `LOG_MAX`).
+    alog: Vec<LogLine>,
+    /// The script step whose line is already in `alog`.
+    logged: Option<usize>,
+    /// The crew's clock in minutes since midnight (`orgClock`).
+    clock: u32,
+    /// The bot whose detail aside is open (demo `botSel`).
+    sel: Option<&'static str>,
+    /// Bot permissions the user flipped, as (bot, perm).
+    perm_flips: Vec<(&'static str, usize)>,
+    /// People invited this session (demo), by address.
+    invited: Vec<String>,
 }
+
+/// One crew conversation line: time, who, message, kind ("" | "up" | "you").
+type LogLine = (String, String, String, &'static str);
+
+/// The conversation keeps its newest 14 lines, like the prototype's `ALOG`.
+const LOG_MAX: usize = 14;
+/// 14:03, when the demo crews' clocks start.
+const CLOCK0: u32 = 14 * 60 + 3;
 
 /// One script step every 2.3 s, like the prototype's `orgTick`.
 const STEP: f32 = 2.3;
@@ -44,11 +64,13 @@ const WORK: f32 = 1.8;
 /// Frames while something on the org chart moves, else sleep until the
 /// next step. Only the Bot orgs tab animates.
 pub fn frame_interval(st: &State, reduce_motion: bool) -> Option<std::time::Duration> {
-    if st.tab != 1 || reduce_motion {
+    if st.tab != 1 {
         return None;
     }
     let phase = st.t % STEP;
-    Some(if phase < WORK {
+    // With reduced motion nothing moves, but the conversation still fills
+    // in, one line per step.
+    Some(if phase < WORK && !reduce_motion {
         super::FRAME
     } else {
         std::time::Duration::from_secs_f32((STEP - phase).max(0.01))
@@ -59,7 +81,90 @@ pub fn tick(st: &mut State, dt: f32) {
     st.t += dt;
     if st.t > STEP * 1000. {
         st.t = 0.;
+        st.logged = None;
     }
+    log_step(st);
+}
+
+/// Add the current script step's line to the conversation, once per step
+/// (`stepOrg`), so the log fills in time with the dots on the chart.
+fn log_step(st: &mut State) {
+    let step = (st.t / STEP) as usize;
+    if st.logged == Some(step) {
+        return;
+    }
+    st.logged = Some(step);
+    let org = st.org.min(2);
+    let log = LOG[org];
+    let (_, who, msg, kind) = log[step % log.len()];
+    if st.clock == 0 {
+        st.clock = CLOCK0;
+    }
+    st.clock += (step % 4) as u32 + 1;
+    push_line(st, who, msg, kind);
+}
+
+fn push_line(st: &mut State, who: &str, msg: &str, kind: &'static str) {
+    let tm = format!("{}:{:02}", st.clock / 60 % 24, st.clock % 60);
+    st.alog.push((tm, who.to_string(), msg.to_string(), kind));
+    if st.alog.len() > LOG_MAX {
+        st.alog.remove(0);
+    }
+}
+
+/// Start crew `org`'s script over with an empty conversation.
+fn switch_org(st: &mut State, org: usize) {
+    st.org = org;
+    st.t = 0.;
+    st.logged = None;
+    st.alog.clear();
+    st.clock = CLOCK0;
+    st.sel = None;
+}
+
+/// Demo: the crew box's Enter or Send. The lead wakes and hands the
+/// message to a worker, like the prototype's `crewMsg`.
+pub fn send_to_crew(
+    v: &mut MainView,
+    org: usize,
+    state: &gpui::Entity<gpui_component::input::InputState>,
+    window: &mut gpui::Window,
+    cx: &mut Context<MainView>,
+) {
+    let msg = state.read(cx).value().trim().to_string();
+    if msg.is_empty() {
+        return;
+    }
+    state.update(cx, |s, cx| s.set_value("", window, cx));
+    let st = &mut v.pages.team;
+    if st.org != org {
+        switch_org(st, org);
+    }
+    let lead = BOTS.iter().find(|b| b.team == org && b.lead);
+    let worker = BOTS
+        .iter()
+        .find(|b| b.team == org && !b.lead && b.on && b.perms[2])
+        .or_else(|| BOTS.iter().find(|b| b.team == org && !b.lead && b.on));
+    st.clock += 1;
+    push_line(st, "you", &msg, "");
+    if let (Some(l), Some(w)) = (lead, worker) {
+        push_line(st, l.n, "woke on your message · planning", "");
+        st.clock += 1;
+        push_line(st, l.n, &format!("→ {}: {msg}", w.n), "");
+        let bx = w.boxes.first().copied().unwrap_or("gpu-box");
+        crate::toast::push(v, format!("{} is working on {bx}", w.n));
+    }
+    cx.notify();
+}
+
+/// People invited this session (demo).
+pub fn invited_list(v: &MainView) -> &[String] {
+    &v.pages.team.invited
+}
+
+/// Demo: someone was invited from the invite box.
+pub fn invited(v: &mut MainView, addr: &str) {
+    v.pages.team.invited.push(addr.to_string());
 }
 
 /// What the script does at its current step.
@@ -71,8 +176,9 @@ enum Fx {
         to: &'static str,
         k: f32,
     },
-    /// The node glows (woke, or a message just landed).
-    Beat(&'static str),
+    /// The node glows (woke, or a message just landed) and its heartbeat
+    /// ripples; the seconds since it started.
+    Beat(&'static str, f32),
     /// The node is working.
     Work(&'static str),
     None,
@@ -96,13 +202,13 @@ fn fx(org: usize, t: f32) -> Fx {
                 k: super::ease_in_out(phase / TRAVEL),
             }
         } else if phase < TRAVEL + BEAT {
-            Fx::Beat(to)
+            Fx::Beat(to, phase - TRAVEL)
         } else {
             Fx::None
         }
     } else if msg.starts_with("woke on") {
         if phase < BEAT {
-            Fx::Beat(who)
+            Fx::Beat(who, phase)
         } else {
             Fx::None
         }
@@ -135,7 +241,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     if v.model.demo {
         let sub = format!(
             "{} people · {} bots · 3 paid seats",
-            MEMBERS.len(),
+            MEMBERS.len() + v.pages.team.invited.len(),
             BOTS.len()
         );
         let body = match tab {
@@ -145,7 +251,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         };
         return page()
             .child(top("Team", Some(sub.into()), right))
-            .child(sbody().child(body))
+            .child(sbody().child(body).children(bot_detail(v, cx)))
             .into_any_element();
     }
     let body = match (&v.model.live, tab) {
@@ -240,12 +346,14 @@ const TEAM_NAMES: [&str; 3] = ["Platform", "Web", "ML"];
 /// `options` (demo).
 fn cell_select(
     member: usize,
+    name: &str,
     col: usize,
     options: &'static [&'static str],
     value: &str,
     v: &MainView,
     cx: &mut Context<MainView>,
 ) -> Div {
+    let name = name.to_string();
     let w = PW[col + 1];
     let default = options.iter().position(|o| *o == value).unwrap_or(0);
     let on = v
@@ -272,6 +380,13 @@ fn cell_select(
         std::rc::Rc::new(move |this: &mut MainView, i| {
             let i = if col == 0 { i + 1 } else { i };
             this.pages.team.picks.insert((member, col), i);
+            let to = if col == 0 { ROLES[i] } else { TEAM_NAMES[i] };
+            let msg = if col == 0 {
+                format!("{name} is now {to}")
+            } else {
+                format!("{name} moved to {to}")
+            };
+            crate::toast::push(this, msg);
         }),
     ))
 }
@@ -422,6 +537,14 @@ struct Bot {
     used: f64,
     cap: u32,
     on: bool,
+    /// What wakes it, for the detail aside.
+    trig: &'static str,
+    boxes: &'static [&'static str],
+    /// `PERMS`: open PRs, merge on its own, write to the repo, use secrets.
+    perms: [bool; 4],
+    /// Pull requests so far and how they went (`b.runs`, `b.acc`).
+    runs: u32,
+    acc: &'static str,
 }
 
 const TEAMS: [(&str, &str); 3] = [("Platform", "Mira"), ("Web", "Jonas"), ("ML", "Sara")];
@@ -437,6 +560,11 @@ const BOTS: [Bot; 8] = [
         used: 14.,
         cap: 50,
         on: true,
+        trig: "On its heartbeat, every 30 min",
+        boxes: &["gpu-box"],
+        perms: [false, false, false, false],
+        runs: 0,
+        acc: "plans only",
     },
     Bot {
         n: "web-lead",
@@ -448,6 +576,11 @@ const BOTS: [Bot; 8] = [
         used: 6.,
         cap: 30,
         on: true,
+        trig: "On its heartbeat, every hour",
+        boxes: &["web-box"],
+        perms: [false, false, false, false],
+        runs: 0,
+        acc: "plans only",
     },
     Bot {
         n: "ml-lead",
@@ -459,6 +592,11 @@ const BOTS: [Bot; 8] = [
         used: 9.,
         cap: 30,
         on: true,
+        trig: "On its heartbeat, every hour",
+        boxes: &["build-box"],
+        perms: [false, false, false, false],
+        runs: 0,
+        acc: "plans only",
     },
     Bot {
         n: "review-bot",
@@ -470,6 +608,11 @@ const BOTS: [Bot; 8] = [
         used: 31.,
         cap: 60,
         on: true,
+        trig: "On every pull request",
+        boxes: &["gpu-box"],
+        perms: [false, false, false, false],
+        runs: 58,
+        acc: "12 flags",
     },
     Bot {
         n: "flaky-bot",
@@ -481,6 +624,11 @@ const BOTS: [Bot; 8] = [
         used: 9.4,
         cap: 30,
         on: true,
+        trig: "When CI flags a flaky test",
+        boxes: &["gpu-box"],
+        perms: [true, false, true, false],
+        runs: 4,
+        acc: "4 of 4 accepted",
     },
     Bot {
         n: "dep-bot",
@@ -492,6 +640,11 @@ const BOTS: [Bot; 8] = [
         used: 18.,
         cap: 40,
         on: true,
+        trig: "Every night at 02:00",
+        boxes: &["web-box"],
+        perms: [true, false, true, false],
+        runs: 7,
+        acc: "6 of 7 accepted",
     },
     Bot {
         n: "triage-bot",
@@ -503,6 +656,11 @@ const BOTS: [Bot; 8] = [
         used: 0.,
         cap: 15,
         on: false,
+        trig: "When an issue is created",
+        boxes: &["web-box"],
+        perms: [false, false, false, false],
+        runs: 0,
+        acc: "not run yet",
     },
     Bot {
         n: "eval-bot",
@@ -514,6 +672,11 @@ const BOTS: [Bot; 8] = [
         used: 22.,
         cap: 25,
         on: true,
+        trig: "Every night at 03:00",
+        boxes: &["build-box", "gpu-box"],
+        perms: [true, false, true, true],
+        runs: 7,
+        acc: "last run failing",
     },
 ];
 
@@ -620,8 +783,8 @@ fn demo_people(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         table = table.child(
             ptbl_row()
                 .child(who(name, Some(email)))
-                .child(cell_select(mi, 0, &ROLES, role, v, cx))
-                .child(cell_select(mi, 1, &TEAM_NAMES, team, v, cx))
+                .child(cell_select(mi, name, 0, &ROLES, role, v, cx))
+                .child(cell_select(mi, name, 1, &TEAM_NAMES, team, v, cx))
                 .child(
                     mono_text(agents.to_string(), 14., INK)
                         .w(px(PW[3]))
@@ -639,21 +802,23 @@ fn demo_people(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 ),
         );
     }
-    let invite_box = v.inputs.invite.clone();
-    let invite = div()
-        .flex()
-        .gap(px(8.))
-        .max_w(px(520.))
-        .child(super::text_box(&v.inputs.invite).flex_1())
-        .child(
-            button(BtnKind::Default)
-                .id("team-invite")
-                .cursor_pointer()
-                .child("Invite")
-                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                    invite_box.update(cx, |s, cx| s.set_value("", window, cx));
-                })),
+    // People invited this session: a Member on Web, "Invite sent".
+    for (k, addr) in v.pages.team.invited.iter().enumerate() {
+        let mi = MEMBERS.len() + k;
+        let local = addr.split('@').next().unwrap_or(addr);
+        let mut name: String = local.chars().take(1).flat_map(char::to_uppercase).collect();
+        name.extend(local.chars().skip(1));
+        table = table.child(
+            ptbl_row()
+                .child(who(&name, Some(addr)))
+                .child(cell_select(mi, &name, 0, &ROLES, "Member", v, cx))
+                .child(cell_select(mi, &name, 1, &TEAM_NAMES, "Web", v, cx))
+                .child(mono_text("0", 14., INK).w(px(PW[3])).flex_none())
+                .child(mono_text("$0.00", 14., INK).w(px(PW[4])).flex_none())
+                .child(text("Invite sent", 13.5, DIM).w(px(PW[5])).flex_none()),
         );
+    }
+    let invite = invite_row(v, cx).max_w(px(520.));
 
     rank("team-rank")
         .child(kpis(vec![
@@ -678,24 +843,50 @@ fn demo_people(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         ))
 }
 
+/// The invite box and its button (Team › People, Settings › Team).
+pub fn invite_row(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let invite_box = v.inputs.invite.clone();
+    div()
+        .flex()
+        .gap(px(8.))
+        .child(super::text_box(v, &v.inputs.invite).flex_1())
+        .child(
+            button(BtnKind::Default)
+                .id("team-invite")
+                .cursor_pointer()
+                .child("Invite")
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    super::invite_from(this, &invite_box, window, cx);
+                })),
+        )
+}
+
 /// Org chart width: rank content 1032 − 440 conversation − 14 gap.
 const ORG_W: f32 = 578.;
+/// With a bot's detail open the conversation makes way and the chart
+/// fills the rank beside the 380px aside: 1032 − 380.
+const ORG_W_SEL: f32 = 652.;
+/// The heartbeat ripple (`PULSES`) and the dot's ping (`.hbr.ping`).
+const RIPPLE: f32 = 0.9;
 const NODE_W: f32 = 232.;
 const HUMAN_H: f32 = 48.;
 const BOT_H: f32 = 112.;
 
 fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
-    let org = v.pages.team.org.min(2);
+    let st = &v.pages.team;
+    let org = st.org.min(2);
+    let sel = st.sel;
+    let org_w = if sel.is_some() { ORG_W_SEL } else { ORG_W };
     let (_, owner) = TEAMS[org];
     let lead = BOTS.iter().find(|b| b.team == org && b.lead);
     let workers: Vec<&Bot> = BOTS.iter().filter(|b| b.team == org && !b.lead).collect();
 
     // Node positions (centre x, top y), like `orgNodes()`.
-    let owner_pos = (ORG_W / 2., 24.);
-    let lead_pos = (ORG_W / 2., 140.);
+    let owner_pos = (org_w / 2., 24.);
+    let lead_pos = (org_w / 2., 140.);
     let n = workers.len().max(1) as f32;
     let wpos: Vec<(f32, f32)> = (0..workers.len())
-        .map(|i| (ORG_W * (i as f32 + 0.5) / n, 340.))
+        .map(|i| (org_w * (i as f32 + 0.5) / n, 340.))
         .collect();
 
     // Where each node is: name → (centre x, top y, height).
@@ -709,11 +900,7 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     }
     let find = |n: &str| nodes.iter().find(|(k, _)| *k == n).map(|(_, p)| *p);
     let rm = v.pages.settings.reduce_motion();
-    let step = if rm {
-        Fx::None
-    } else {
-        fx(org, v.pages.team.t)
-    };
+    let step = if rm { Fx::None } else { fx(org, st.t) };
     // A travelling message: the edge it's on (top end, bottom end) and
     // where along it the dot is, measured from the top.
     let travel = match step {
@@ -727,13 +914,19 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         _ => None,
     };
     let beat = match step {
-        Fx::Beat(n) => Some(n),
+        Fx::Beat(n, age) => Some((n, age)),
         _ => None,
     };
     let work = match step {
         Fx::Work(n) => Some(n),
         _ => None,
     };
+    // `ripple()`: a ring spreads from the node that woke (`nodeXY`).
+    let pulse = beat.and_then(|(n, age)| {
+        let (x, y, _) = find(n)?;
+        let dy = if n == owner { 22. } else { 55. };
+        Some(((x, y + dy), (age / RIPPLE).clamp(0., 1.)))
+    });
 
     let edges = {
         let wpos = wpos.clone();
@@ -741,6 +934,23 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
             |_, _, _| (),
             move |b, _, window, _| {
                 let o = b.origin;
+                // The heartbeat ripple, under the edges and the cards.
+                if let Some(((x, y), k)) = pulse {
+                    let e = super::ease_out(k);
+                    for (r, a, w) in [(30. + 150. * e, 0.35, 1.5), (14. + 90. * e, 0.2, 1.)] {
+                        let at = |deg: f32| {
+                            let t = deg.to_radians();
+                            point(o.x + px(x + r * t.cos()), o.y + px(y + r * t.sin()))
+                        };
+                        let mut ring = PathBuilder::stroke(px(w));
+                        ring.move_to(at(0.));
+                        ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(180.));
+                        ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(360.));
+                        if let Ok(path) = ring.build() {
+                            window.paint_path(path, ca(SAGE, a * (1. - k)));
+                        }
+                    }
+                }
                 let edge = |(x1, y1): (f32, f32), (x2, y2): (f32, f32), w: f32| {
                     let mut pb = PathBuilder::stroke(px(w));
                     let ym = (y1 + y2) / 2.;
@@ -809,11 +1019,13 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         ))
         .child(text(owner, 13.5, INK).font_weight(FontWeight::SEMIBOLD))
         .child(text("owner · gets escalations", 11.5, MUTE).ml_auto())
-        .when(beat == Some(owner), |d| d.shadow(beat_glow()));
+        .when(beat.is_some_and(|b| b.0 == owner), |d| {
+            d.shadow(beat_glow())
+        });
 
     let mut chart = div()
         .relative()
-        .w(px(ORG_W))
+        .w(px(org_w))
         .flex_none()
         .h(px(540.))
         .rounded(px(16.))
@@ -823,15 +1035,19 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         .overflow_hidden()
         .child(edges)
         .child(human);
+    let node_fx = |b: &Bot| {
+        let age = beat.filter(|x| x.0 == b.n).map(|x| x.1);
+        (age, work == Some(b.n), sel == Some(b.n))
+    };
     if let Some(l) = lead {
-        chart = chart.child(org_node(l, lead_pos, beat == Some(l.n), work == Some(l.n)));
+        chart = chart.child(org_node(l, lead_pos, node_fx(l), cx));
     }
     for (b, p) in workers.iter().zip(wpos.iter()) {
-        chart = chart.child(org_node(b, *p, beat == Some(b.n), work == Some(b.n)));
+        chart = chart.child(org_node(b, *p, node_fx(b), cx));
     }
 
     let mut log = div().flex().flex_col().gap(px(2.));
-    for (tm, w, m, kind) in LOG[org].iter().rev() {
+    for (tm, w, m, kind) in st.alog.iter().rev() {
         let (mc, weight) = match *kind {
             "you" => (INK, FontWeight::MEDIUM),
             "up" => (SAGE, FontWeight::NORMAL),
@@ -845,16 +1061,35 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .px(px(4.))
                 .border_b_1()
                 .border_color(c(LINE))
-                .child(mono_text(*tm, 12., DIM).w(px(42.)).flex_none().pt(px(1.)))
+                .child(
+                    mono_text(tm.clone(), 12., DIM)
+                        .w(px(42.))
+                        .flex_none()
+                        .pt(px(1.)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(mono_text(*w, 12.5, INK).font_weight(FontWeight::MEDIUM))
-                        .child(text(*m, 13., mc).font_weight(weight).line_height(px(19.))),
+                        .child(mono_text(w.clone(), 12.5, INK).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            text(m.clone(), 13., mc)
+                                .font_weight(weight)
+                                .line_height(px(19.)),
+                        ),
                 ),
+        );
+    }
+    if st.alog.is_empty() {
+        log = log.child(
+            div()
+                .py(px(7.))
+                .px(px(4.))
+                .border_b_1()
+                .border_color(c(LINE))
+                .child(text("Waiting for the next heartbeat…", 13., DIM)),
         );
     }
     let convo = div()
@@ -869,21 +1104,21 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .child(super::lab("Crew conversation"))
                 .child(mono_text("live", 13., DIM).ml_auto()),
         )
-        .child(log)
+        .child(log.max_h(px(440.)).overflow_hidden())
         .child(
             div()
                 .flex()
                 .gap(px(8.))
                 .mt(px(10.))
-                .child(super::text_box(&v.inputs.crew[org]).flex_1())
+                .child(super::text_box(v, &v.inputs.crew[org]).flex_1())
                 .child({
                     let crew_box = v.inputs.crew[org].clone();
                     button(BtnKind::Default)
                         .id("team-crew-send")
                         .cursor_pointer()
                         .child("Send")
-                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                            crew_box.update(cx, |s, cx| s.set_value("", window, cx));
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            send_to_crew(this, org, &crew_box, window, cx);
                         }))
                 }),
         );
@@ -896,8 +1131,7 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .items_center()
                 .gap(px(12.))
                 .child(seg("team-org", &crews, org, 28., cx, |v, i| {
-                    v.pages.team.org = i;
-                    v.pages.team.t = 0.;
+                    switch_org(&mut v.pages.team, i);
                 }))
                 .child(
                     div().ml_auto().child(
@@ -906,7 +1140,12 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                             .cursor_pointer()
                             .child("Wake the lead now")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.pages.team.t = 0.;
+                                // `scriptI=0; stepOrg()`: the script starts
+                                // over and its first line lands now.
+                                let st = &mut this.pages.team;
+                                st.t = 0.;
+                                st.logged = None;
+                                log_step(st);
                                 cx.notify();
                             })),
                     ),
@@ -918,8 +1157,224 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
             13.5,
             MUTE,
         ))
-        .child(div().flex().gap(px(14.)).child(chart).child(convo))
+        .child(
+            div()
+                .flex()
+                .gap(px(14.))
+                .child(chart)
+                .when(sel.is_none(), |d| d.child(convo)),
+        )
 }
+
+/// `#botd`: the selected bot's detail, a 380px aside right of the page.
+fn bot_detail(v: &MainView, cx: &mut Context<MainView>) -> Option<Div> {
+    let st = &v.pages.team;
+    if st.tab != 1 {
+        return None;
+    }
+    let b = BOTS.iter().find(|b| Some(b.n) == st.sel)?;
+    let (team, owner) = TEAMS[b.team];
+    let boss = if b.lead {
+        format!("{owner} (person)")
+    } else {
+        BOTS.iter()
+            .find(|x| x.team == b.team && x.lead)
+            .map(|x| x.n.to_string())
+            .unwrap_or_default()
+    };
+    let kv: [(&str, String); 8] = [
+        ("Team", format!("{team} crew")),
+        ("Reports to", boss),
+        ("Owner", owner.to_string()),
+        ("Heartbeat", b.hb.to_string()),
+        ("Trigger", b.trig.to_string()),
+        (
+            "Agent",
+            format!(
+                "{} · {}",
+                if b.model == "Codex" {
+                    "Codex"
+                } else {
+                    "Claude Code"
+                },
+                b.model
+            ),
+        ),
+        ("Boxes", b.boxes.join(", ")),
+        ("Budget", format!("${:.2} of ${} this month", b.used, b.cap)),
+    ];
+    let mut body = div()
+        .id("team-botd")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(18.))
+        .pb(px(20.))
+        .flex()
+        .flex_col()
+        .child(
+            text(b.role, 14., INK2)
+                .mt(px(4.))
+                .mb(px(14.))
+                .line_height(px(21.7)),
+        );
+    for (k, val) in kv {
+        body = body.child(
+            div()
+                .flex()
+                .py(px(4.5))
+                .child(text(k, 14., MUTE).w(px(100.)).flex_none())
+                .child(mono_text(val, 13.5, INK).flex_1().min_w_0()),
+        );
+    }
+    body = body.child(super::lab("Permissions").mt(px(20.)).mb(px(2.)));
+    for (pi, (title, desc)) in PERMS.iter().enumerate() {
+        let on = b.perms[pi] != st.perm_flips.contains(&(b.n, pi));
+        let name = b.n;
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(11.))
+                .border_b_1()
+                .border_color(c(LINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(text(*title, 14., INK))
+                        .child(text(*desc, 12.5, MUTE)),
+                )
+                .child(
+                    div()
+                        .id(("team-perm", pi))
+                        .cursor_pointer()
+                        .child(super::toggle(on))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let f = &mut this.pages.team.perm_flips;
+                            if let Some(p) = f.iter().position(|x| *x == (name, pi)) {
+                                f.remove(p);
+                            } else {
+                                f.push((name, pi));
+                            }
+                            let msg = if pi == 1 && !on {
+                                format!("{name} can now merge without a person. This change is logged and needs an admin's approval.")
+                            } else {
+                                format!(
+                                    "{name}: {} {}",
+                                    PERMS[pi].0.to_lowercase(),
+                                    if on { "turned off" } else { "allowed" }
+                                )
+                            };
+                            crate::toast::push(this, msg);
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    body = body.child(super::lab("Recent runs").mt(px(20.)).mb(px(6.)));
+    let runs: Vec<(&str, String, &str, u32)> = if b.n == "eval-bot" {
+        vec![
+            ("tonight 03:00", "eval-sweep".into(), "3 tests failing", RED),
+            ("yesterday", "eval-sweep".into(), "score −0.1%", DIM),
+            ("Dec 17", "eval-sweep".into(), "score +0.2%", DIM),
+        ]
+    } else if b.runs > 0 {
+        let back = b.acc.starts_with('6');
+        vec![
+            ("today", format!("#{}", 400 + b.runs), "accepted", DIM),
+            (
+                "yesterday",
+                format!("#{}", 399 + b.runs),
+                if back { "sent back" } else { "accepted" },
+                if back { INK } else { DIM },
+            ),
+            ("Dec 17", format!("#{}", 398 + b.runs), "accepted", DIM),
+        ]
+    } else {
+        vec![]
+    };
+    if runs.is_empty() {
+        body = body.child(text("No runs yet.", 13.5, MUTE));
+    }
+    for (w, what, res, col) in runs {
+        body = body.child(
+            div()
+                .min_h(px(40.))
+                .mb(px(6.))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(10.))
+                .bg(c(RAI))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(mono_text(what, 13.5, INK).font_weight(FontWeight::MEDIUM))
+                .child(mono_text(w, 13.5, DIM))
+                .child(mono_text(res, 13.5, col).ml_auto()),
+        );
+    }
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pt(px(18.))
+        .pb(px(8.))
+        .px(px(16.))
+        .child(
+            div()
+                .size(px(30.))
+                .rounded(px(8.))
+                .bg(c(HI))
+                .border_1()
+                .border_color(c(LINE2))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("bot", 15., INK2)),
+        )
+        .child(mono_text(b.n, 14., INK).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            mellifer_ui::button_sm(BtnKind::Ghost)
+                .id("team-botx")
+                .ml_auto()
+                .cursor_pointer()
+                .child("✕")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.pages.team.sel = None;
+                    cx.notify();
+                })),
+        );
+    Some(
+        div()
+            .w(px(380.))
+            .flex_none()
+            .h_full()
+            .border_l_1()
+            .border_color(c(LINE))
+            .bg(c(INSP))
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(body),
+    )
+}
+
+/// `PERMS`: (title, description).
+const PERMS: [(&str, &str); 4] = [
+    (
+        "Open pull requests",
+        "It pushes a branch and opens a PR for review.",
+    ),
+    (
+        "Merge on its own",
+        "Off means a person approves every merge.",
+    ),
+    ("Write to the repo", "Edit files in its worktree."),
+    ("Use secrets", "Through the broker, under your policies."),
+];
 
 /// `.on2.beat`: a sage ring and soft glow while a node wakes or receives.
 fn beat_glow() -> Vec<BoxShadow> {
@@ -941,10 +1396,34 @@ fn beat_glow() -> Vec<BoxShadow> {
     ]
 }
 
-/// `.on2`: a bot card in the org chart, centred on `x`; `beat` and `work`
-/// are the script's highlights.
-fn org_node(b: &Bot, (x, y): (f32, f32), beat: bool, work: bool) -> Div {
+/// `.on2`: a bot card in the org chart, centred on `x`. `beat` is how long
+/// ago its heartbeat rippled, `work` and `sel` are the script's highlight
+/// and the selection. Clicking it opens (or closes) its detail.
+fn org_node(
+    b: &Bot,
+    (x, y): (f32, f32),
+    (beat, work, sel): (Option<f32>, bool, bool),
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
+    let name = b.n;
+    // `.hbr.ping::after`: a sage ring that grows from .4× to 2.4× and fades.
+    let ping = beat.map(|age| {
+        let k = super::ease_out((age / RIPPLE).clamp(0., 1.));
+        let d = 18. * (0.4 + 2. * k);
+        div()
+            .absolute()
+            .left(px((18. - d) / 2.))
+            .top(px((18. - d) / 2.))
+            .size(px(d))
+            .rounded_full()
+            .border(px(1.5))
+            .border_color(ca(SAGE, 1. - k))
+    });
     div()
+        .id((
+            "team-node",
+            BOTS.iter().position(|x| x.n == name).unwrap_or(0),
+        ))
         .absolute()
         .left(px(x - NODE_W / 2.))
         .top(px(y))
@@ -953,10 +1432,23 @@ fn org_node(b: &Bot, (x, y): (f32, f32), beat: bool, work: bool) -> Div {
         .px(px(13.))
         .rounded(px(13.))
         .border_1()
-        .border_color(c(if work { SAGE } else { LINE2 }))
+        .border_color(c(if work {
+            SAGE
+        } else if sel {
+            0x6E6E69
+        } else {
+            LINE2
+        }))
+        .when(!work && !sel, |d| d.hover(|s| s.border_color(c(0x6E6E69))))
         .bg(ca(0x1A1A18, 0.92))
-        .when(beat, |d| d.shadow(beat_glow()))
+        .when(beat.is_some(), |d| d.shadow(beat_glow()))
         .when(!b.on, |d| d.opacity(0.5))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let s = &mut this.pages.team.sel;
+            *s = if *s == Some(name) { None } else { Some(name) };
+            cx.notify();
+        }))
         .flex()
         .flex_col()
         .child(
@@ -966,6 +1458,7 @@ fn org_node(b: &Bot, (x, y): (f32, f32), beat: bool, work: bool) -> Div {
                 .gap(px(9.))
                 .child(
                     div()
+                        .relative()
                         .size(px(18.))
                         .flex_none()
                         .flex()
@@ -975,7 +1468,8 @@ fn org_node(b: &Bot, (x, y): (f32, f32), beat: bool, work: bool) -> Div {
                             SAGE
                         } else {
                             0x5A5A55
-                        }))),
+                        })))
+                        .children(ping),
                 )
                 .child(mono_text(b.n, 13.5, INK).font_weight(FontWeight::SEMIBOLD))
                 .child(text(b.model, 11.5, MUTE).ml_auto()),
@@ -1118,7 +1612,7 @@ mod tests {
     #[test]
     fn the_script_sends_dots_along_the_edges() {
         // Platform: step 0 wakes the lead, step 1 hands work to flaky-bot.
-        assert_eq!(fx(0, 0.1), Fx::Beat("platform-lead"));
+        assert!(matches!(fx(0, 0.1), Fx::Beat("platform-lead", _)));
         match fx(0, STEP + 0.45) {
             Fx::Travel { from, to, k } => {
                 assert_eq!((from, to), ("platform-lead", "flaky-bot"));
@@ -1126,21 +1620,53 @@ mod tests {
             }
             o => panic!("{o:?}"),
         }
-        assert_eq!(fx(0, STEP + TRAVEL + 0.1), Fx::Beat("flaky-bot"));
+        assert!(matches!(
+            fx(0, STEP + TRAVEL + 0.1),
+            Fx::Beat("flaky-bot", _)
+        ));
         assert_eq!(fx(0, 2. * STEP + 0.1), Fx::Work("flaky-bot"));
         // The last step reports up to the owner, then the script loops.
         match fx(0, 6. * STEP + 0.1) {
             Fx::Travel { to, .. } => assert_eq!(to, "Mira"),
             o => panic!("{o:?}"),
         }
-        assert_eq!(fx(0, 7. * STEP + 0.1), Fx::Beat("platform-lead"));
+        assert!(matches!(
+            fx(0, 7. * STEP + 0.1),
+            Fx::Beat("platform-lead", _)
+        ));
         let st = State {
             tab: 1,
             ..State::default()
         };
-        assert!(frame_interval(&st, false).is_some());
-        assert!(frame_interval(&st, true).is_none());
+        assert_eq!(frame_interval(&st, false), Some(super::super::FRAME));
+        // Reduced motion: no frames, but it still wakes for the next line.
+        assert!(frame_interval(&st, true).is_some_and(|d| d > super::super::FRAME));
         assert_eq!(edge_point((0., 0.), (10., 100.), 1.), (10., 100.));
+    }
+
+    #[test]
+    fn the_conversation_fills_one_line_per_step() {
+        let mut st = State {
+            tab: 1,
+            ..State::default()
+        };
+        assert!(st.alog.is_empty());
+        tick(&mut st, 0.01);
+        assert_eq!(st.alog.len(), 1);
+        assert_eq!(st.alog[0].1, "platform-lead");
+        tick(&mut st, 0.5);
+        assert_eq!(st.alog.len(), 1);
+        tick(&mut st, STEP);
+        assert_eq!(st.alog.len(), 2);
+        assert_eq!(st.alog[1].2, LOG[0][1].2);
+        for _ in 0..40 {
+            tick(&mut st, STEP);
+        }
+        assert_eq!(st.alog.len(), LOG_MAX);
+        switch_org(&mut st, 2);
+        assert!(st.alog.is_empty());
+        tick(&mut st, 0.01);
+        assert_eq!(st.alog[0].1, "ml-lead");
     }
 
     #[test]

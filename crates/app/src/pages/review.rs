@@ -42,6 +42,9 @@ pub struct State {
     sheet: bool,
     /// The front card's step-through view (`#full`) is open.
     full: Option<Full>,
+    /// A toast to show for what just happened, and whether it can be
+    /// undone (moved to `MainView::toasts` by [`flush`]).
+    say: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,15 +107,28 @@ pub fn tick(st: &mut State, dt: f32) {
     if approved {
         // Seen every change and held: approve it like a green card.
         st.full = None;
-        fly(st, 1.);
+        fly(st, 1., None);
     }
 }
 
-/// Slide the front demo card off in `dir`.
-fn fly(st: &mut State, dir: f32) {
-    if st.front >= demo().len() {
+/// Slide the front demo card off in `dir` (-1 with the reason it went
+/// back).
+fn fly(st: &mut State, dir: f32, why: Option<&str>) {
+    let Some(card) = demo().into_iter().nth(st.front) else {
         return;
-    }
+    };
+    st.say = Some((
+        if dir > 0. {
+            format!("Approved · {} · merging", card.who)
+        } else {
+            format!(
+                "Sent back to {}: {}",
+                card.who,
+                why.unwrap_or("needs changes")
+            )
+        },
+        true,
+    ));
     st.fly = Some(Fly {
         card: st.front,
         dir,
@@ -126,8 +142,14 @@ fn fly(st: &mut State, dir: f32) {
 /// → / ✓: approve the front card, unless it's red, which can't be swiped.
 fn approve(st: &mut State) {
     match demo().get(st.front) {
-        Some(c) if c.tier == Some(Tier::Red) => st.shake = Some(0.),
-        Some(_) => fly(st, 1.),
+        Some(c) if c.tier == Some(Tier::Red) => {
+            st.shake = Some(0.);
+            st.say = Some((
+                "Red changes can’t be swiped. Open it (↑) and step through every change.".into(),
+                false,
+            ));
+        }
+        Some(_) => fly(st, 1., None),
         None => {}
     }
 }
@@ -153,6 +175,27 @@ fn step(f: &mut Full, d: isize) {
     let n = f.seen.len() as isize;
     f.hi = (f.hi as isize + d).clamp(0, n - 1) as usize;
     f.seen[f.hi] = true;
+}
+
+/// Show the toast for the last decision. "Undo" puts the card back on top.
+pub fn flush(v: &mut MainView) {
+    let Some((msg, undo)) = v.pages.review.say.take() else {
+        return;
+    };
+    if undo {
+        crate::toast::push_undo(
+            v,
+            msg,
+            std::rc::Rc::new(|v: &mut MainView| {
+                let st = &mut v.pages.review;
+                st.front = st.front.saturating_sub(1);
+                st.done = st.done.saturating_sub(1);
+                st.fly = None;
+            }),
+        );
+    } else {
+        crate::toast::push(v, msg);
+    }
 }
 
 /// Escape closes the step-through view or the send-back row first.
@@ -199,6 +242,7 @@ pub fn on_key(v: &mut MainView, key: &str, cx: &mut Context<MainView>) -> bool {
             _ => return false,
         }
     }
+    flush(v);
     cx.notify();
     true
 }
@@ -651,6 +695,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .child(sw("check", 58., SAGE).id("rv-ok").on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         approve(&mut this.pages.review);
+                        flush(this);
                         cx.notify();
                     },
                 ))),
@@ -709,17 +754,22 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .gap(px(8.))
                 .mt(px(14.))
                 .child(text("Send back because", 13.5, MUTE).mr(px(2.)));
-            for (ix, why) in ["Missing test", "Out of scope", "Wrong approach"]
-                .into_iter()
-                .enumerate()
+            for (ix, (why, reason)) in [
+                ("Missing test", "Missing a test"),
+                ("Out of scope", "Out of scope"),
+                ("Wrong approach", "Wrong approach"),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 row = row.child(
                     button_sm(BtnKind::Default)
                         .id(("rv-why", ix))
                         .cursor_pointer()
                         .child(why)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            fly(&mut this.pages.review, -1.);
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            fly(&mut this.pages.review, -1., Some(reason));
+                            flush(this);
                             cx.notify();
                         })),
                 );
@@ -1390,11 +1440,16 @@ mod tests {
         let mut st = State::default();
         approve(&mut st);
         assert_eq!((st.front, st.done), (1, 1));
+        assert!(
+            st.say
+                .take()
+                .is_some_and(|(t, undo)| t.starts_with("Approved · ") && undo)
+        );
         assert!(frame_interval(&st).is_some());
         tick(&mut st, FLY);
         assert!(st.fly.is_none() && frame_interval(&st).is_none());
         // Send back slides left.
-        fly(&mut st, -1.);
+        fly(&mut st, -1., None);
         assert_eq!(st.fly.unwrap().dir, -1.);
         tick(&mut st, 1.);
         // Skip to the first red card: a swipe only shakes it.

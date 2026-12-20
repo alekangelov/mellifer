@@ -18,8 +18,26 @@ use mellifer_ui::{BtnKind, Tone, button, button_sm, c, ca, color::*, mono_text, 
 use super::{empty, rank, top, usd};
 use crate::view::MainView;
 
+/// Demo: what was done to the pull requests and overlaps this session.
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    /// Failures sent to the agent: checks rerun, then go green.
+    fixing: Vec<u32>,
+    fixed: Vec<u32>,
+    /// Review comments sent to the agent.
+    cmts_sent: Vec<u32>,
+    /// Conflicts the agent is resolving, then resolved.
+    resolving: Vec<u32>,
+    resolved: Vec<u32>,
+    /// Conflict radar rows dealt with, and what happened (`o.done`).
+    ovl_done: [Option<String>; 3],
+}
+
+impl State {
+    fn ci_fail(&self, p: &Pr) -> bool {
+        p.ci_fail && !self.fixing.contains(&p.n) && !self.fixed.contains(&p.n)
+    }
+}
 
 // ------------------------------------------------------------------ demo
 
@@ -258,8 +276,6 @@ fn live_rows(st: &StatusResult) -> Vec<Row> {
 // ------------------------------------------------------------------ render
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
-    // No UI state yet; the field is kept for the page API.
-    let State {} = v.pages.ship;
     let header = top(
         "Ship",
         Some(SharedString::from(
@@ -268,7 +284,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         button(BtnKind::Default).child("Draft a pull request"),
     );
     let body = if v.model.demo {
-        demo_body()
+        demo_body(v, cx)
     } else {
         live_body(v, cx)
     };
@@ -332,8 +348,9 @@ fn panel(title: impl Into<SharedString>, right: Option<Div>) -> Div {
         )
 }
 
-fn demo_body() -> AnyElement {
-    let fail = PRS.iter().filter(|p| p.ci_fail).count();
+fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let st = &v.pages.ship;
+    let fail = PRS.iter().filter(|p| st.ci_fail(p)).count();
     let kpis = div()
         .flex()
         .gap(px(12.))
@@ -360,7 +377,8 @@ fn demo_body() -> AnyElement {
 
     // Conflict radar.
     let mut ovl = div().flex().flex_col().gap(px(8.)).mt(px(12.));
-    for (a, b, wh, label, tone, why) in OVL {
+    for (oi, (a, b, wh, label, tone, why)) in OVL.into_iter().enumerate() {
+        let done = st.ovl_done[oi].clone();
         ovl = ovl.child(
             div()
                 .flex()
@@ -383,7 +401,10 @@ fn demo_body() -> AnyElement {
                         )
                         .child(mono_text(wh, 12., DIM))
                         .child(text(why, 13.5, INK2).mt(px(4.)).line_height(px(20.)))
-                        .when(tone != Tone::Sage, |d| {
+                        .when_some(done.clone(), |d, t| {
+                            d.child(text(t, 12.5, SAGE).mt(px(6.)))
+                        })
+                        .when(tone != Tone::Sage && done.is_none(), |d| {
                             d.child(
                                 div()
                                     .flex()
@@ -392,9 +413,31 @@ fn demo_body() -> AnyElement {
                                     .mt(px(8.))
                                     .child(
                                         button_sm(BtnKind::Default)
-                                            .child(format!("Queue {b} behind {a}")),
+                                            .id(("ship-ovq", oi))
+                                            .cursor_pointer()
+                                            .child(format!("Queue {b} behind {a}"))
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.pages.ship.ovl_done[oi] = Some(format!(
+                                                        "{b} will rebase after {a} merges. Both agents know."
+                                                    ));
+                                                    cx.notify();
+                                                },
+                                            )),
                                     )
-                                    .child(button_sm(BtnKind::Ghost).child("Tell both agents")),
+                                    .child(
+                                        button_sm(BtnKind::Ghost)
+                                            .id(("ship-ovt", oi))
+                                            .cursor_pointer()
+                                            .child("Tell both agents")
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.pages.ship.ovl_done[oi] =
+                                                        Some("Both agents were told.".into());
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
                             )
                         }),
                 ),
@@ -511,7 +554,7 @@ fn demo_body() -> AnyElement {
     // Pull requests.
     let mut prs = panel("Pull requests", None);
     for (ix, p) in PRS.iter().enumerate() {
-        prs = prs.child(pr_row(p, ix == 0));
+        prs = prs.child(pr_row(p, ix == 0, st, cx));
     }
 
     rank("ship")
@@ -522,7 +565,12 @@ fn demo_body() -> AnyElement {
 }
 
 /// One row of the demo pull request table (`.prt`).
-fn pr_row(p: &Pr, first: bool) -> Div {
+fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
+    let n = p.n;
+    let sess = p.sess;
+    let fixing = st.fixing.contains(&n);
+    let fixed = st.fixed.contains(&n);
+    let conflict = p.conflict && !st.resolved.contains(&n);
     let (rev, tone) = match p.rev {
         Rev::Approved => ("Approved", Tone::Sage),
         Rev::Changes => ("Changes asked", Tone::Red),
@@ -540,6 +588,11 @@ fn pr_row(p: &Pr, first: bool) -> Div {
     let mut checks = div().flex().gap(px(3.)).w(px(40.)).flex_none();
     for ck in p.checks {
         let d = div().size(px(9.)).rounded_full();
+        let ck = match ck {
+            _ if fixed => &Ck::Pass,
+            Ck::Fail if fixing => &Ck::Run,
+            ck => ck,
+        };
         checks = checks.child(match ck {
             Ck::Pass => d.bg(c(SAGE)),
             Ck::Fail => d.bg(c(RED)),
@@ -547,18 +600,69 @@ fn pr_row(p: &Pr, first: bool) -> Div {
         });
     }
     let mut acts = div().flex().gap(px(6.)).flex_none();
-    if p.ci_fail {
-        acts = acts.child(button_sm(BtnKind::Default).child("Send failure to agent"));
+    if st.ci_fail(p) {
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-fix", n as usize))
+                .cursor_pointer()
+                .child("Send failure to agent")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pages.ship.fixing.push(n);
+                    crate::toast::push(this, format!("Sent to {sess}"));
+                    super::after(cx, std::time::Duration::from_secs(6), move |v| {
+                        let st = &mut v.pages.ship;
+                        st.fixing.retain(|x| *x != n);
+                        st.fixed.push(n);
+                        crate::toast::push(v, format!("#{n} is green again"));
+                    });
+                    cx.notify();
+                })),
+        );
     }
-    if p.cmts > 0 {
-        acts = acts.child(button_sm(BtnKind::Default).child(format!(
-            "Send {} comment{} to agent",
-            p.cmts,
-            if p.cmts > 1 { "s" } else { "" }
-        )));
+    if p.cmts > 0 && !st.cmts_sent.contains(&n) {
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-cm", n as usize))
+                .cursor_pointer()
+                .child(format!(
+                    "Send {} comment{} to agent",
+                    p.cmts,
+                    if p.cmts > 1 { "s" } else { "" }
+                ))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pages.ship.cmts_sent.push(n);
+                    crate::toast::push(this, format!("Sent to {sess}"));
+                    cx.notify();
+                })),
+        );
     }
-    if p.conflict {
-        acts = acts.child(button_sm(BtnKind::Default).child("Let the agent resolve"));
+    if conflict {
+        let busy = st.resolving.contains(&n);
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-cf", n as usize))
+                .when(busy, |b| b.opacity(0.5))
+                .when(!busy, |b| b.cursor_pointer())
+                .child(if busy {
+                    "Resolving…"
+                } else {
+                    "Let the agent resolve"
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.pages.ship.resolving.contains(&n) {
+                        return;
+                    }
+                    this.pages.ship.resolving.push(n);
+                    crate::toast::push(this, format!("Sent to {sess}"));
+                    super::after(cx, std::time::Duration::from_secs(5), move |v| {
+                        let st = &mut v.pages.ship;
+                        st.resolving.retain(|x| *x != n);
+                        st.resolved.push(n);
+                        crate::toast::push(v, format!("{sess} resolved the conflict in #{n}"));
+                    });
+                    cx.notify();
+                })),
+        );
     }
     acts = acts.child(if p.rev == Rev::Approved {
         button_sm(BtnKind::Default).child("Diff")
@@ -595,7 +699,7 @@ fn pr_row(p: &Pr, first: bool) -> Div {
                                 .text_ellipsis(),
                         )
                         .when(p.draft, |d| d.child(chip("draft", MUTE, LINE2)))
-                        .when(p.conflict, |d| d.child(chip("conflict", RED, 0x5A3A34))),
+                        .when(conflict, |d| d.child(chip("conflict", RED, 0x5A3A34))),
                 )
                 .child(div().flex().child(mono_text(p.sess, 12.5, DIM)).child(text(
                     format!(" · {} · {}", p.by, usd(p.cost)),

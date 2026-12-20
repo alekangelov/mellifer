@@ -706,7 +706,18 @@ fn demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(
             div().mt(px(14.)).flex().child(
                 button(BtnKind::Primary)
+                    .id("swarm-lead")
                     .when(leader.is_none(), |b| b.opacity(0.4))
+                    .when(leader.is_some(), |b| {
+                        b.cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                crate::toast::push(
+                                    this,
+                                    "Stopped the other scouts and sent the lead to Review",
+                                );
+                                cx.notify();
+                            }))
+                    })
                     .child("Stop the rest, send to review"),
             ),
         );

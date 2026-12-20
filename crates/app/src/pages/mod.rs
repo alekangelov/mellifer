@@ -160,6 +160,8 @@ pub struct Inputs {
     pub invite: Entity<InputState>,
     /// Team › Bot orgs crew message boxes, one per demo crew.
     pub crew: [Entity<InputState>; 3],
+    /// The page text box that has keyboard focus, for its focus border.
+    pub focused: Option<gpui::EntityId>,
 }
 
 impl Inputs {
@@ -177,14 +179,66 @@ impl Inputs {
             }
         })
         .detach();
-        // Inviting and messaging a crew need a backend this build doesn't
-        // have, so in the demo Enter just clears the box.
-        for i in std::iter::once(&invite).chain(crew.iter()) {
-            cx.subscribe_in(i, window, |_, state, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    state.update(cx, |s, cx| s.set_value("", window, cx));
+        // Demo: the workspace name is the sidebar's header.
+        cx.subscribe_in(&name, window, |this, state, ev: &InputEvent, _, cx| {
+            if !this.model.demo {
+                return;
+            }
+            match ev {
+                InputEvent::Change => {
+                    let n = state.read(cx).value().trim().to_string();
+                    if !n.is_empty() {
+                        this.backend.set_org(&n);
+                        this.model.org = n;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    crate::toast::push(this, "Saved");
                     cx.notify();
                 }
+                _ => {}
+            }
+        })
+        .detach();
+        // Inviting needs a backend this build doesn't have: the demo
+        // clears the box and says it was sent.
+        cx.subscribe_in(
+            &invite,
+            window,
+            |this, state, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    invite_from(this, state, window, cx);
+                }
+            },
+        )
+        .detach();
+        for (ix, i) in crew.iter().enumerate() {
+            cx.subscribe_in(
+                i,
+                window,
+                move |this, state, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        team::send_to_crew(this, ix, state, window, cx);
+                    }
+                },
+            )
+            .detach();
+        }
+        // The focus border (`.fi:focus`).
+        for i in [&name, &search, &invite].into_iter().chain(crew.iter()) {
+            cx.subscribe_in(i, window, |this, state, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Focus => {
+                    this.inputs.focused = Some(state.entity_id());
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    if this.inputs.focused == Some(state.entity_id()) {
+                        this.inputs.focused = None;
+                    }
+                    cx.notify();
+                }
+                _ => {}
             })
             .detach();
         }
@@ -193,8 +247,28 @@ impl Inputs {
             search,
             invite,
             crew,
+            focused: None,
         }
     }
+}
+
+/// Demo: "Invite" (Team › People, Settings › Team & billing) with the
+/// address in the invite box.
+pub fn invite_from(
+    v: &mut MainView,
+    state: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
+    let addr = state.read(cx).value().trim().to_string();
+    if !addr.contains('@') || addr.starts_with('@') || addr.ends_with('@') {
+        state.update(cx, |s, cx| s.focus(window, cx));
+        return;
+    }
+    state.update(cx, |s, cx| s.set_value("", window, cx));
+    team::invited(v, &addr);
+    crate::toast::push(v, format!("Invite sent to {addr}"));
+    cx.notify();
 }
 
 /// Draw `page` (anything but Session) into the main card.
@@ -240,7 +314,10 @@ pub fn tick(v: &mut MainView, dt: f32) {
     let rm = v.pages.settings.reduce_motion();
     match v.page {
         Page::Swarm => swarm::tick(&mut v.pages.swarm, dt),
-        Page::Review => review::tick(&mut v.pages.review, dt),
+        Page::Review => {
+            review::tick(&mut v.pages.review, dt);
+            review::flush(v);
+        }
         Page::Access => access::tick(&mut v.pages.access, dt, rm),
         Page::Team => team::tick(&mut v.pages.team, dt),
         _ => {}
@@ -299,14 +376,16 @@ pub fn spin(size: f32, frac: f32) -> impl IntoElement {
 
 // ------------------------------------------------------------ form controls
 
-/// `input.fi`: a 36px text box around a gpui-component `Input`.
-pub fn text_box(state: &Entity<InputState>) -> Div {
+/// `input.fi`: a 36px text box around a gpui-component `Input`. Its border
+/// lightens while it has focus (`.fi:focus`).
+pub fn text_box(v: &MainView, state: &Entity<InputState>) -> Div {
+    let focused = v.inputs.focused == Some(state.entity_id());
     div()
         .h(px(36.))
         .px(px(12.))
         .rounded(px(9.))
         .border_1()
-        .border_color(c(LINE2))
+        .border_color(c(if focused { BORDER_HOLD } else { LINE2 }))
         .bg(c(SEG))
         .flex()
         .items_center()
@@ -318,6 +397,36 @@ pub fn text_box(state: &Entity<InputState>) -> Div {
                 .text_size(px(14.))
                 .font_family(SANS),
         )
+}
+
+/// Make `el` clickable: it shows the toast `msg` (demo actions that need a
+/// backend this build doesn't have).
+pub fn say(
+    el: Div,
+    id: impl Into<gpui::ElementId>,
+    msg: impl Into<SharedString>,
+    cx: &mut Context<MainView>,
+) -> Stateful<Div> {
+    let msg: SharedString = msg.into();
+    el.id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            crate::toast::push(this, msg.clone());
+            cx.notify();
+        }))
+}
+
+/// Run `f` on the view after `d` (the prototype's `setTimeout` for demo
+/// work that finishes a little later), then redraw.
+pub fn after(cx: &mut Context<MainView>, d: Duration, f: impl FnOnce(&mut MainView) + 'static) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(d).await;
+        let _ = this.update(cx, |this, cx| {
+            f(this);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// What a dropdown does when an option is picked.

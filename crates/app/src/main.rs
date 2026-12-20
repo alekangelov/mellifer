@@ -5,6 +5,9 @@ mod live;
 mod model;
 mod overlay;
 mod pages;
+mod tabs;
+mod term;
+mod toast;
 mod view;
 
 use std::borrow::Cow;
@@ -31,6 +34,7 @@ const ICONS: &[(&str, &[u8])] = embedded!(
     "arrow-up",
     "attach",
     "audit",
+    "back",
     "bell",
     "bot",
     "boxes",
@@ -60,7 +64,9 @@ const ICONS: &[(&str, &[u8])] = embedded!(
     "phone",
     "plug",
     "plus",
+    "pointer",
     "puzzle",
+    "reload",
     "review",
     "search",
     "server",
@@ -123,6 +129,11 @@ fn main() {
     let start_page = arg("--page").and_then(|p| pages::Page::from_name(&p));
     let start_overlay = arg("--overlay");
     // For screen checks: wind the page's animation clock forward.
+    let start_tab = arg("--tab").and_then(|t| {
+        ["conversation", "terminal", "browser", "history"]
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&t))
+    });
     let start_at: f32 = arg("--at").and_then(|t| t.parse().ok()).unwrap_or(0.);
     gpui_platform::application()
         .with_assets(Assets)
@@ -161,6 +172,9 @@ fn main() {
                         let mut v = view::MainView::new(backend, window, cx);
                         if let Some(p) = start_page {
                             v.go(p, cx);
+                        }
+                        if let Some(t) = start_tab {
+                            v.tab = t;
                         }
                         let step = pages::FRAME.as_secs_f32();
                         for _ in 0..(start_at / step) as u32 {

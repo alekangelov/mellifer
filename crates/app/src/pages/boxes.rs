@@ -13,7 +13,8 @@ use mellifer_core::RunStatus;
 use mellifer_protocol::StatusResult;
 use mellifer_ui::{BtnKind, button, button_sm, c, color::*, hsla, mono_text, text};
 
-use super::{empty, kpi, kpis, lab, rank, toggle, top};
+use super::{empty, kpi, kpis, lab, rank, say, toggle, top};
+use crate::toast;
 use crate::view::MainView;
 
 /// The "this computer" border (`.pcp`).
@@ -31,6 +32,10 @@ pub struct State {
     local: bool,
     /// Demo: own boxes the user put to sleep, by fleet index.
     asleep: Vec<usize>,
+    /// Demo: folders added with "+ Allow a folder".
+    folders: usize,
+    /// Demo: when "Sync now" last ran ("today, 14:05").
+    synced: Option<String>,
 }
 
 impl Default for State {
@@ -40,6 +45,8 @@ impl Default for State {
             rule: 2,
             local: false,
             asleep: Vec::new(),
+            folders: 0,
+            synced: None,
         }
     }
 }
@@ -461,7 +468,7 @@ fn render_demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 MUTE,
             ),
         )
-        .child(price_panel());
+        .child(price_panel(st, cx));
 
     page()
         .child(top("Boxes", Some(sub.into()), right))
@@ -551,6 +558,7 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
         .child(lab("Crews that run here"));
     for (ix, t) in ["Platform", "Web", "ML"].iter().enumerate() {
         let on = st.pcon[ix];
+        let t: &'static str = t;
         crews = crews.child(prm(
             format!("{t} crew"),
             if on {
@@ -563,7 +571,14 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                 .cursor_pointer()
                 .child(toggle(on))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.pages.boxes.pcon[ix] = !this.pages.boxes.pcon[ix];
+                    let on = !this.pages.boxes.pcon[ix];
+                    this.pages.boxes.pcon[ix] = on;
+                    let msg = if on {
+                        "now runs on this Mac first"
+                    } else {
+                        "no longer runs on this Mac"
+                    };
+                    toast::push(this, format!("{t} crew {msg}"));
                     cx.notify();
                 })),
         ));
@@ -590,46 +605,65 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
     }
 
     // Privacy.
-    let privacy = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .child(lab("Privacy"))
-        .child(prm(
-            "Local-only mode",
-            "The crew lead runs on this Mac too. Only chat messages leave it.",
-            div()
-                .id("bx-local")
-                .cursor_pointer()
-                .child(toggle(st.local))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.pages.boxes.local = !this.pages.boxes.local;
-                    cx.notify();
-                })),
-        ))
-        .child(lab("What bots can read").mt(px(12.)))
-        .child(
-            div()
-                .mt(px(4.))
-                .flex()
-                .flex_col()
-                .child(text("Their own worktrees", 13., INK2).line_height(px(22.)))
-                .child(text("~/code/acme (read only)", 13., INK2).line_height(px(22.)))
-                .child(
-                    text(
-                        "Nothing else on your disk. Keys stay in the broker.",
-                        13.,
-                        DIM,
-                    )
-                    .line_height(px(22.)),
-                ),
-        )
-        .child(
-            div()
-                .mt(px(6.))
-                .child(text("+ Allow a folder", 13., MUTE).font_weight(FontWeight::MEDIUM)),
-        );
+    let privacy =
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(lab("Privacy"))
+            .child(prm(
+                "Local-only mode",
+                "The crew lead runs on this Mac too. Only chat messages leave it.",
+                div()
+                    .id("bx-local")
+                    .cursor_pointer()
+                    .child(toggle(st.local))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let on = !this.pages.boxes.local;
+                        this.pages.boxes.local = on;
+                        toast::push(
+                            this,
+                            if on {
+                                "Local-only mode on: the crew lead now runs on this Mac"
+                            } else {
+                                "Local-only mode off"
+                            },
+                        );
+                        cx.notify();
+                    })),
+            ))
+            .child(lab("What bots can read").mt(px(12.)))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .flex_col()
+                    .child(text("Their own worktrees", 13., INK2).line_height(px(22.)))
+                    .child(text("~/code/acme (read only)", 13., INK2).line_height(px(22.)))
+                    .children((0..st.folders).map(|_| {
+                        text("~/Documents/specs (read only)", 13., INK2).line_height(px(22.))
+                    }))
+                    .child(
+                        text(
+                            "Nothing else on your disk. Keys stay in the broker.",
+                            13.,
+                            DIM,
+                        )
+                        .line_height(px(22.)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bx-fold")
+                    .mt(px(6.))
+                    .cursor_pointer()
+                    .child(text("+ Allow a folder", 13., MUTE).font_weight(FontWeight::MEDIUM))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pages.boxes.folders += 1;
+                        cx.notify();
+                    })),
+            );
 
     // Extra power attached to this Mac.
     let mut attached = div()
@@ -665,8 +699,18 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                         .ml_auto()
                         .flex()
                         .gap(px(6.))
-                        .child(button_sm(BtnKind::Default).child("Terminal"))
-                        .child(button_sm(BtnKind::Ghost).child("Open in Finder")),
+                        .child(say(
+                            button_sm(BtnKind::Default).child("Terminal"),
+                            ("bx-term", i),
+                            format!("Opened a terminal on {} in your local Terminal app", b.n),
+                            cx,
+                        ))
+                        .child(say(
+                            button_sm(BtnKind::Ghost).child("Open in Finder"),
+                            ("bx-fin", i),
+                            format!("Opened ~/boxes/{} in Finder", b.n),
+                            cx,
+                        )),
                 ),
         );
     }
@@ -718,11 +762,18 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                 )
                 .child(
                     div().ml_auto().child(
-                        button_sm(BtnKind::Default).child(if awake {
-                            "Close the lid (preview)"
-                        } else {
-                            "Wake it"
-                        }),
+                        button_sm(BtnKind::Default)
+                            .id("bx-pc-sleep")
+                            .cursor_pointer()
+                            .child(if awake {
+                                "Close the lid (preview)"
+                            } else {
+                                "Wake it"
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                pc_sleep(this);
+                                cx.notify();
+                            })),
                     ),
                 ),
         )
@@ -735,6 +786,25 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                 .child(privacy),
         )
         .child(attached)
+}
+
+/// "Close the lid (preview)" / "Wake it" for this Mac (`pcSleep`).
+fn pc_sleep(v: &mut MainView) {
+    let st = &mut v.pages.boxes;
+    let msg = if let Some(p) = st.asleep.iter().position(|x| *x == 0) {
+        st.asleep.remove(p);
+        "alek-mac is awake and back in the pool"
+    } else if st.rule == 0 && st.pcon.iter().any(|on| *on) {
+        "Kept awake: a crew still has work on this Mac. It sleeps when the work is done."
+    } else {
+        st.asleep.push(0);
+        if st.rule == 2 {
+            "Your Mac is asleep. Crew work overflows to gpu-box."
+        } else {
+            "Your Mac is asleep. Crew work waits for it."
+        }
+    };
+    toast::push(v, msg);
 }
 
 /// `.flt` column widths: 1.5fr 1.3fr .9fr .8fr 1fr .9fr 36px at 1000px.
@@ -814,11 +884,15 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let a = &mut this.pages.boxes.asleep;
-                    if let Some(p) = a.iter().position(|x| *x == ix) {
+                    let n = FLEET[ix].n;
+                    let msg = if let Some(p) = a.iter().position(|x| *x == ix) {
                         a.remove(p);
+                        format!("{n} is waking up. Ready in about 20 s.")
                     } else {
                         a.push(ix);
-                    }
+                        format!("{n} is asleep. Worktrees are kept.")
+                    };
+                    toast::push(this, msg);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -920,7 +994,8 @@ fn ecg(sleeping: bool) -> impl IntoElement {
 }
 
 /// The internal "Box prices" panel.
-fn price_panel() -> Div {
+fn price_panel(st: &State, cx: &mut Context<MainView>) -> Div {
+    let synced = st.synced.clone().unwrap_or_else(|| "19 Dec, 23:35".into());
     let cell = |t: String, w: Option<f32>, color: u32, monospace: bool, right: bool| {
         let d = if monospace {
             mono_text(t, 13.5, color)
@@ -1100,9 +1175,23 @@ fn price_panel() -> Div {
                         .gap(px(4.))
                         .child(text("Source:", 13.5, INK2))
                         .child(text("Hetzner list prices", 13.5, INK).font_weight(FontWeight::SEMIBOLD))
-                        .child(text("· synced 19 Dec, 23:35", 13.5, INK2)),
+                        .child(text(format!("· synced {synced}"), 13.5, INK2)),
                 )
-                .child(button_sm(BtnKind::Default).child("Sync now"))
+                .child(
+                    button_sm(BtnKind::Default)
+                        .id("bx-hz-sync")
+                        .cursor_pointer()
+                        .child("Sync now")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let now = jiff::Zoned::now().strftime("%H:%M").to_string();
+                            this.pages.boxes.synced = Some(format!("today, {now}"));
+                            toast::push(
+                                this,
+                                "Hetzner prices synced. Nothing changed since the last sync.",
+                            );
+                            cx.notify();
+                        })),
+                )
                 .child(text("Markup", 13.5, INK2).ml_auto())
                 .child(slider)
                 .child(

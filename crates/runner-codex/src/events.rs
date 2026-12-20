@@ -179,7 +179,10 @@ pub fn is_delta(method: &str) -> bool {
 pub fn answer_request(method: &str) -> (Result<Value, Value>, bool) {
     if method == "item/permissions/requestApproval" {
         // Answered with the permissions granted, not a decision: grant none.
-        (Ok(serde_json::json!({"permissions": {}, "scope": "turn"})), true)
+        (
+            Ok(serde_json::json!({"permissions": {}, "scope": "turn"})),
+            true,
+        )
     } else if method.ends_with("/requestApproval") {
         (Ok(serde_json::json!({"decision": "decline"})), true)
     } else if matches!(method, "execCommandApproval" | "applyPatchApproval") {

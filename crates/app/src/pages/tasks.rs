@@ -12,7 +12,7 @@ use gpui::{
 };
 use mellifer_ui::{BtnKind, SANS, Tone, button, c, color::*, mono_text, pill_tone, text};
 
-use super::{ctx, empty, lab, rank, sbody, seg, select_box, top};
+use super::{ctx, empty, lab, rank, sbody, seg, top};
 use crate::view::MainView;
 
 /// UI state: the source filter (0 all, 1 GitHub, 2 Linear, 3 Slack) and the
@@ -21,6 +21,10 @@ use crate::view::MainView;
 pub struct State {
     filter: usize,
     selected: Option<&'static str>,
+    /// The bot picked in "Hand to bot", an index into `BOTS`.
+    bot: usize,
+    /// Issues handed to a bot this session (demo): (issue id, bot).
+    handed: Vec<(&'static str, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +253,11 @@ fn demo() -> Vec<Issue> {
 
 /// Bots with write or PR access, for the "Hand to bot" select.
 const BOTS: [&str; 2] = ["flaky-bot", "deps-bot"];
+/// What each bot says in the thread when it picks an issue up.
+const ON_IT: [&str; 2] = [
+    "On it. Working in a session on gpu-box. I'll come back here with a tested pull request.",
+    "On it. Working in a session on web-box. I'll come back here with a tested pull request.",
+];
 
 fn pick_filter(v: &mut MainView, i: usize) {
     v.pages.tasks.filter = i;
@@ -280,7 +289,12 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .into_any_element();
     }
 
-    let issues = demo();
+    let mut issues = demo();
+    for i in issues.iter_mut() {
+        if st.handed.iter().any(|(id, _)| *id == i.id) {
+            i.st = St::Session;
+        }
+    }
     let sel = st.selected.unwrap_or("sl-3");
     let open = issues.iter().filter(|i| i.st == St::Open).count();
     let shown: Vec<&Issue> = issues
@@ -315,7 +329,14 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         );
     }
 
-    let detail = issues.iter().find(|i| i.id == sel).map(detail);
+    let detail = issues.iter().find(|i| i.id == sel).map(|i| {
+        let bot = st
+            .handed
+            .iter()
+            .find(|(id, _)| *id == i.id)
+            .map(|(_, b)| *b);
+        detail(i, bot, v, cx)
+    });
 
     div()
         .flex_1()
@@ -418,7 +439,7 @@ fn row(i: &Issue, on: bool) -> Div {
 }
 
 /// The right-hand detail of the selected issue (`renderTaskDet()`).
-fn detail(i: &Issue) -> Div {
+fn detail(i: &Issue, bot: Option<usize>, v: &MainView, cx: &mut Context<MainView>) -> Div {
     let head = div()
         .flex()
         .flex_col()
@@ -459,6 +480,9 @@ fn detail(i: &Issue) -> Div {
     for m in i.thread {
         thr = thr.child(msg(m));
     }
+    if let Some(b) = bot {
+        thr = thr.child(msg(&(BOTS[b], "", ON_IT[b], true)));
+    }
     let thread = div()
         .flex()
         .flex_col()
@@ -485,13 +509,41 @@ fn detail(i: &Issue) -> Div {
                             .justify_center()
                             .child("Start a session from this"),
                     )
-                    .child(
+                    .child({
+                        let (id, key) = (i.id, i.key);
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(select_box(BOTS[0], 0.).flex_1())
-                            .child(button(BtnKind::Default).child("Hand to bot")),
-                    )
+                            .child(super::dropdown(
+                                "tasks-bot",
+                                &BOTS,
+                                v.pages.tasks.bot,
+                                (284., 36.),
+                                v,
+                                cx,
+                                std::rc::Rc::new(|this: &mut MainView, i| {
+                                    this.pages.tasks.bot = i
+                                }),
+                            ))
+                            .child(
+                                button(BtnKind::Default)
+                                    .id("tasks-hand")
+                                    .flex_1()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child("Hand to bot")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let st = &mut this.pages.tasks;
+                                        let b = st.bot.min(BOTS.len() - 1);
+                                        st.handed.push((id, b));
+                                        crate::toast::push(
+                                            this,
+                                            format!("{} is on {key}", BOTS[b]),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                    })
                     .child(text(
                         format!(
                             "The bot replies in {reply}, works on its own box and comes back with a tested pull request."
@@ -500,6 +552,16 @@ fn detail(i: &Issue) -> Div {
                         MUTE,
                     )),
             )
+    } else if let Some(b) = bot {
+        div()
+            .flex()
+            .flex_col()
+            .child(lab("Work").mb(px(8.)))
+            .child(text(
+                format!("{} is working on it in its own session.", BOTS[b]),
+                13.5,
+                MUTE,
+            ))
     } else {
         div().flex().flex_col().child(lab("Work").mb(px(8.))).child(
             div().flex().gap(px(8.)).children(
