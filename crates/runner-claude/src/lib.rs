@@ -26,6 +26,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("could not signal run: {0}")]
     Signal(#[from] nix::Error),
+    #[error("{field} must not start with '-' (got {value:?})")]
+    InvalidArg { field: &'static str, value: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -71,11 +73,36 @@ impl RunConfig {
         }
     }
 
-    /// The command-line arguments passed to `claude`.
+    /// Reject option values that `claude` could read as flags. The prompt
+    /// itself is safe: [`RunConfig::args`] puts it after `--`.
+    pub fn validate(&self) -> Result<()> {
+        let values = std::iter::once(("permission_mode", &self.permission_mode))
+            .chain(self.resume.iter().map(|v| ("resume", v)))
+            .chain(self.model.iter().map(|v| ("model", v)))
+            .chain(self.allowed_tools.iter().map(|v| ("allowed_tools", v)))
+            .chain(
+                self.disallowed_tools
+                    .iter()
+                    .map(|v| ("disallowed_tools", v)),
+            );
+        for (field, value) in values {
+            if value.starts_with('-') {
+                return Err(Error::InvalidArg {
+                    field,
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The command-line arguments passed to `claude`. Options come first,
+    /// then `--`, then the prompt, so a prompt starting with `-` (goal text
+    /// can say anything) is never parsed as a flag, and the variadic tool
+    /// lists can't swallow it.
     pub fn args(&self) -> Vec<String> {
         let mut a: Vec<String> = vec![
             "-p".into(),
-            self.prompt.clone(),
             "--output-format".into(),
             "stream-json".into(),
             "--verbose".into(),
@@ -102,9 +129,12 @@ impl RunConfig {
             ("--append-system-prompt", &self.append_system_prompt),
         ] {
             if let Some(v) = v {
-                a.extend([flag.into(), v.clone()]);
+                // `--flag=value` so a value starting with `-` stays a value.
+                a.push(format!("{flag}={v}"));
             }
         }
+        a.push("--".into());
+        a.push(self.prompt.clone());
         a
     }
 }
@@ -159,6 +189,7 @@ pub struct Run {
 
 impl Run {
     pub fn spawn(cfg: &RunConfig) -> Result<Run> {
+        cfg.validate()?;
         let mut cmd = Command::new(&cfg.claude_bin);
         cmd.args(cfg.args())
             .current_dir(&cfg.cwd)
@@ -275,11 +306,40 @@ mod tests {
         c.model = Some("sonnet".into());
         let a = c.args();
         let s = a.join(" ");
-        assert!(s.starts_with("-p fix it --output-format stream-json --verbose"));
+        assert!(s.starts_with("-p --output-format stream-json --verbose"));
+        assert!(s.ends_with(" -- fix it"));
         assert!(s.contains("--permission-mode auto --permission-prompts none"));
         assert!(s.contains("--resume abc"));
         assert!(s.contains("--allowedTools Read Bash(git diff:*)"));
-        assert!(s.contains("--model sonnet"));
+        assert!(s.contains("--model=sonnet"));
         assert!(!s.contains("--disallowedTools"));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn dash_prompt_stays_a_prompt() {
+        let mut c = RunConfig::new("/tmp", "--dangerously-skip-permissions");
+        c.allowed_tools = vec!["Read".into()];
+        c.append_system_prompt = Some("-be terse".into());
+        c.validate().unwrap();
+        let a = c.args();
+        assert_eq!(&a[a.len() - 2..], ["--", "--dangerously-skip-permissions"]);
+        assert!(a.contains(&"--append-system-prompt=-be terse".to_string()));
+    }
+
+    #[test]
+    fn dash_option_values_are_rejected() {
+        for f in [
+            |c: &mut RunConfig| c.resume = Some("--x".into()),
+            |c: &mut RunConfig| c.model = Some("-m".into()),
+            |c: &mut RunConfig| c.allowed_tools = vec!["--dangerously-skip-permissions".into()],
+            |c: &mut RunConfig| c.disallowed_tools = vec!["-x".into()],
+            |c: &mut RunConfig| c.permission_mode = "--x".into(),
+        ] {
+            let mut c = RunConfig::new("/tmp", "ok");
+            f(&mut c);
+            assert!(matches!(c.validate(), Err(Error::InvalidArg { .. })));
+            assert!(matches!(Run::spawn(&c), Err(Error::InvalidArg { .. })));
+        }
     }
 }

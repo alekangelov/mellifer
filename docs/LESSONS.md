@@ -120,3 +120,8 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - **Raw recordings are private**: they carry the recorder's plugins, MCP server names, hook
   output, skills and home paths. Keep them as `*.raw.jsonl` (gitignored) and commit only the
   output of `cargo run -p mellifer-runner-claude --example sanitize_fixture`.
+- **Argument injection:** goal text becomes the prompt, so the prompt goes last after `--`
+  (verified: `claude -p ... -- "--dangerously-skip-permissions ..."` treats it as prompt text, and
+  `--` also stops the variadic `--allowedTools` list). Single-value options use `--flag=value`
+  (verified for `--model=` and `--append-system-prompt=-...`). `RunConfig::validate` rejects
+  resume/model/mode/tool values starting with `-`.
