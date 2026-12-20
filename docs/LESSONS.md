@@ -161,3 +161,31 @@ verified and the mistakes to avoid. Re-check versions; they move.
   accept `--output=<file>`), sandboxed without auto-allow.
 - Open: workers have **no network**, so `npm install` / first `cargo build` fail. Needs a crew
   setting for allowed domains (check the sandbox network settings keys before adding it).
+
+## Step 6 GPUI app on this Mac (2026-12-20, gpui 0.3.0, gpui-component 1.0)
+
+- **`gpui_platform` needs `features = ["font-kit"]` on macOS.** Without it the platform uses
+  `NoopTextSystem`: layout, colours and SVG icons all draw, but no text at all, and nothing is
+  logged unless a logger is set up.
+- Text with `.text_ellipsis()` inside a `flex_1().min_w_0()` cell works. Do not pre-truncate
+  strings with `chars().take(n)` before other rewriting (we cut a path to 120 chars, then stripped
+  the worktree prefix and were left with "sta").
+- Inline code chips inside prose: GPUI has no inline boxes, so lay prose out as a `flex_wrap`
+  row of words, each word a nowrap row of its segments (text and chips). Keep punctuation in the
+  same word as the chip before it, or a lone "." wraps onto its own line. One row per line.
+- `ScrollHandle::scroll_to_bottom()` is deferred to the next layout, so calling it in `new()`
+  works (the feed opens scrolled to the end like the prototype).
+- gpui-component `Input` applies `refine_style` last, so `.text_size()`, `.p_0()`, `.h()` and
+  `.appearance(false)` on it win. Its placeholder colour is the theme's `muted_foreground`.
+- Screenshots: a plain binary is not an "app" to computer-use or `screencapture -l` (the shell has
+  no screen-recording grant). Wrap it in `Mellifer.app` (`scripts/bundle-app.sh`) with
+  `CFBundleIdentifier dev.mellifer.app`. Background clicks: the first click on a non-key GPUI window
+  only activates it; send it twice.
+- Fonts: Inter is installed here; JetBrains Mono is not, so `mellifer_ui::mono()` falls back to
+  Menlo. That is the main remaining difference from the prototype in
+  `docs/screenshots/session-view-side-by-side.png`. Bundle or install JetBrains Mono to close it.
+- Live mode maps daemon data onto the prototype's shapes: box = this Mac (hostname), project =
+  crew, session = run (lead runs carry the chip). Crew row opens the crew chat; plain text there is
+  sent as `/goal …`; on a run it is a note. `--demo` shows the prototype's sample screen.
+- Checked: a goal typed into the app's composer ran end to end (lead → 1 worker → merge → tests
+  pass, $0.26) and the worker's tool calls showed live in its session.

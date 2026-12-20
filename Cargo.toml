@@ -9,8 +9,6 @@ license = "MIT"
 repository = "https://github.com/alekangelov/mellifer"
 rust-version = "1.100"
 
-[workspace.dependencies]
-
 [workspace.lints.rust]
 unsafe_code = "deny"
 
