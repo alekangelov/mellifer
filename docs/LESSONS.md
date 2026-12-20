@@ -204,3 +204,18 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - Codex runner: not done. `codex` is not installed here and needs the user's own sign-in, so
   `codex app-server` could not be driven or recorded. Generate the exact protocol types with the
   installed binary (`codex app-server generate-json-schema`) before writing `runner-codex`.
+
+## Proof command sandbox (after the security review of merge.rs)
+
+- The crew's test command runs code the agents wrote, so the merge step now runs it under
+  `/usr/bin/sandbox-exec` (profile in `merge.rs`, paths passed with `-D`, never spliced in) with
+  `env_clear()` plus an allowlist (PATH, HOME, USER, LANG, TMPDIR…; `CI=1`). Writes are allowed
+  only in the goal worktree, temp dirs and /dev; network only on loopback.
+- **SBPL trap:** `(allow network* (remote ip "localhost:*") (local ip "localhost:*") (remote unix-socket) (local unix-socket))`
+  let `curl https://example.com` through, although each filter alone blocked it. Use
+  `(allow network-outbound (remote ip "localhost:*"))` and
+  `(allow network-bind network-inbound (local ip "localhost:*"))` instead. Probed on the stats repo:
+  unittest passes, a write to ~ is refused, hostname and raw-IP egress are refused,
+  loopback and socketpair work.
+- Proof commands that need the network (package installs) or write caches under ~ will fail now.
+  If a crew needs that, add an explicit per-crew allowance; don't loosen the default.

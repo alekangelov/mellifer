@@ -22,9 +22,73 @@ pub struct Cmd {
 }
 
 async fn run(dir: &Path, prog: &Path, args: &[&str], timeout: Duration) -> Cmd {
-    let child = tokio::process::Command::new(prog)
-        .args(args)
-        .current_dir(dir)
+    let mut c = tokio::process::Command::new(prog);
+    c.args(args).current_dir(dir);
+    run_cmd(c, prog, timeout).await
+}
+
+/// Environment variables the proof command may see. Everything else the
+/// daemon inherited (tokens, keys, agent settings) is left out.
+const TEST_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
+];
+
+/// macOS sandbox profile for the proof command: no network except
+/// loopback, and writes only inside the goal worktree, temp dirs and /dev.
+/// Paths come in as parameters, never spliced into the profile text.
+/// Keep the network rules as they are: putting several filters in one
+/// `(allow network* …)` rule let outbound connections through on macOS 26.
+const TEST_SANDBOX: &str = r#"(version 1)
+(allow default)
+(deny network*)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-bind network-inbound (local ip "localhost:*"))
+(deny file-write*)
+(allow file-write*
+  (subpath (param "WT"))
+  (subpath (param "TMP"))
+  (subpath "/private/tmp")
+  (subpath "/private/var/folders")
+  (subpath "/dev"))
+"#;
+
+/// The crew's test command runs code the agents wrote, so it gets the same
+/// limits as a worker: sandboxed, no network, writes confined to the goal
+/// worktree, and a scrubbed environment.
+pub fn test_command(wt: &Path, cmd: &str) -> tokio::process::Command {
+    test_command_with_env(wt, cmd, |k| std::env::var_os(k))
+}
+
+fn test_command_with_env(
+    wt: &Path,
+    cmd: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> tokio::process::Command {
+    let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
+    c.arg("-D")
+        .arg(format!("WT={}", wt.display()))
+        .arg("-D")
+        .arg(format!("TMP={}", tmp.display()))
+        .arg("-p")
+        .arg(TEST_SANDBOX)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&wt)
+        .env_clear();
+    for k in TEST_ENV {
+        if let Some(v) = env(k) {
+            c.env(k, v);
+        }
+    }
+    c.env("CI", "1");
+    c
+}
+
+async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duration) -> Cmd {
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -270,7 +334,14 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
                 Author::Crew,
                 &format!("Running `{cmd}` on the merged branch…"),
             )?;
-            Some(run(&wt, Path::new("/bin/sh"), &["-c", cmd], TEST_TIMEOUT).await)
+            Some(
+                run_cmd(
+                    test_command(&wt, cmd),
+                    Path::new("sandbox-exec"),
+                    TEST_TIMEOUT,
+                )
+                .await,
+            )
         }
         None => None,
     };
@@ -402,6 +473,55 @@ async fn open_pr(
 mod tests {
     use super::*;
     use mellifer_core::Agent;
+
+    async fn sandboxed(wt: &Path, cmd: &str) -> Cmd {
+        run_cmd(
+            test_command(wt, cmd),
+            Path::new("sandbox-exec"),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn proof_command_is_confined() {
+        // Outside /tmp so the temp-dir allowance doesn't cover it.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/sbx-test")
+            .join(std::process::id().to_string());
+        let wt = base.join("wt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok = sandboxed(&wt, "echo hi > inside.txt && cat inside.txt").await;
+        assert!(ok.ok, "{}", ok.out);
+        assert!(wt.join("inside.txt").exists());
+
+        let target = outside.join("escape.txt");
+        let bad = sandboxed(&wt, &format!("echo x > '{}'", target.display())).await;
+        assert!(!bad.ok, "write outside the worktree was allowed");
+        assert!(!target.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn proof_command_env_is_scrubbed() {
+        let fake = |k: &str| match k {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "ANTHROPIC_API_KEY" | "GH_TOKEN" => Some("secret".into()),
+            _ => None,
+        };
+        let c = test_command_with_env(
+            &std::env::temp_dir(),
+            "echo \"[$ANTHROPIC_API_KEY$GH_TOKEN]\" \"$PATH\" \"$CI\"",
+            fake,
+        );
+        let out = run_cmd(c, Path::new("sandbox-exec"), Duration::from_secs(30)).await;
+        assert!(out.ok, "{}", out.out);
+        assert_eq!(out.out.trim(), "[] /usr/bin:/bin 1");
+    }
 
     fn run_of(id: Id, title: &str, cost: f64) -> Run {
         Run {
