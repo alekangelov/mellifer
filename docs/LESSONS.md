@@ -125,3 +125,13 @@ verified and the mistakes to avoid. Re-check versions; they move.
   `--` also stops the variadic `--allowedTools` list). Single-value options use `--flag=value`
   (verified for `--model=` and `--append-system-prompt=-...`). `RunConfig::validate` rejects
   resume/model/mode/tool values starting with `-`.
+
+## Step 2 on this Mac (haiku, 3 legs, $0.018 total)
+
+- **SIGINT'd run exits 0**, not 130, with a final `result`: `subtype: error_during_execution`,
+  `is_error: true`, `terminal_reason: aborted_streaming`, cost so far kept. Fixture: `interrupted.jsonl`.
+- `--resume <id>` keeps the same `session_id` in every event; the resumed model knows it was cut off.
+- `--permission-mode dontAsk` + `--allowedTools Read` denies Bash deterministically: a
+  `system/permission_denied` line, then `permission_denials[{tool_name:"Bash", tool_input:{command}}]`
+  in the result, and the run still ends `success`. Fixture: `denied.jsonl`.
+- Other new line type: `system/thinking_tokens`.

@@ -128,10 +128,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s","to
 #[tokio::test]
 async fn stop_sends_sigint_and_keeps_cost() {
     let dir = tempfile::tempdir().unwrap();
-    // Like the real CLI: on SIGINT, print a final result with the cost so far.
+    // Like the real CLI (recorded in interrupted.jsonl): on SIGINT, print a
+    // final error result with the cost so far, and exit 0.
     let bin = fake_claude(
         dir.path(),
-        r#"trap 'echo "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"session_id\":\"s9\",\"total_cost_usd\":0.05,\"terminal_reason\":\"interrupted\"}"; exit 130' INT
+        r#"trap 'echo "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"session_id\":\"s9\",\"total_cost_usd\":0.05,\"terminal_reason\":\"aborted_streaming\"}"; exit 0' INT
 trap 'echo got-term >&2; exit 143' TERM
 echo '{"type":"system","subtype":"init","session_id":"s9"}'
 while :; do sleep 0.05; done"#,
@@ -153,11 +154,11 @@ while :; do sleep 0.05; done"#,
         .await
         .expect("run stopped")
         .unwrap();
-    assert_eq!(out.exit_code, Some(130));
+    assert_eq!(out.exit_code, Some(0)); // real claude exits 0 after SIGINT
     assert!(!out.stderr.contains("got-term"));
     let r = out.result.unwrap();
     assert!(r.is_error);
-    assert_eq!(r.terminal_reason.as_deref(), Some("interrupted"));
+    assert_eq!(r.terminal_reason.as_deref(), Some("aborted_streaming"));
     assert_eq!(out.session_id.as_deref(), Some("s9"));
     assert!((r.total_cost_usd - 0.05).abs() < 1e-9);
 }
@@ -170,4 +171,49 @@ async fn missing_binary_is_a_spawn_error() {
         Run::spawn(&cfg),
         Err(mellifer_runner_claude::Error::Spawn { .. })
     ));
+}
+
+fn events(name: &str) -> Vec<Event> {
+    std::fs::read_to_string(fixture(name))
+        .unwrap()
+        .lines()
+        .map(|l| parse_line(l).unwrap())
+        .collect()
+}
+
+fn result_of(evs: &[Event]) -> &mellifer_runner_claude::RunResult {
+    evs.iter()
+        .find_map(|e| match e {
+            Event::Result(r) => Some(r),
+            _ => None,
+        })
+        .expect("result line")
+}
+
+#[test]
+fn recorded_interrupt_keeps_cost() {
+    let evs = events("interrupted.jsonl");
+    let r = result_of(&evs);
+    assert!(r.is_error);
+    assert_eq!(r.subtype.as_deref(), Some("error_during_execution"));
+    assert_eq!(r.terminal_reason.as_deref(), Some("aborted_streaming"));
+    assert!(r.total_cost_usd > 0.0);
+}
+
+#[test]
+fn recorded_denial_is_listed() {
+    let evs = events("denied.jsonl");
+    let r = result_of(&evs);
+    assert!(!r.is_error);
+    assert_eq!(r.permission_denials.len(), 1);
+    assert_eq!(r.permission_denials[0].tool_name, "Bash");
+    assert_eq!(
+        r.permission_denials[0].tool_input["command"],
+        "python3 -m unittest"
+    );
+    // Resumed runs report the session they resumed.
+    assert_eq!(
+        r.session_id,
+        result_of(&events("interrupted.jsonl")).session_id
+    );
 }
