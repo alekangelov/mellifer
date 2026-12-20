@@ -15,6 +15,8 @@ pub enum Error {
     Git { args: String, stderr: String },
     #[error("{0} is not inside a git repository")]
     NotARepo(PathBuf),
+    #[error("{0}: .git does not point into the repository's worktrees; refusing to run git there")]
+    Tampered(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -180,14 +182,61 @@ impl Worktree {
     }
 }
 
+/// Agents can write anywhere in their worktree, including the `.git` file
+/// that tells git where the worktree's metadata lives. Pointing it at a
+/// crafted git dir would make our own git calls load the agent's config
+/// (fsmonitor, filters, pager…) and run its commands. Before running git in
+/// a worktree, check that `.git` is a plain file pointing into the main
+/// repository's `worktrees/` directory.
+pub fn verify_linked(wt: &Path, repo: &Path) -> Result<()> {
+    let bad = || Error::Tampered(wt.to_path_buf());
+    let dotgit = wt.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| bad())?;
+    if !meta.file_type().is_file() {
+        return Err(bad());
+    }
+    let text = std::fs::read_to_string(&dotgit).map_err(|_| bad())?;
+    let target = text
+        .trim_end()
+        .strip_prefix("gitdir: ")
+        .filter(|t| !t.contains('\n'))
+        .ok_or_else(bad)?;
+    let target = std::fs::canonicalize(wt.join(target)).map_err(|_| bad())?;
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = std::fs::canonicalize(common.trim()).map_err(|_| bad())?;
+    if target.parent() != Some(common.join("worktrees").as_path()) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// Git options for commands run in a worktree agents have written to: no
+/// hooks and no fsmonitor, whatever the repository's config says.
+pub const HARDENED: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+
 /// Stage and commit everything in `dir`. Returns false when there was
 /// nothing to commit.
 pub fn commit_all(dir: &Path, message: &str) -> Result<bool> {
-    if git(dir, &["status", "--porcelain"])?.is_empty() {
+    let h = |args: &[&str]| -> Vec<String> {
+        HARDENED.iter().chain(args).map(|s| s.to_string()).collect()
+    };
+    let run = |args: Vec<String>| {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(dir, &a)
+    };
+    if run(h(&["status", "--porcelain"]))?.is_empty() {
         return Ok(false);
     }
-    git(dir, &["add", "-A"])?;
-    git(dir, &["commit", "-q", "--no-verify", "-m", message])?;
+    run(h(&["add", "-A"]))?;
+    run(h(&["commit", "-q", "--no-verify", "-m", message]))?;
     Ok(true)
 }
 
@@ -256,6 +305,7 @@ mod tests {
         assert_eq!(all[1].branch.as_deref(), Some("mellifer/1-fix"));
 
         std::fs::write(wt.path.join("c.txt"), "y").unwrap();
+        verify_linked(&wt.path, &repo).unwrap();
         assert!(commit_all(&wt.path, "add c").unwrap());
         assert!(!commit_all(&wt.path, "nothing").unwrap());
         assert_eq!(wt.commits_since("main").unwrap().len(), 2);
@@ -272,6 +322,30 @@ mod tests {
         assert!(matches!(
             create(dir.path(), "b", None),
             Err(Error::NotARepo(_))
+        ));
+    }
+
+    #[test]
+    fn tampered_gitfile_is_refused() {
+        let (_d, repo) = temp_repo();
+        let wt = create(&repo, "mellifer/t2", None).unwrap();
+        verify_linked(&wt.path, &repo).unwrap();
+        // Point .git at a git dir the agent controls.
+        let evil = wt.path.join("evil");
+        std::fs::create_dir(&evil).unwrap();
+        std::fs::write(
+            wt.path.join(".git"),
+            format!("gitdir: {}\n", evil.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_linked(&wt.path, &repo),
+            Err(Error::Tampered(_))
+        ));
+        std::fs::remove_file(wt.path.join(".git")).unwrap();
+        assert!(matches!(
+            verify_linked(&wt.path, &repo),
+            Err(Error::Tampered(_))
         ));
     }
 }

@@ -195,7 +195,9 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
             "mellifer: uncommitted work from run #{} ({})",
             run.id, run.title
         );
-        if let Err(e) = mellifer_worktree::commit_all(&cwd, &msg) {
+        let committed = mellifer_worktree::verify_linked(&cwd, &crew.repo)
+            .and_then(|_| mellifer_worktree::commit_all(&cwd, &msg));
+        if let Err(e) = committed {
             status = RunStatus::Failed;
             return Ok((
                 status,

@@ -34,7 +34,9 @@ const TEST_ENV: &[&str] = &[
 ];
 
 /// macOS sandbox profile for the proof command: no network except
-/// loopback, and writes only inside the goal worktree, temp dirs and /dev.
+/// loopback; writes only inside the goal worktree (never its `.git` file),
+/// temp dirs and /dev; no reads of credential stores under HOME (the test
+/// output is published in the PR body).
 /// Paths come in as parameters, never spliced into the profile text.
 /// Keep the network rules as they are: putting several filters in one
 /// `(allow network* …)` rule let outbound connections through on macOS 26.
@@ -50,27 +52,64 @@ const TEST_SANDBOX: &str = r#"(version 1)
   (subpath "/private/tmp")
   (subpath "/private/var/folders")
   (subpath "/dev"))
+(deny file-write* (literal (string-append (param "WT") "/.git")))
+(deny file-read* file-write*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.azure"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.config/gh"))
+  (subpath (string-append (param "HOME") "/.config/gcloud"))
+  (subpath (string-append (param "HOME") "/.mellifer"))
+  (subpath (string-append (param "HOME") "/.claude"))
+  (subpath (string-append (param "HOME") "/.codex"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/Claude"))
+  (literal (string-append (param "HOME") "/.claude.json"))
+  (literal (string-append (param "HOME") "/.netrc"))
+  (literal (string-append (param "HOME") "/.npmrc"))
+  (literal (string-append (param "HOME") "/.pypirc"))
+  (literal (string-append (param "HOME") "/.git-credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials.toml")))
 "#;
 
 /// The crew's test command runs code the agents wrote, so it gets the same
 /// limits as a worker: sandboxed, no network, writes confined to the goal
 /// worktree, and a scrubbed environment.
 pub fn test_command(wt: &Path, cmd: &str) -> tokio::process::Command {
-    test_command_with_env(wt, cmd, |k| std::env::var_os(k))
+    test_command_with_env(wt, cmd, |k| std::env::var_os(k), None)
 }
 
 fn test_command_with_env(
     wt: &Path,
     cmd: &str,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<&Path>,
 ) -> tokio::process::Command {
     let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
     let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    // The real home, for the deny list (a bogus HOME must not dodge it).
+    let home = home
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            nix::unistd::User::from_uid(nix::unistd::getuid())
+                .ok()
+                .flatten()
+                .map(|u| u.dir)
+        })
+        .or_else(|| env("HOME").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/empty"));
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
     let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
     c.arg("-D")
         .arg(format!("WT={}", wt.display()))
         .arg("-D")
         .arg(format!("TMP={}", tmp.display()))
+        .arg("-D")
+        .arg(format!("HOME={}", home.display()))
         .arg("-p")
         .arg(TEST_SANDBOX)
         .arg("/bin/sh")
@@ -135,6 +174,17 @@ async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duratio
 
 async fn git(dir: &Path, args: &[&str]) -> Cmd {
     run(dir, Path::new("git"), args, Duration::from_secs(300)).await
+}
+
+/// git in the goal worktree, which agent-written tests have run in: no hooks
+/// or fsmonitor. Call `mellifer_worktree::verify_linked` first.
+async fn git_wt(dir: &Path, args: &[&str]) -> Cmd {
+    let all: Vec<&str> = mellifer_worktree::HARDENED
+        .iter()
+        .copied()
+        .chain(args.iter().copied())
+        .collect();
+    git(dir, &all).await
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -305,7 +355,10 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
             }
         }
     };
-    let base = git(&wt, &["rev-parse", "HEAD"])
+    if let Err(e) = mellifer_worktree::verify_linked(&wt, &crew.repo) {
+        return fail(d, &goal, &e.to_string()).await;
+    }
+    let base = git_wt(&wt, &["rev-parse", "HEAD"])
         .await
         .out
         .trim()
@@ -314,9 +367,9 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
     for t in &tasks {
         let Some(b) = &t.branch else { continue };
         let msg = format!("Merge task #{}: {}", t.id, t.title);
-        let m = git(&wt, &["merge", "--no-ff", "--no-edit", "-m", &msg, b]).await;
+        let m = git_wt(&wt, &["merge", "--no-ff", "--no-edit", "-m", &msg, b]).await;
         if !m.ok {
-            git(&wt, &["merge", "--abort"]).await;
+            git_wt(&wt, &["merge", "--abort"]).await;
             return fail(
                 d,
                 &goal,
@@ -345,7 +398,12 @@ pub async fn merge_goal(d: &Daemon, goal_id: Id) -> Result<()> {
         }
         None => None,
     };
-    let diff_stat = git(&wt, &["diff", "--stat", &format!("{base}..HEAD")])
+    // The tests ran agent-written code in this worktree; check it before
+    // running git there again.
+    if let Err(e) = mellifer_worktree::verify_linked(&wt, &crew.repo) {
+        return fail(d, &goal, &e.to_string()).await;
+    }
+    let diff_stat = git_wt(&wt, &["diff", "--stat", &format!("{base}..HEAD")])
         .await
         .out;
     let lead_cost: f64 = runs
@@ -503,6 +561,34 @@ mod tests {
         assert!(!bad.ok, "write outside the worktree was allowed");
         assert!(!target.exists());
 
+        // The worktree's .git file is off limits.
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere\n").unwrap();
+        let tamper = sandboxed(&wt, "echo 'gitdir: /evil' > .git").await;
+        assert!(!tamper.ok, "rewriting .git was allowed");
+        let gone = sandboxed(&wt, "rm -f .git").await;
+        assert!(!gone.ok, "removing .git was allowed");
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".git")).unwrap(),
+            "gitdir: /somewhere\n"
+        );
+
+        // Credential stores under HOME can't be read.
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "PRIVATE").unwrap();
+        std::fs::write(home.join("notes.txt"), "fine").unwrap();
+        let c = test_command_with_env(
+            &wt,
+            "cat \"$1\"/notes.txt; cat \"$1\"/.ssh/id_ed25519",
+            |k| std::env::var_os(k),
+            Some(&home),
+        );
+        let mut c = c;
+        c.arg("sh").arg(&home);
+        let out = run_cmd(c, Path::new("sandbox-exec"), Duration::from_secs(30)).await;
+        assert!(out.out.contains("fine"), "{}", out.out);
+        assert!(!out.out.contains("PRIVATE"), "{}", out.out);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -517,6 +603,7 @@ mod tests {
             &std::env::temp_dir(),
             "echo \"[$ANTHROPIC_API_KEY$GH_TOKEN]\" \"$PATH\" \"$CI\"",
             fake,
+            None,
         );
         let out = run_cmd(c, Path::new("sandbox-exec"), Duration::from_secs(30)).await;
         assert!(out.ok, "{}", out.out);

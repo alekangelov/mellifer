@@ -219,3 +219,13 @@ verified and the mistakes to avoid. Re-check versions; they move.
   loopback and socketpair work.
 - Proof commands that need the network (package installs) or write caches under ~ will fail now.
   If a crew needs that, add an explicit per-crew allowance; don't loosen the default.
+- Second review: a linked worktree's `.git` is a file naming its git dir. Agents (and their tests)
+  can write the worktree, so they could point `.git` at a crafted git dir whose config runs commands
+  (`core.fsmonitor`, filter drivers, pager…) the next time the daemon runs git there unsandboxed.
+  Now: the proof sandbox denies writes to `<wt>/.git` (`string-append` on a `-D` param works in
+  SBPL), `mellifer_worktree::verify_linked` checks `.git` points into the repo's
+  `<common-dir>/worktrees/` before the daemon runs git in a worktree (merge, and the worker
+  commit fallback), and those git calls add `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+- The proof sandbox also denies reads of credential stores under the real home (from getpwuid, not
+  `$HOME`): ~/.ssh, ~/.gnupg, ~/.aws, ~/.config/gh, ~/.mellifer, ~/.claude, ~/.codex, Keychains,
+  .netrc, .npmrc, .pypirc, .git-credentials, cargo credentials. Test output goes into the PR body.
