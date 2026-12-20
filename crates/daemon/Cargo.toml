@@ -1,0 +1,15 @@
+[package]
+name = "mellifer-daemon"
+description = "melliferd: scheduler, crews, check-ins, socket server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "melliferd"
+path = "src/main.rs"

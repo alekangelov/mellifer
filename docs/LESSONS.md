@@ -1,0 +1,104 @@
+# Lessons from the first attempt
+
+The first build (in a cloud sandbox, Dec 19-20 2026) got days 1-14 running against fake
+binaries: 47 tests, ~8k lines of Rust. It was rejected because the app didn't look like the
+mockup, and it was never run on a Mac or with a signed-in `claude`. These are the facts it
+verified and the mistakes to avoid. Re-check versions; they move.
+
+## What went wrong
+
+1. **UI didn't match the mockup.** Only tokens (colours, fonts) were copied. Layout, panels and
+   components were invented. Fix: build from docs/MOCKUP.md region by region and compare screenshots.
+2. **Not tested where it runs.** Linux sandbox only: no Mac, no Metal, no launchd, no caffeinate,
+   no real `claude`/`codex`/`gh` (the sandbox's `claude` wasn't signed in). Fix: every step's
+   check runs on this Mac with real tools.
+3. **The success fixture was hand-written** from the docs. Record a real one in step 1.
+4. **A std Mutex deadlock** (calling a helper that re-locked the store while holding it) hung the
+   daemon tests for 10 minutes. Pass `&Store` into helpers; never lock twice in one call path.
+5. **Text-replace edits silently missed** after `cargo fmt` reformatted code. Use real edits and re-read.
+
+## `claude` CLI (verified on 2.1.353)
+
+- Headless: `claude -p "<prompt>" --output-format stream-json --verbose`.
+- Unattended: `--permission-mode auto --permission-prompts none` (anything that would prompt is
+  denied and listed in `permission_denials`). Modes: acceptEdits, auto, bypassPermissions, manual, dontAsk, plan.
+- `--allowedTools A B "Bash(git diff:*)"`, `--disallowedTools …`, `--resume <session_id>`,
+  `--json-schema '<schema>'` (result carries `structured_output`), `--append-system-prompt`, `--model`.
+- stream-json lines include types beyond the docs: `active_goal`, `autocompact_state`,
+  `system/status`. Parse tolerantly: unknown `type` → keep as "other", never fail.
+- `system/init` has `session_id`, `cwd`, `tools`, `model`, `permissionMode`.
+- `result` has `is_error`, `result`, `session_id`, `total_cost_usd`, `num_turns`, `duration_ms`,
+  `permission_denials[{tool_name, tool_use_id, tool_input}]`, `terminal_reason` (e.g. `api_error`).
+  An unsigned-in CLI still emits init + an assistant message + a result with `is_error: true`.
+- Spawn in its own process group so a Ctrl-C in the user's terminal doesn't hit runs; stop with
+  SIGINT to that pid; a SIGINT'd run still emits a final `result` (keep its cost).
+
+## `codex app-server` (from openai/codex `codex-rs/app-server-protocol`)
+
+- Newline-delimited JSON-RPC over stdio, no `"jsonrpc"` field. Requests `{id, method, params}`,
+  responses `{id, result|error}`, notifications `{method, params}`, server→client requests have both id and method.
+- Handshake: `initialize {clientInfo:{name,title,version}}`, then notify `initialized`.
+- `thread/start {cwd, approvalPolicy:"never", sandbox:"workspace-write", model?, developerInstructions?}` → `{thread:{id}}`.
+  `thread/resume {threadId}`.
+- `turn/start {threadId, input:[{type:"text", text}]}` → `{turn:{id,status}}`.
+  `turn/interrupt {threadId, turnId}` to stop.
+- Notifications: `item/agentMessage/delta` (chatty, skip), `item/completed {item:{type:"agentMessage", text}|commandExecution|fileChange…}`,
+  `turn/completed {threadId, turn:{id, status: completed|interrupted|failed, error?:{message}}}`.
+- Approval requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`):
+  answer `{decision:"decline"}` when unattended (decisions: accept, acceptForSession, decline, cancel).
+- No USD cost; record tokens from `thread/tokenUsage/updated` if needed.
+
+## GPUI on this stack
+
+- `gpui` 0.3.0 needs a recent stable Rust (it failed on 1.97 with `trim_prefix` unstable; 1.100 worked).
+- The window needs the platform crate: `gpui_platform::application().run(|cx| …)`. On Linux it
+  needs features `["x11","wayland"]` or it silently runs headless; macOS works by default.
+- `gpui-component` 1.0 (default feature `gpui-pre` pins gpui =0.3.0): call `gpui_component::init(cx)`,
+  `Theme::change(ThemeMode::Dark, None, cx)`, wrap the root view in `Root::new(view, window, cx)`.
+  Input: `InputState::new(window, cx).placeholder(..)`, render `Input::new(&state)`, subscribe with
+  `cx.subscribe_in(&state, window, |this, input, ev: &InputEvent, window, cx| …)`; `InputEvent::PressEnter{..}`;
+  `state.set_value("", window, cx)`. Buttons: `Button::new(id).label(..).small().ghost()/primary()/danger().on_click(cx.listener(..))`.
+- Polling a background thread: `cx.spawn(async move |this, cx| loop { cx.background_executor().timer(d).await; this.update(cx, …) })`.
+  Scrolling: `div().id(..).track_scroll(&ScrollHandle).overflow_y_scroll()`, `handle.scroll_to_bottom()`.
+  `cx.open_window(..)` returns a Task: `.detach_and_log_err(cx)`.
+- Terminal: `alacritty_terminal` 0.26 `Term::new(Config::default(), &size, listener)` with your own
+  `Dimensions` impl; feed bytes with `vte::ansi::Processor::new().advance(&mut term, bytes)`; read
+  `term.renderable_content().display_iter` (skip `WIDE_CHAR_SPACER`); answer `Event::PtyWrite` back
+  into the PTY. `portable-pty` 0.9: `native_pty_system().openpty(PtySize{..})`, `slave.spawn_command`,
+  `master.take_writer()`, `master.try_clone_reader()`, `master.resize()`. Size the grid to the panel.
+- Linux libs (CI only): libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev
+  libvulkan-dev libx11-xcb-dev libxcb-xkb-dev.
+
+## Design decisions that worked (keep them)
+
+- **Daemon is the product.** `melliferd` owns SQLite (`~/.mellifer/mellifer.db`, WAL, schema
+  version in `user_version`, migrations) and serves JSON-RPC 2.0, one object per line, on
+  `~/.mellifer/d.sock` (mode 0600). `MELLIFER_HOME` overrides the home for tests.
+- The CLI/app auto-start the daemon: spawn `melliferd run --detach`, which calls `setsid()`
+  and ignores SIGHUP so closing the terminal doesn't kill crews. `melliferd install-launchd`
+  writes `~/Library/LaunchAgents/dev.mellifer.daemon.plist` (RunAtLoad, KeepAlive on failure,
+  PATH baked in so it finds `claude`/`git`/`gh`) and `launchctl bootstrap gui/<uid>`.
+- On start, runs left `running` by a dead daemon become `stopped` (resumable).
+- **Goal lifecycle:** goal → lead run (read-only tools: Read, Glob, Grep, git log/ls-files/show;
+  disallow Edit/Write/Web*; `--json-schema` plan `{summary, check_in, tasks[≤5]{title, prompt, agent?}}`;
+  runs in the main checkout) → one worker run per task, each `git worktree add -b mellifer/<run>-<slug>`
+  under `<repo>/../.mellifer-worktrees/<repo>/` → when all tasks succeed, merge task branches
+  (`--no-ff`) into `mellifer/goal-<n>-<slug>`, run the crew's test command as proof, push and
+  `gh pr create` with the user's own `gh` (draft if tests fail). PR body: goal, done-when, plan,
+  per-task result and cost, test tail, diff stat, total cost, denials.
+- **Rules:** a failed run is retried once (per task title); two failures in a row stop the goal
+  with a check-in. Budget: warn at 80%, pause the goal at 100%; `/budget` raises it and unpauses.
+- **Check-ins** (the crew chat): authors `you`, `lead`, `crew`. Posted when the plan is ready,
+  per task done/failed, on budget events, and a standup every `checkin_minutes` (default 240).
+- **Crew chat commands** parsed in core, executed by the daemon: `/goal <text> [done when: …] [budget: N]`,
+  `/status`, `/pause [#n]`, `/resume [#n]`, `/budget [#n] <usd>`, plain text = note.
+- **Keep-awake:** while any run is live, hold `caffeinate -s -w <daemon pid>` (honoured only on
+  AC power; a closed lid still sleeps without an external display).
+- **Protocol methods used:** ping, crew.add, crew.list, crew.update, goal.create, goal.budget,
+  status, pause, resume, run.stop, run.events, chat.list, chat.send, daemon.shutdown.
+- **Tests without real agents:** fake `claude`/`codex`/`gh` shell scripts that print recorded
+  JSON and react to SIGINT; write the script to a temp name and rename it into place (avoids
+  ETXTBSY "text file busy" when tests run in parallel).
+- `/crew` plugin: `.claude-plugin/plugin.json` + `commands/crew.md` (frontmatter `description`,
+  `argument-hint`, `allowed-tools: Bash(mellifer:*)`) driving the `mellifer` CLI; a root
+  `.claude-plugin/marketplace.json` makes it installable; `claude plugin validate .` checks both.

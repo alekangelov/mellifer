@@ -1,0 +1,15 @@
+[package]
+name = "mellifer-cli"
+description = "The mellifer command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mellifer"
+path = "src/main.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "mellifer-protocol"
+description = "JSON-RPC types shared by app, daemon and CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
