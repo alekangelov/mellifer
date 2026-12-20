@@ -102,3 +102,21 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - `/crew` plugin: `.claude-plugin/plugin.json` + `commands/crew.md` (frontmatter `description`,
   `argument-hint`, `allowed-tools: Bash(mellifer:*)`) driving the `mellifer` CLI; a root
   `.claude-plugin/marketplace.json` makes it installable; `claude plugin validate .` checks both.
+
+## Step 1 spike on this Mac (2026-12-20, `claude` 2.1.332, Rust 1.100.1)
+
+- Real run: `spike` fixed an off-by-one in a throwaway repo, in its own worktree, tests passed,
+  committed on the branch; main untouched. 3 turns, $0.23, default model `claude-opus-5-5`.
+- **`init` is not the first line.** The user's own hooks fire first: `system/hook_started` and
+  `system/hook_response` lines (with the hook's full stdout) come before `system/init`.
+  Other new types seen: `rate_limit_event` (`rate_limit_info`: status, utilization, resetsAt),
+  `system/commands_changed`, `system/task_summary`, `system/post_turn_summary` (`status_detail`).
+- **Headless runs inherit the user's setup**: their SessionStart hooks, plugins, skills, MCP
+  servers and CLAUDE.md all load into worker runs (hook output lands in the worker's context).
+  Decide before step 4 whether workers should limit this (e.g. `--setting-sources`, `--strict-mcp-config`).
+- `--allowedTools` with `--permission-mode auto` is not a whitelist: auto still approved a
+  `sed -i` Bash call outside the listed patterns. Use `--disallowedTools` for hard limits.
+- `result` now has many extra fields (`stop_reason`, `usage`, `modelUsage`, `safety_stops`, timing).
+- **Raw recordings are private**: they carry the recorder's plugins, MCP server names, hook
+  output, skills and home paths. Keep them as `*.raw.jsonl` (gitignored) and commit only the
+  output of `cargo run -p mellifer-runner-claude --example sanitize_fixture`.

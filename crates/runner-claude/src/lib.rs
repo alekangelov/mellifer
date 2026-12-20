@@ -1,7 +1,285 @@
-//! Spawns the user's claude binary and parses stream-json events
+//! Spawns the user's installed `claude` binary in headless mode and parses its
+//! stream-json events.
+//!
+//! Mellifer never touches Claude credentials: the user signs in inside
+//! `claude` itself, and this crate only runs that unmodified binary.
+
+pub mod events;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::task::JoinHandle;
+
+pub use events::{Block, Denial, Event, Init, Message, RunResult, parse_line};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("could not start {bin}: {source}")]
+    Spawn { bin: String, source: std::io::Error },
+    #[error("i/o error talking to claude: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("could not signal run: {0}")]
+    Signal(#[from] nix::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything needed to start one headless run.
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    /// The `claude` binary. Defaults to `claude` on `PATH`.
+    pub claude_bin: PathBuf,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    /// Resume this session instead of starting a new one.
+    pub resume: Option<String>,
+    /// `--permission-mode` (default `auto`).
+    pub permission_mode: String,
+    /// Pass `--permission-prompts none`: anything that would prompt is denied.
+    pub unattended: bool,
+    pub allowed_tools: Vec<String>,
+    pub disallowed_tools: Vec<String>,
+    pub model: Option<String>,
+    /// JSON schema text for `--json-schema`; the result carries `structured_output`.
+    pub json_schema: Option<String>,
+    pub append_system_prompt: Option<String>,
+    /// Append every raw stdout line to this file.
+    pub record_to: Option<PathBuf>,
+}
+
+impl RunConfig {
+    pub fn new(cwd: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
+        Self {
+            claude_bin: PathBuf::from("claude"),
+            cwd: cwd.into(),
+            prompt: prompt.into(),
+            resume: None,
+            permission_mode: "auto".into(),
+            unattended: true,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            model: None,
+            json_schema: None,
+            append_system_prompt: None,
+            record_to: None,
+        }
+    }
+
+    /// The command-line arguments passed to `claude`.
+    pub fn args(&self) -> Vec<String> {
+        let mut a: Vec<String> = vec![
+            "-p".into(),
+            self.prompt.clone(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--permission-mode".into(),
+            self.permission_mode.clone(),
+        ];
+        if self.unattended {
+            a.extend(["--permission-prompts".into(), "none".into()]);
+        }
+        if let Some(s) = &self.resume {
+            a.extend(["--resume".into(), s.clone()]);
+        }
+        if !self.allowed_tools.is_empty() {
+            a.push("--allowedTools".into());
+            a.extend(self.allowed_tools.iter().cloned());
+        }
+        if !self.disallowed_tools.is_empty() {
+            a.push("--disallowedTools".into());
+            a.extend(self.disallowed_tools.iter().cloned());
+        }
+        for (flag, v) in [
+            ("--model", &self.model),
+            ("--json-schema", &self.json_schema),
+            ("--append-system-prompt", &self.append_system_prompt),
+        ] {
+            if let Some(v) = v {
+                a.extend([flag.into(), v.clone()]);
+            }
+        }
+        a
+    }
+}
+
+/// Stops a run from anywhere. Cheap to copy.
+#[derive(Debug, Clone, Copy)]
+pub struct Stopper {
+    pid: u32,
+}
+
+impl Stopper {
+    /// Send SIGINT (never SIGTERM) so the turn ends cleanly and `claude`
+    /// still prints its final `result` with the cost so far.
+    pub fn stop(&self) -> Result<()> {
+        match kill(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
+            Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub session_id: Option<String>,
+    /// The final `result` line, if `claude` got that far.
+    pub result: Option<RunResult>,
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+}
+
+impl Outcome {
+    pub fn cost_usd(&self) -> f64 {
+        self.result.as_ref().map_or(0.0, |r| r.total_cost_usd)
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.result.as_ref().is_some_and(|r| !r.is_error) && self.exit_code == Some(0)
+    }
+}
+
+/// A live `claude -p` process.
+pub struct Run {
+    child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr: Option<JoinHandle<String>>,
+    record: Option<std::fs::File>,
+    session_id: Option<String>,
+    result: Option<RunResult>,
+    pid: u32,
+}
+
+impl Run {
+    pub fn spawn(cfg: &RunConfig) -> Result<Run> {
+        let mut cmd = Command::new(&cfg.claude_bin);
+        cmd.args(cfg.args())
+            .current_dir(&cfg.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Own process group: a Ctrl-C in the user's terminal must not hit runs.
+            .process_group(0)
+            .kill_on_drop(false);
+        let mut child = cmd.spawn().map_err(|source| Error::Spawn {
+            bin: cfg.claude_bin.display().to_string(),
+            source,
+        })?;
+        let pid = child.id().unwrap_or_default();
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = tokio::spawn(async move {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s).await;
+            s
+        });
+        let record = match &cfg.record_to {
+            Some(p) => Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?,
+            ),
+            None => None,
+        };
+        Ok(Run {
+            child,
+            lines: BufReader::new(stdout).lines(),
+            stderr: Some(stderr),
+            record,
+            session_id: cfg.resume.clone(),
+            result: None,
+            pid,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn stopper(&self) -> Stopper {
+        Stopper { pid: self.pid }
+    }
+
+    /// The session id, once `init` has been seen (or the one being resumed).
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// The next event, or `None` when stdout closes. Lines that are not JSON
+    /// come back as `Event::Other(Value::String(line))`.
+    pub async fn next_event(&mut self) -> Result<Option<Event>> {
+        loop {
+            let Some(line) = self.lines.next_line().await? else {
+                return Ok(None);
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(f) = self.record.as_mut() {
+                writeln!(f, "{line}")?;
+            }
+            let ev = parse_line(&line).unwrap_or(Event::Other(serde_json::Value::String(line)));
+            if let Some(id) = ev.session_id() {
+                self.session_id = Some(id.to_string());
+            }
+            if let Event::Result(r) = &ev {
+                self.result = Some(r.clone());
+            }
+            return Ok(Some(ev));
+        }
+    }
+
+    /// Drain the remaining events and wait for the process to exit.
+    pub async fn wait(mut self) -> Result<Outcome> {
+        while self.next_event().await?.is_some() {}
+        let status = self.child.wait().await?;
+        let stderr = match self.stderr.take() {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        Ok(Outcome {
+            session_id: self.session_id,
+            result: self.result,
+            exit_code: status.code(),
+            stderr,
+        })
+    }
+}
+
+/// Run to the end, calling `on_event` for each event.
+pub async fn run_task(cfg: &RunConfig, mut on_event: impl FnMut(&Event)) -> Result<Outcome> {
+    let mut run = Run::spawn(cfg)?;
+    while let Some(ev) = run.next_event().await? {
+        on_event(&ev);
+    }
+    run.wait().await
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn crate_builds() {}
+    fn args_for_unattended_resume() {
+        let mut c = RunConfig::new("/tmp", "fix it");
+        c.resume = Some("abc".into());
+        c.allowed_tools = vec!["Read".into(), "Bash(git diff:*)".into()];
+        c.model = Some("sonnet".into());
+        let a = c.args();
+        let s = a.join(" ");
+        assert!(s.starts_with("-p fix it --output-format stream-json --verbose"));
+        assert!(s.contains("--permission-mode auto --permission-prompts none"));
+        assert!(s.contains("--resume abc"));
+        assert!(s.contains("--allowedTools Read Bash(git diff:*)"));
+        assert!(s.contains("--model sonnet"));
+        assert!(!s.contains("--disallowedTools"));
+    }
 }
