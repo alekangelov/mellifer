@@ -14,7 +14,7 @@ use mellifer_core::{GoalStatus, RunStatus};
 use mellifer_protocol::StatusResult;
 use mellifer_ui::{BtnKind, Tone, button_sm, c, color::*, mono_text, pill_tone, text};
 
-use super::{ctx, empty, lab, rank, sbody, select_box, top, usd};
+use super::{ctx, empty, lab, rank, sbody, top, usd};
 use crate::view::MainView;
 
 #[derive(Default)]
@@ -23,7 +23,15 @@ pub struct State {
     kp_sel: Option<usize>,
     /// Demo: which agent account is in use.
     acc: usize,
+    /// Demo: "When a limit is hit", an index into `ON_LIMIT`.
+    on_limit: usize,
 }
+
+const ON_LIMIT: [&str; 3] = [
+    "Switch to the next account",
+    "Hand off to Codex",
+    "Pause and ping me",
+];
 
 /// A KPI tile: label, value, line, definition, formula.
 struct Kp {
@@ -491,11 +499,15 @@ fn demo_aside(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .font_weight(FontWeight::MEDIUM)
                 .mt(px(12.)),
         )
-        .child(
-            div()
-                .mt(px(8.))
-                .child(select_box("Switch to the next account", 276.).w_full()),
-        );
+        .child(div().mt(px(8.)).child(super::dropdown(
+            "usage-limit",
+            &ON_LIMIT,
+            v.pages.usage.on_limit,
+            (276., 36.),
+            v,
+            cx,
+            std::rc::Rc::new(|this: &mut MainView, i| this.pages.usage.on_limit = i),
+        )));
 
     let mut aside = ctx("usage-ctx", 320.).child(blk).child(lab("Budgets"));
     for (n, a, cap) in [

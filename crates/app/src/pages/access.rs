@@ -16,8 +16,60 @@ use crate::view::MainView;
 
 #[derive(Default)]
 pub struct State {
-    /// The demo request row under the pointer; its rule lines light up.
+    /// The demo request row under the pointer, by its sequence number; its
+    /// rule lines light up.
     hover: Option<usize>,
+    /// Requests that arrived since the page opened (`addAcc`).
+    added: usize,
+    /// Seconds since the last one arrived.
+    since: f32,
+}
+
+/// A new request arrives every 1.8 s, like the prototype's `setInterval`.
+const EVERY: f32 = 1.8;
+/// At most this many rows show, newest first.
+const MAX_ROWS: usize = 8;
+/// Rows on screen before any arrive: the capture shows six.
+const FIRST_ROWS: usize = 6;
+/// `tr.new` rises in over 0.4 s; a blocked row's red wash fades over 1.8 s.
+const RISE: f32 = 0.4;
+
+/// Frames while the newest row rises in or fades its red wash; otherwise
+/// sleep until the next request is due.
+pub fn frame_interval(st: &State, reduce_motion: bool) -> Option<std::time::Duration> {
+    let fading = st.added > 0 && !reduce_motion && {
+        let newest = &REQS[(FIRST_ROWS + st.added - 1) % REQS.len()];
+        st.since
+            < if newest.tone == Tone::Red {
+                EVERY
+            } else {
+                RISE
+            }
+    };
+    Some(if fading {
+        super::FRAME
+    } else {
+        std::time::Duration::from_secs_f32((EVERY - st.since).max(0.01))
+    })
+}
+
+pub fn tick(st: &mut State, dt: f32, _reduce_motion: bool) {
+    st.since += dt;
+    if st.since >= EVERY {
+        st.since = 0.;
+        st.added += 1;
+    }
+}
+
+/// The rows on screen, newest first: (sequence number, request).
+fn rows(st: &State) -> Vec<(usize, &'static Req)> {
+    let total = FIRST_ROWS + st.added;
+    (0..total.min(MAX_ROWS))
+        .map(|k| {
+            let seq = total - 1 - k;
+            (seq, &REQS[seq % REQS.len()])
+        })
+        .collect()
 }
 
 struct Req {
@@ -31,8 +83,9 @@ struct Req {
     lines: &'static [usize],
 }
 
-/// The rows as the capture shows them, newest first.
-const REQS: [Req; 6] = [
+/// The prototype's sample requests (`REQS`), in the order they arrive. The
+/// table cycles through them; the capture shows the first six arrivals.
+const REQS: [Req; 5] = [
     Req {
         session: "fix-auth-redirect",
         method: "POST",
@@ -43,22 +96,13 @@ const REQS: [Req; 6] = [
         lines: &[6, 7, 8, 9, 10],
     },
     Req {
-        session: "fix-auth-redirect",
+        session: "checkout-perf",
         method: "GET",
-        url: "github.com/acme/api-server.git",
-        secret: "github-bot",
+        url: "registry.npmjs.org/decimal.js",
+        secret: "none",
         result: "Allowed",
         tone: Tone::Mute,
-        lines: &[4],
-    },
-    Req {
-        session: "checkout-perf",
-        method: "POST",
-        url: "api.stripe.com/v1/prices",
-        secret: "stripe-test",
-        result: "Blocked: path not allowed",
-        tone: Tone::Red,
-        lines: &[9],
+        lines: &[3],
     },
     Req {
         session: "migrate-to-vite",
@@ -71,21 +115,21 @@ const REQS: [Req; 6] = [
     },
     Req {
         session: "checkout-perf",
-        method: "GET",
-        url: "registry.npmjs.org/decimal.js",
-        secret: "none",
-        result: "Allowed",
-        tone: Tone::Mute,
-        lines: &[3],
+        method: "POST",
+        url: "api.stripe.com/v1/prices",
+        secret: "stripe-test",
+        result: "Blocked: path not allowed",
+        tone: Tone::Red,
+        lines: &[9],
     },
     Req {
         session: "fix-auth-redirect",
-        method: "POST",
-        url: "api.stripe.com/v1/checkout/sessions",
-        secret: "stripe-test",
-        result: "Waiting on you",
-        tone: Tone::Amb,
-        lines: &[6, 7, 8, 9, 10],
+        method: "GET",
+        url: "github.com/acme/api-server.git",
+        secret: "github-bot",
+        result: "Allowed",
+        tone: Tone::Mute,
+        lines: &[4],
     },
 ];
 
@@ -291,19 +335,35 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElem
         ("Secret", Some(113.)),
         ("Result", Some(160.)),
     ]));
-    for (ix, r) in REQS.iter().enumerate() {
+    let st = &v.pages.access;
+    let rm = v.pages.settings.reduce_motion();
+    for (k, (seq, r)) in rows(st).into_iter().enumerate() {
+        // The newest arrival rises in and, when blocked, flashes red.
+        let fresh = k == 0 && st.added > 0 && !rm;
+        let rise = if fresh {
+            super::ease_out(st.since / RISE)
+        } else {
+            1.
+        };
+        let wash = if fresh && r.tone == Tone::Red {
+            0.16 * (1. - super::ease_out(st.since / EVERY))
+        } else {
+            0.
+        };
         table = table.child(
             div()
-                .id(("acc-row", ix))
+                .id(("acc-row", seq))
                 .flex()
                 .flex_none()
                 .border_t_1()
                 .border_color(c(LINE))
+                .when(wash > 0., |d| d.bg(ca(RED, wash)))
+                .when(rise < 1., |d| d.opacity(rise))
                 .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                     let st = &mut this.pages.access;
                     if *h {
-                        st.hover = Some(ix);
-                    } else if st.hover == Some(ix) {
+                        st.hover = Some(seq);
+                    } else if st.hover == Some(seq) {
                         st.hover = None;
                     }
                     cx.notify();
@@ -335,7 +395,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElem
             )
             .child(table),
     );
-    let lit: &[usize] = hover.map(|i| REQS[i].lines).unwrap_or(&[]);
+    let lit: &[usize] = hover.map(|i| REQS[i % REQS.len()].lines).unwrap_or(&[]);
     let aside = ctx("acc-pol", 340.)
         .child(lab("Policy, in the repo"))
         .child(code_block(
@@ -439,6 +499,28 @@ mod tests {
             denial_text(&json!({"tool_name":"X","tool_input":{"n":1}})),
             "X {\"n\":1}"
         );
+    }
+
+    #[test]
+    fn requests_arrive_newest_first_and_cap_at_eight() {
+        let mut st = State::default();
+        // As the capture shows it: the first six arrivals, newest first.
+        let first: Vec<&str> = rows(&st).iter().map(|(_, r)| r.url).collect();
+        assert_eq!(first[0], "api.stripe.com/v1/checkout/sessions");
+        assert_eq!(first[1], "github.com/acme/api-server.git");
+        assert_eq!(first.len(), 6);
+        tick(&mut st, 1.0, false);
+        assert_eq!(st.added, 0);
+        tick(&mut st, 0.9, false);
+        assert_eq!(st.added, 1);
+        assert_eq!(rows(&st)[0].1.url, "registry.npmjs.org/decimal.js");
+        for _ in 0..10 {
+            tick(&mut st, EVERY, false);
+        }
+        assert_eq!(rows(&st).len(), MAX_ROWS);
+        // Sleeps between arrivals once the newest row has settled.
+        st.since = 1.;
+        assert!(frame_interval(&st, false).unwrap() > super::super::FRAME);
     }
 
     #[test]

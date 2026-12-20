@@ -5,7 +5,7 @@
 //! is one row for the person at this Mac; the other tabs are empty states.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, BoxShadow, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, PathBuilder, StatefulInteractiveElement, Styled, canvas, div, point,
     prelude::FluentBuilder, px,
 };
@@ -24,6 +24,107 @@ pub struct State {
     org: usize,
     /// Box access cells the user flipped, as (box, team) (demo).
     flipped: Vec<(usize, usize)>,
+    /// Seconds since this crew's script started (demo org chart): one
+    /// conversation line every `STEP`, with a dot travelling the edge for
+    /// each hand-off. Switching crews or "Wake the lead now" restarts it.
+    t: f32,
+    /// People table picks (demo): (member, 0 role | 1 team) → option.
+    picks: std::collections::HashMap<(usize, usize), usize>,
+}
+
+/// One script step every 2.3 s, like the prototype's `orgTick`.
+const STEP: f32 = 2.3;
+/// A message dot takes 0.9 s along its edge (`travel()`).
+const TRAVEL: f32 = 0.9;
+/// A node glows for 0.9 s when a message lands or it wakes (`ripple()`).
+const BEAT: f32 = 0.9;
+/// A working node keeps a sage border for 1.8 s.
+const WORK: f32 = 1.8;
+
+/// Frames while something on the org chart moves, else sleep until the
+/// next step. Only the Bot orgs tab animates.
+pub fn frame_interval(st: &State, reduce_motion: bool) -> Option<std::time::Duration> {
+    if st.tab != 1 || reduce_motion {
+        return None;
+    }
+    let phase = st.t % STEP;
+    Some(if phase < WORK {
+        super::FRAME
+    } else {
+        std::time::Duration::from_secs_f32((STEP - phase).max(0.01))
+    })
+}
+
+pub fn tick(st: &mut State, dt: f32) {
+    st.t += dt;
+    if st.t > STEP * 1000. {
+        st.t = 0.;
+    }
+}
+
+/// What the script does at its current step.
+#[derive(Debug, Clone, PartialEq)]
+enum Fx {
+    /// A message travels `from` → `to`; `k` is 0..1 along the edge.
+    Travel {
+        from: &'static str,
+        to: &'static str,
+        k: f32,
+    },
+    /// The node glows (woke, or a message just landed).
+    Beat(&'static str),
+    /// The node is working.
+    Work(&'static str),
+    None,
+}
+
+/// The script step at `t` for crew `org`, from its `LOG` line.
+fn fx(org: usize, t: f32) -> Fx {
+    let log = LOG[org];
+    let (_, who, msg, _) = log[(t / STEP) as usize % log.len()];
+    let phase = t % STEP;
+    let target = msg
+        .strip_prefix("→ ")
+        .or_else(|| msg.strip_prefix("↑ "))
+        .and_then(|m| m.split_once(':'))
+        .map(|(to, _)| to);
+    if let Some(to) = target {
+        if phase < TRAVEL {
+            Fx::Travel {
+                from: who,
+                to,
+                k: super::ease_in_out(phase / TRAVEL),
+            }
+        } else if phase < TRAVEL + BEAT {
+            Fx::Beat(to)
+        } else {
+            Fx::None
+        }
+    } else if msg.starts_with("woke on") {
+        if phase < BEAT {
+            Fx::Beat(who)
+        } else {
+            Fx::None
+        }
+    } else if msg.starts_with("skipped") {
+        Fx::None
+    } else if phase < WORK {
+        Fx::Work(who)
+    } else {
+        Fx::None
+    }
+}
+
+/// A point `u` of the way along the chart's edge curve from (x1, y1) down
+/// to (x2, y2), as drawn by `edge` in `demo_orgs`.
+fn edge_point((x1, y1): (f32, f32), (x2, y2): (f32, f32), u: f32) -> (f32, f32) {
+    let ym = (y1 + y2) / 2.;
+    let v = 1. - u;
+    let (a, b, c, d) = (v * v * v, 3. * v * v * u, 3. * v * u * u, u * u * u);
+    (
+        a * x1 + b * x1 + c * x2 + d * x2,
+        a * y1 + b * ym + c * ym + d * y2,
+    )
 }
 
 const TABS: [&str; 3] = ["People", "Bot orgs", "Box access"];
@@ -38,7 +139,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             BOTS.len()
         );
         let body = match tab {
-            0 => demo_people().into_any_element(),
+            0 => demo_people(v, cx).into_any_element(),
             1 => demo_orgs(v, cx).into_any_element(),
             _ => demo_access(v, cx).into_any_element(),
         };
@@ -131,12 +232,48 @@ fn who(name: &str, email: Option<&str>) -> Div {
         )
 }
 
-/// A `select.fi` in a table cell: 32px high.
-fn cell_select(value: &str, w: f32) -> Div {
-    div()
-        .w(px(w))
-        .flex_none()
-        .child(select_box(value.to_string(), w).h(px(32.)).bg(c(SEG)))
+/// Role choices in the people table; only the owner is the owner.
+const ROLES: [&str; 4] = ["Owner", "Admin", "Member", "Viewer"];
+const TEAM_NAMES: [&str; 3] = ["Platform", "Web", "ML"];
+
+/// A `select.fi` in a table cell, 32px high, that opens a menu of
+/// `options` (demo).
+fn cell_select(
+    member: usize,
+    col: usize,
+    options: &'static [&'static str],
+    value: &str,
+    v: &MainView,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let w = PW[col + 1];
+    let default = options.iter().position(|o| *o == value).unwrap_or(0);
+    let on = v
+        .pages
+        .team
+        .picks
+        .get(&(member, col))
+        .copied()
+        .unwrap_or(default);
+    // The owner's role can't change, and nobody else can become owner.
+    let cell = div().w(px(w)).flex_none();
+    if col == 0 && value == "Owner" {
+        return cell.child(select_box(value.to_string(), w).h(px(32.)).bg(c(SEG)));
+    }
+    let options: &'static [&'static str] = if col == 0 { &options[1..] } else { options };
+    let on = if col == 0 { on.saturating_sub(1) } else { on };
+    cell.child(super::dropdown(
+        format!("team-pick-{member}-{col}"),
+        options,
+        on,
+        (w, 32.),
+        v,
+        cx,
+        std::rc::Rc::new(move |this: &mut MainView, i| {
+            let i = if col == 0 { i + 1 } else { i };
+            this.pages.team.picks.insert((member, col), i);
+        }),
+    ))
 }
 
 // -------------------------------------------------------------- live
@@ -474,15 +611,17 @@ const ACCESS: [(&str, bool, [bool; 3]); 4] = [
 
 // -------------------------------------------------------------- demo views
 
-fn demo_people() -> impl IntoElement {
+fn demo_people(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let active = MEMBERS.iter().filter(|m| m.3).count();
     let mut table = div().flex().flex_col().child(ptbl_head());
-    for (name, email, role, is_active, team, spent, last, agents) in MEMBERS {
+    for (mi, (name, email, role, is_active, team, spent, last, agents)) in
+        MEMBERS.into_iter().enumerate()
+    {
         table = table.child(
             ptbl_row()
                 .child(who(name, Some(email)))
-                .child(cell_select(role, PW[1]))
-                .child(cell_select(team, PW[2]))
+                .child(cell_select(mi, 0, &ROLES, role, v, cx))
+                .child(cell_select(mi, 1, &TEAM_NAMES, team, v, cx))
                 .child(
                     mono_text(agents.to_string(), 14., INK)
                         .w(px(PW[3]))
@@ -500,24 +639,21 @@ fn demo_people() -> impl IntoElement {
                 ),
         );
     }
+    let invite_box = v.inputs.invite.clone();
     let invite = div()
         .flex()
         .gap(px(8.))
         .max_w(px(520.))
+        .child(super::text_box(&v.inputs.invite).flex_1())
         .child(
-            div()
-                .flex_1()
-                .h(px(36.))
-                .px(px(12.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(c(LINE2))
-                .bg(c(SEG))
-                .flex()
-                .items_center()
-                .child(text("name@acme.dev", 14., DIM)),
-        )
-        .child(button(BtnKind::Default).child("Invite"));
+            button(BtnKind::Default)
+                .id("team-invite")
+                .cursor_pointer()
+                .child("Invite")
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    invite_box.update(cx, |s, cx| s.set_value("", window, cx));
+                })),
+        );
 
     rank("team-rank")
         .child(kpis(vec![
@@ -550,7 +686,7 @@ const BOT_H: f32 = 112.;
 
 fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let org = v.pages.team.org.min(2);
-    let (team, owner) = TEAMS[org];
+    let (_, owner) = TEAMS[org];
     let lead = BOTS.iter().find(|b| b.team == org && b.lead);
     let workers: Vec<&Bot> = BOTS.iter().filter(|b| b.team == org && !b.lead).collect();
 
@@ -562,14 +698,51 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         .map(|i| (ORG_W * (i as f32 + 0.5) / n, 340.))
         .collect();
 
+    // Where each node is: name → (centre x, top y, height).
+    let mut nodes: Vec<(&'static str, (f32, f32, f32))> =
+        vec![(owner, (owner_pos.0, owner_pos.1, HUMAN_H))];
+    if let Some(l) = lead {
+        nodes.push((l.n, (lead_pos.0, lead_pos.1, BOT_H)));
+    }
+    for (b, p) in workers.iter().zip(wpos.iter()) {
+        nodes.push((b.n, (p.0, p.1, BOT_H)));
+    }
+    let find = |n: &str| nodes.iter().find(|(k, _)| *k == n).map(|(_, p)| *p);
+    let rm = v.pages.settings.reduce_motion();
+    let step = if rm {
+        Fx::None
+    } else {
+        fx(org, v.pages.team.t)
+    };
+    // A travelling message: the edge it's on (top end, bottom end) and
+    // where along it the dot is, measured from the top.
+    let travel = match step {
+        Fx::Travel { from, to, k } => match (find(from), find(to)) {
+            (Some(a), Some(b)) => {
+                let (top, bottom, u) = if a.1 < b.1 { (a, b, k) } else { (b, a, 1. - k) };
+                Some(((top.0, top.1 + top.2), (bottom.0, bottom.1), u))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let beat = match step {
+        Fx::Beat(n) => Some(n),
+        _ => None,
+    };
+    let work = match step {
+        Fx::Work(n) => Some(n),
+        _ => None,
+    };
+
     let edges = {
         let wpos = wpos.clone();
         canvas(
             |_, _, _| (),
             move |b, _, window, _| {
                 let o = b.origin;
-                let edge = |(x1, y1): (f32, f32), (x2, y2): (f32, f32)| {
-                    let mut pb = PathBuilder::stroke(px(1.5));
+                let edge = |(x1, y1): (f32, f32), (x2, y2): (f32, f32), w: f32| {
+                    let mut pb = PathBuilder::stroke(px(w));
                     let ym = (y1 + y2) / 2.;
                     pb.move_to(point(o.x + px(x1), o.y + px(y1)));
                     pb.cubic_bezier_to(
@@ -580,12 +753,30 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                     pb.build().ok()
                 };
                 let col = hsla(0x3A3A37);
-                if let Some(p) = edge((owner_pos.0, owner_pos.1 + HUMAN_H), lead_pos) {
-                    window.paint_path(p, col);
-                }
+                let mut all = vec![((owner_pos.0, owner_pos.1 + HUMAN_H), lead_pos)];
                 for w in &wpos {
-                    if let Some(p) = edge((lead_pos.0, lead_pos.1 + BOT_H), *w) {
+                    all.push(((lead_pos.0, lead_pos.1 + BOT_H), *w));
+                }
+                for (a, z) in all {
+                    if let Some(p) = edge(a, z, 1.5) {
                         window.paint_path(p, col);
+                    }
+                }
+                // `.ed path.hot` and the message dot with its glow.
+                if let Some((a, z, u)) = travel {
+                    if let Some(p) = edge(a, z, 2.) {
+                        window.paint_path(p, hsla(SAGE));
+                    }
+                    let (x, y) = edge_point(a, z, u);
+                    for (r, color) in [(9., ca(SAGE, 0.18)), (4.5, c(0xE4F0E6))] {
+                        let at = point(o.x + px(x - r), o.y + px(y - r));
+                        window.paint_quad(
+                            gpui::fill(
+                                gpui::Bounds::new(at, gpui::size(px(2. * r), px(2. * r))),
+                                color,
+                            )
+                            .corner_radii(px(r)),
+                        );
                     }
                 }
             },
@@ -617,7 +808,8 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
             false,
         ))
         .child(text(owner, 13.5, INK).font_weight(FontWeight::SEMIBOLD))
-        .child(text("owner · gets escalations", 11.5, MUTE).ml_auto());
+        .child(text("owner · gets escalations", 11.5, MUTE).ml_auto())
+        .when(beat == Some(owner), |d| d.shadow(beat_glow()));
 
     let mut chart = div()
         .relative()
@@ -632,10 +824,10 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         .child(edges)
         .child(human);
     if let Some(l) = lead {
-        chart = chart.child(org_node(l, lead_pos));
+        chart = chart.child(org_node(l, lead_pos, beat == Some(l.n), work == Some(l.n)));
     }
     for (b, p) in workers.iter().zip(wpos.iter()) {
-        chart = chart.child(org_node(b, *p));
+        chart = chart.child(org_node(b, *p, beat == Some(b.n), work == Some(b.n)));
     }
 
     let mut log = div().flex().flex_col().gap(px(2.));
@@ -683,20 +875,17 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .flex()
                 .gap(px(8.))
                 .mt(px(10.))
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(36.))
-                        .px(px(12.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(c(LINE2))
-                        .bg(c(SEG))
-                        .flex()
-                        .items_center()
-                        .child(text(format!("Message the {team} crew"), 14., DIM)),
-                )
-                .child(button(BtnKind::Default).child("Send")),
+                .child(super::text_box(&v.inputs.crew[org]).flex_1())
+                .child({
+                    let crew_box = v.inputs.crew[org].clone();
+                    button(BtnKind::Default)
+                        .id("team-crew-send")
+                        .cursor_pointer()
+                        .child("Send")
+                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                            crew_box.update(cx, |s, cx| s.set_value("", window, cx));
+                        }))
+                }),
         );
 
     let crews: [&'static str; 3] = ["Platform crew", "Web crew", "ML crew"];
@@ -707,9 +896,21 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 .items_center()
                 .gap(px(12.))
                 .child(seg("team-org", &crews, org, 28., cx, |v, i| {
-                    v.pages.team.org = i
+                    v.pages.team.org = i;
+                    v.pages.team.t = 0.;
                 }))
-                .child(div().ml_auto().child(button(BtnKind::Default).child("Wake the lead now")))
+                .child(
+                    div().ml_auto().child(
+                        button(BtnKind::Default)
+                            .id("team-wake")
+                            .cursor_pointer()
+                            .child("Wake the lead now")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pages.team.t = 0.;
+                                cx.notify();
+                            })),
+                    ),
+                )
                 .child(button(BtnKind::Primary).child("New bot")),
         )
         .child(text(
@@ -720,8 +921,29 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
         .child(div().flex().gap(px(14.)).child(chart).child(convo))
 }
 
-/// `.on2`: a bot card in the org chart, centred on `x`.
-fn org_node(b: &Bot, (x, y): (f32, f32)) -> Div {
+/// `.on2.beat`: a sage ring and soft glow while a node wakes or receives.
+fn beat_glow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: ca(SAGE, 0.6).into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        },
+        BoxShadow {
+            color: ca(SAGE, 0.25).into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(34.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
+}
+
+/// `.on2`: a bot card in the org chart, centred on `x`; `beat` and `work`
+/// are the script's highlights.
+fn org_node(b: &Bot, (x, y): (f32, f32), beat: bool, work: bool) -> Div {
     div()
         .absolute()
         .left(px(x - NODE_W / 2.))
@@ -731,8 +953,9 @@ fn org_node(b: &Bot, (x, y): (f32, f32)) -> Div {
         .px(px(13.))
         .rounded(px(13.))
         .border_1()
-        .border_color(c(LINE2))
+        .border_color(c(if work { SAGE } else { LINE2 }))
         .bg(ca(0x1A1A18, 0.92))
+        .when(beat, |d| d.shadow(beat_glow()))
         .when(!b.on, |d| d.opacity(0.5))
         .flex()
         .flex_col()
@@ -890,6 +1113,34 @@ mod tests {
             started_at: None,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn the_script_sends_dots_along_the_edges() {
+        // Platform: step 0 wakes the lead, step 1 hands work to flaky-bot.
+        assert_eq!(fx(0, 0.1), Fx::Beat("platform-lead"));
+        match fx(0, STEP + 0.45) {
+            Fx::Travel { from, to, k } => {
+                assert_eq!((from, to), ("platform-lead", "flaky-bot"));
+                assert!((k - 0.5).abs() < 0.01);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(fx(0, STEP + TRAVEL + 0.1), Fx::Beat("flaky-bot"));
+        assert_eq!(fx(0, 2. * STEP + 0.1), Fx::Work("flaky-bot"));
+        // The last step reports up to the owner, then the script loops.
+        match fx(0, 6. * STEP + 0.1) {
+            Fx::Travel { to, .. } => assert_eq!(to, "Mira"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(fx(0, 7. * STEP + 0.1), Fx::Beat("platform-lead"));
+        let st = State {
+            tab: 1,
+            ..State::default()
+        };
+        assert!(frame_interval(&st, false).is_some());
+        assert!(frame_interval(&st, true).is_none());
+        assert_eq!(edge_point((0., 0.), (10., 100.), 1.), (10., 100.));
     }
 
     #[test]

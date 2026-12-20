@@ -49,6 +49,13 @@ pub struct MainView {
     pub(crate) palette_sel: usize,
     /// When `G` was pressed, for `G <key>` shortcuts.
     g_at: Option<std::time::Instant>,
+    /// The pages' text boxes.
+    pub(crate) inputs: pages::Inputs,
+    /// The animation timer is running (see `ensure_ticker`).
+    ticking: bool,
+    /// Bumped on every page change so a sleeping timer from the last page
+    /// ends instead of delaying the new page's first frame.
+    tick_gen: u64,
 }
 
 impl MainView {
@@ -94,6 +101,7 @@ impl MainView {
         window.focus(&focus, cx);
 
         let model = backend.snapshot();
+        let inputs = pages::Inputs::new(model.demo, window, cx);
         let feed_scroll = ScrollHandle::new();
         feed_scroll.scroll_to_bottom();
 
@@ -135,7 +143,58 @@ impl MainView {
             palette_input,
             palette_sel: 0,
             g_at: None,
+            inputs,
+            ticking: false,
+            tick_gen: 0,
         }
+    }
+
+    /// An overlay (help, palette) covers the page.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.overlay != Overlay::None
+    }
+
+    /// Run the animation timer while the visible page wants frames
+    /// (`pages::frame_interval`). The loop ends itself as soon as the page
+    /// is hidden, an overlay opens, or "Reduce motion" turns it off, and
+    /// starts again from `render` when a page needs it.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticking || pages::frame_interval(self).is_none() {
+            return;
+        }
+        self.ticking = true;
+        let generation = self.tick_gen;
+        cx.spawn(async move |this, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                let wait = this.update(cx, |this, _| {
+                    if this.tick_gen != generation {
+                        return None;
+                    }
+                    let d = pages::frame_interval(this);
+                    if d.is_none() {
+                        this.ticking = false;
+                    }
+                    d
+                });
+                let Ok(Some(d)) = wait else { break };
+                cx.background_executor().timer(d).await;
+                let alive = this.update(cx, |this, cx| {
+                    let now = std::time::Instant::now();
+                    // Cap a step so a stalled window doesn't jump ahead.
+                    let dt = (now - last).as_secs_f32().min(2.);
+                    last = now;
+                    if this.tick_gen == generation {
+                        pages::tick(this, dt);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Palette items matching what is typed.
@@ -230,6 +289,10 @@ impl MainView {
         if key == "escape" {
             if self.overlay != Overlay::None {
                 self.close_overlay(window, cx);
+            } else if self.pages.menu.take().is_some()
+                || (self.page == Page::Review && pages::review::escape(self))
+            {
+                cx.notify();
             } else if self.page == Page::Settings {
                 self.go(self.last_agent_view, cx);
             } else {
@@ -250,6 +313,10 @@ impl MainView {
         }
         // Single-key shortcuts only when no text box has focus.
         if !self.focus.is_focused(window) || ks.modifiers.platform || ks.modifiers.control {
+            return;
+        }
+        if self.page == Page::Review && pages::review::on_key(self, key, cx) {
+            cx.stop_propagation();
             return;
         }
         let ch = ks.key_char.as_deref().unwrap_or(key);
@@ -285,6 +352,11 @@ impl MainView {
         if page.is_agent_view() {
             self.last_agent_view = page;
         }
+        self.pages.menu = None;
+        if page != self.page {
+            self.tick_gen += 1;
+            self.ticking = false;
+        }
         self.page = page;
         cx.notify();
     }
@@ -310,6 +382,7 @@ fn feed_len(m: &Model) -> usize {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_ticker(cx);
         let overlay = match self.overlay {
             Overlay::None => None,
             Overlay::Help => Some(overlay::help(window.viewport_size(), cx)),

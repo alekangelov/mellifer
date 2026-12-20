@@ -10,8 +10,8 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, point, prelude::FluentBuilder, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px,
 };
 use mellifer_protocol::StatusResult;
 use mellifer_ui::{
@@ -48,6 +48,48 @@ pub struct State {
     flips: HashSet<&'static str>,
     /// "View policy.yaml" is open.
     yaml: bool,
+    /// General › Open on launch, an index into `LAUNCH`.
+    launch: usize,
+}
+
+const LAUNCH: [&str; 4] = [
+    "Next session that needs you",
+    "Last session",
+    "Goals",
+    "Project board",
+];
+
+/// Words from each section's rows, so the nav search finds a section by
+/// what's in it as well as by its name.
+fn keywords(sec: Sec) -> &'static str {
+    match sec {
+        Sec::General => {
+            "workspace name theme dark light system open on launch show agent thinking reduce motion animation"
+        }
+        Sec::Agents => {
+            "default agent model effort budget per session stop loops checkpoint every tool call swarm size provider keys claude codex gemini opencode crews"
+        }
+        Sec::Policies => "policy policies rules policy.yaml approve secrets paths",
+        Sec::Notif => {
+            "notifications desktop phone slack email wait before notifying quiet hours morning digest when an agent finishes"
+        }
+        Sec::Boxes => {
+            "boxes max agents at once pause idle agents warm environment snapshots worker runs"
+        }
+        Sec::Integ => "integrations github linear slack sentry",
+        Sec::Cli => {
+            "cli command line agents can use the cli workers schedule automations computer use crew plugin"
+        }
+        Sec::Team => "team billing members seats invite single sign-on sso audit log",
+        Sec::Plugins => "plugins themes panels editors languages",
+        Sec::Keys => "keyboard shortcuts keys",
+        Sec::Start => "getting started",
+    }
+}
+
+/// Does section `sec` match the nav search `q` (lower case, trimmed)?
+fn matches(sec: Sec, q: &str) -> bool {
+    q.is_empty() || label(sec).to_lowercase().contains(q) || keywords(sec).contains(q)
 }
 
 /// The prototype's `SET`, `RULES` and `AUTO` defaults.
@@ -61,6 +103,11 @@ fn default_on(k: &str) -> bool {
 impl State {
     fn on(&self, k: &'static str) -> bool {
         default_on(k) != self.flips.contains(k)
+    }
+
+    /// General › Reduce motion: pages stop animating.
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.on("rm")
     }
 }
 
@@ -91,43 +138,24 @@ fn label(sec: Sec) -> &'static str {
 /// margin the Back row starts about 44px down.
 const TRAFFIC_LIGHTS_H: f32 = 35.;
 
-/// `.spin` frozen at `frac` of a turn: a dim ring with a sage quarter.
-fn progress_ring(frac: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window: &mut Window, _| {
-            let o = bounds.origin;
-            let r = 6.;
-            let (cx, cy) = (7., 7.);
-            let at = |deg: f32| {
-                let t = (deg - 90.).to_radians();
-                point(o.x + px(cx + r * t.cos()), o.y + px(cy + r * t.sin()))
-            };
-            let mut ring = PathBuilder::stroke(px(2.));
-            ring.move_to(at(0.));
-            ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(180.));
-            ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(360.));
-            if let Ok(path) = ring.build() {
-                window.paint_path(path, c(0x2E3B31));
-            }
-            let rot = frac * 360.;
-            let mut arc = PathBuilder::stroke(px(2.));
-            arc.move_to(at(rot - 45.));
-            arc.arc_to(point(px(r), px(r)), px(0.), false, true, at(rot + 45.));
-            if let Ok(path) = arc.build() {
-                window.paint_path(path, c(SAGE));
-            }
-        },
-    )
-    .size(px(14.))
-    .flex_none()
-}
-
 // ------------------------------------------------------------ page
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let st = &v.pages.settings;
-    let sec = st.sec;
+    let q = v.inputs.search.read(cx).value().trim().to_lowercase();
+    let hits: Vec<Sec> = NAV
+        .iter()
+        .map(|n| n.0)
+        .chain([Sec::Start])
+        .filter(|s| matches(*s, &q))
+        .collect();
+    // Searching shows the first matching section when the open one doesn't
+    // match.
+    let sec = if hits.contains(&st.sec) {
+        st.sec
+    } else {
+        hits.first().copied().unwrap_or(st.sec)
+    };
     let (done, total) = getting_started(v)
         .iter()
         .fold((0, 0), |(d, t), x| (d + usize::from(x.1), t + 1));
@@ -167,21 +195,16 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 ),
         )
         .child(
-            div()
+            super::text_box(&v.inputs.search)
                 .h(px(38.))
                 .flex_none()
-                .mb(px(6.))
-                .px(px(12.))
-                .rounded(px(9.))
-                .bg(c(SEG))
-                .border_1()
-                .border_color(c(LINE2))
-                .flex()
-                .items_center()
-                .child(text("Search settings", 14., DIM)),
+                .mb(px(6.)),
         );
     let mut group = "";
     for (ix, (s, l, g, ic)) in NAV.iter().enumerate() {
+        if !hits.contains(s) {
+            continue;
+        }
         if *g != group {
             group = g;
             nav = nav.child(
@@ -198,19 +221,28 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .child(nav_label(l, sec == *s)),
         );
     }
-    nav = nav.child(
-        div()
-            .mt_auto()
-            .border_t_1()
-            .border_color(c(LINE))
-            .pt(px(10.))
-            .child(
-                nav_button(("set-sec", 99), Sec::Start, sec == Sec::Start, cx)
-                    .child(progress_ring(done as f32 / total.max(1) as f32))
-                    .child(nav_label("Getting started", sec == Sec::Start))
-                    .child(text(format!("{done}/{total}"), 12.5, DIM).font_family(mono())),
-            ),
-    );
+    if hits.is_empty() {
+        nav = nav.child(
+            text("No settings match.", 13.5, DIM)
+                .px(px(12.))
+                .pt(px(10.)),
+        );
+    }
+    nav = nav.when(hits.contains(&Sec::Start), |nav| {
+        nav.child(
+            div()
+                .mt_auto()
+                .border_t_1()
+                .border_color(c(LINE))
+                .pt(px(10.))
+                .child(
+                    nav_button(("set-sec", 99), Sec::Start, sec == Sec::Start, cx)
+                        .child(super::spin(14., done as f32 / total.max(1) as f32))
+                        .child(nav_label("Getting started", sec == Sec::Start))
+                        .child(text(format!("{done}/{total}"), 12.5, DIM).font_family(mono())),
+                ),
+        )
+    });
 
     // ---- content
     let topbar = div()
@@ -295,8 +327,12 @@ fn nav_button(
         .cursor_pointer()
         .when(on, |d| d.bg(c(HI)))
         .when(!on, |d| d.hover(|h| h.bg(c(RAI))))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.pages.settings.sec = s;
+            // Picking a section ends the search, as in the prototype.
+            this.inputs
+                .search
+                .update(cx, |i, cx| i.set_value("", window, cx));
             cx.notify();
         }))
 }
@@ -596,7 +632,12 @@ fn general(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 } else {
                     "Shown in the sidebar."
                 }),
-                field(name, 240., false),
+                // Live, the name is this Mac's; there's nothing to rename.
+                if v.model.demo {
+                    super::text_box(&v.inputs.name).w(px(240.)).flex_none()
+                } else {
+                    field(name, 240., false)
+                },
             ),
             srow(
                 "Theme",
@@ -613,7 +654,15 @@ fn general(v: &MainView, cx: &mut Context<MainView>) -> Div {
             srow(
                 "Open on launch",
                 None,
-                select_box("Next session that needs you", 218.),
+                super::dropdown(
+                    "set-launch",
+                    &LAUNCH,
+                    st.launch,
+                    (218., 36.),
+                    v,
+                    cx,
+                    std::rc::Rc::new(|this: &mut MainView, i| this.pages.settings.launch = i),
+                ),
             ),
             srow(
                 "Show agent thinking",
@@ -968,7 +1017,7 @@ fn agents_live(v: &MainView) -> Div {
         .flex_col()
         .child(h2("Agents & models"))
         .child(lead2(
-            "Mellifer runs your installed claude, unmodified, with your own sign-in. Each crew can pick a model.",
+            "Mellifer runs your installed claude and codex, unmodified, with your own sign-ins. Each crew picks its agent and model.",
         ))
         .child(scard(vec![
             agc(
@@ -984,8 +1033,8 @@ fn agents_live(v: &MainView) -> Div {
                 "codex",
                 Some("OpenAI"),
                 None,
-                "Not supported in this build yet.",
-                pill_tone("Coming", Tone::Mute),
+                "Your own codex binary runs a crew's workers: mellifer crew set <crew> --agent codex. The lead still plans on claude. You sign in inside codex.",
+                pill_tone("Workers", Tone::Sage),
             ),
         ]))
         .child(h3("Crews"))
@@ -1892,6 +1941,16 @@ fn start(v: &MainView) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_finds_sections_by_name_and_contents() {
+        assert!(matches(Sec::General, ""));
+        assert!(matches(Sec::General, "reduce motion"));
+        assert!(matches(Sec::Notif, "quiet"));
+        assert!(matches(Sec::Keys, "keyboard"));
+        assert!(!matches(Sec::Keys, "quiet"));
+        assert!(NAV.iter().all(|n| !matches(n.0, "zzz")));
+    }
 
     #[test]
     fn toggles_flip_from_their_defaults() {

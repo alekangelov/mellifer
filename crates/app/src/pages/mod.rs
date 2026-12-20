@@ -12,12 +12,17 @@
 //! it shows what `v.model.status` (the daemon's `status`) has, or an honest
 //! empty state for things Mellifer doesn't do yet.
 
+use std::rc::Rc;
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnchoredPositionMode, AnyElement, AppContext, BoxShadow, ClickEvent, Context, Div, Entity,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred,
+    div, hsla, point, prelude::FluentBuilder, px,
 };
-use mellifer_ui::{c, color::*, icon, text};
+use gpui_component::input::{Input, InputEvent, InputState};
+use mellifer_ui::{SANS, c, color::*, icon, text};
 
 use crate::view::MainView;
 
@@ -140,6 +145,56 @@ pub struct States {
     pub access: access::State,
     pub audit: audit::State,
     pub settings: settings::State,
+    /// The dropdown whose menu is open, by its element id.
+    pub menu: Option<SharedString>,
+}
+
+/// The pages' text boxes. `InputState` needs a window, so these are made in
+/// `MainView::new` rather than in the `Default` page states.
+pub struct Inputs {
+    /// Settings › General › Workspace name (demo).
+    pub name: Entity<InputState>,
+    /// Settings nav search; filters the sections.
+    pub search: Entity<InputState>,
+    /// Team › People invite box (demo).
+    pub invite: Entity<InputState>,
+    /// Team › Bot orgs crew message boxes, one per demo crew.
+    pub crew: [Entity<InputState>; 3],
+}
+
+impl Inputs {
+    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<MainView>) -> Self {
+        let name = if demo { "Acme Labs" } else { "Mellifer" };
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let invite = cx.new(|cx| InputState::new(window, cx).placeholder("name@acme.dev"));
+        let crew = ["Platform", "Web", "ML"].map(|t| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(format!("Message the {t} crew")))
+        });
+        cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Change = ev {
+                cx.notify();
+            }
+        })
+        .detach();
+        // Inviting and messaging a crew need a backend this build doesn't
+        // have, so in the demo Enter just clears the box.
+        for i in std::iter::once(&invite).chain(crew.iter()) {
+            cx.subscribe_in(i, window, |_, state, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    state.update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        Inputs {
+            name,
+            search,
+            invite,
+            crew,
+        }
+    }
 }
 
 /// Draw `page` (anything but Session) into the main card.
@@ -159,6 +214,218 @@ pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElemen
         Page::Audit => audit::render(v, cx),
         Page::Settings => settings::render(v, cx),
     }
+}
+
+// ------------------------------------------------------------ animation
+
+/// How long until the visible page wants its next frame, or None when
+/// nothing on it moves. `MainView` runs one timer while this is Some, so a
+/// page that is hidden (or has "Reduce motion" on) costs nothing.
+pub fn frame_interval(v: &MainView) -> Option<Duration> {
+    if !v.model.demo || v.overlay_open() {
+        return None;
+    }
+    let rm = v.pages.settings.reduce_motion();
+    match v.page {
+        Page::Swarm => swarm::frame_interval(&v.pages.swarm, rm),
+        Page::Review => review::frame_interval(&v.pages.review),
+        Page::Access => access::frame_interval(&v.pages.access, rm),
+        Page::Team => team::frame_interval(&v.pages.team, rm),
+        _ => None,
+    }
+}
+
+/// Advance the visible page's animation by `dt` seconds.
+pub fn tick(v: &mut MainView, dt: f32) {
+    let rm = v.pages.settings.reduce_motion();
+    match v.page {
+        Page::Swarm => swarm::tick(&mut v.pages.swarm, dt),
+        Page::Review => review::tick(&mut v.pages.review, dt),
+        Page::Access => access::tick(&mut v.pages.access, dt, rm),
+        Page::Team => team::tick(&mut v.pages.team, dt),
+        _ => {}
+    }
+}
+
+/// One frame at about 30 fps.
+pub const FRAME: Duration = Duration::from_millis(33);
+
+/// CSS `ease-in-out` (quadratic), as the prototype's `travel()` uses.
+pub fn ease_in_out(k: f32) -> f32 {
+    let k = k.clamp(0., 1.);
+    if k < 0.5 {
+        2. * k * k
+    } else {
+        1. - (-2. * k + 2.).powi(2) / 2.
+    }
+}
+
+/// `var(--out)`: a fast start that settles (cubic ease-out).
+pub fn ease_out(k: f32) -> f32 {
+    1. - (1. - k.clamp(0., 1.)).powi(3)
+}
+
+/// `.spin`: a dim ring with a sage quarter, turned `frac` of a full turn.
+pub fn spin(size: f32, frac: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window: &mut Window, _| {
+            let o = bounds.origin;
+            let r = size / 2. - 1.;
+            let (cx, cy) = (size / 2., size / 2.);
+            let at = |deg: f32| {
+                let t = (deg - 90.).to_radians();
+                point(o.x + px(cx + r * t.cos()), o.y + px(cy + r * t.sin()))
+            };
+            let mut ring = PathBuilder::stroke(px(2.));
+            ring.move_to(at(0.));
+            ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(180.));
+            ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(360.));
+            if let Ok(path) = ring.build() {
+                window.paint_path(path, c(0x2E3B31));
+            }
+            let rot = frac * 360.;
+            let mut arc = PathBuilder::stroke(px(2.));
+            arc.move_to(at(rot - 45.));
+            arc.arc_to(point(px(r), px(r)), px(0.), false, true, at(rot + 45.));
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, c(SAGE));
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+}
+
+// ------------------------------------------------------------ form controls
+
+/// `input.fi`: a 36px text box around a gpui-component `Input`.
+pub fn text_box(state: &Entity<InputState>) -> Div {
+    div()
+        .h(px(36.))
+        .px(px(12.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(c(LINE2))
+        .bg(c(SEG))
+        .flex()
+        .items_center()
+        .child(
+            Input::new(state)
+                .appearance(false)
+                .p_0()
+                .h(px(21.))
+                .text_size(px(14.))
+                .font_family(SANS),
+        )
+}
+
+/// What a dropdown does when an option is picked.
+pub type Pick = Rc<dyn Fn(&mut MainView, usize)>;
+
+/// A `<select>` that opens a small menu of `options` under it. `on` is the
+/// chosen option; picking one calls `pick` and closes the menu. The menu is
+/// deferred so it paints above the page and isn't clipped by scroll areas,
+/// and a window-wide catcher under it closes it on any outside click.
+pub fn dropdown(
+    id: impl Into<SharedString>,
+    options: &'static [&'static str],
+    on: usize,
+    (w, h): (f32, f32),
+    v: &MainView,
+    cx: &mut Context<MainView>,
+    pick: Pick,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let open = v.pages.menu.as_ref() == Some(&id);
+    let toggle_id = id.clone();
+    let mut wrap = div()
+        .id(id.clone())
+        .flex_none()
+        .flex()
+        .flex_col()
+        .cursor_pointer()
+        .child(select_box(options.get(on).copied().unwrap_or(""), w).h(px(h)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let m = &mut this.pages.menu;
+            *m = if m.as_ref() == Some(&toggle_id) {
+                None
+            } else {
+                Some(toggle_id.clone())
+            };
+            cx.notify();
+        }));
+    if open {
+        let catcher = div()
+            .id("menu-catch")
+            .size(px(8000.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pages.menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        let mut list = div()
+            .id("menu-list")
+            .mt(px(h + 4.))
+            .w(px(w))
+            .p(px(4.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(c(LINE2))
+            .bg(c(RAI))
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.45),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .occlude()
+            .flex()
+            .flex_col();
+        for (ix, label) in options.iter().enumerate() {
+            let pick = pick.clone();
+            let sel = ix == on;
+            list = list.child(
+                div()
+                    .id(("menu-opt", ix))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(sel, |d| d.bg(c(HI)))
+                    .when(!sel, |d| d.hover(|s| s.bg(c(HOVER))))
+                    .child(text(*label, 14., INK).whitespace_nowrap())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        pick(this, ix);
+                        this.pages.menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            );
+        }
+        wrap = wrap
+            .child(
+                deferred(
+                    anchored()
+                        .position_mode(AnchoredPositionMode::Window)
+                        .position(point(px(0.), px(0.)))
+                        .child(catcher),
+                )
+                .with_priority(1),
+            )
+            .child(
+                deferred(anchored().snap_to_window_with_margin(px(8.)).child(list))
+                    .with_priority(2),
+            );
+    }
+    wrap
 }
 
 /// The view bar's left text for an agent view (`.vbar #vctx`).

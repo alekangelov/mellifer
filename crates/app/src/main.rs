@@ -122,6 +122,8 @@ fn main() {
     };
     let start_page = arg("--page").and_then(|p| pages::Page::from_name(&p));
     let start_overlay = arg("--overlay");
+    // For screen checks: wind the page's animation clock forward.
+    let start_at: f32 = arg("--at").and_then(|t| t.parse().ok()).unwrap_or(0.);
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -159,6 +161,10 @@ fn main() {
                         let mut v = view::MainView::new(backend, window, cx);
                         if let Some(p) = start_page {
                             v.go(p, cx);
+                        }
+                        let step = pages::FRAME.as_secs_f32();
+                        for _ in 0..(start_at / step) as u32 {
+                            pages::tick(&mut v, step);
                         }
                         if let Some(o) = start_overlay.as_deref() {
                             v.open_overlay(o, window, cx);
