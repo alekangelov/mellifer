@@ -623,8 +623,9 @@ async fn open_pr(
     gh.out
         .lines()
         .rev()
-        .find(|l| l.trim_start().starts_with("http"))
-        .map(|l| l.trim().to_string())
+        .map(str::trim)
+        .find(|l| l.starts_with("https://") && l.chars().all(|c| c.is_ascii_graphic()))
+        .map(str::to_string)
         .ok_or_else(|| format!("gh printed no PR URL: {}", tail(&gh.out, 3)))
 }
 

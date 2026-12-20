@@ -3296,6 +3296,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "jiff 0.2.46",
  "mellifer-core",
  "mellifer-protocol",
  "mellifer-ui",

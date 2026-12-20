@@ -423,6 +423,9 @@ pub fn build_model(
         .unwrap_or_default();
 
     Model {
+        demo: false,
+        live: Some(std::sync::Arc::new(st.clone())),
+        checkins: checkins.to_vec(),
         org: "Mellifer".into(),
         need_count: st.needs_you as usize,
         review_badge: None,

@@ -3,6 +3,8 @@
 
 mod live;
 mod model;
+mod overlay;
+mod pages;
 mod view;
 
 use std::borrow::Cow;
@@ -10,7 +12,7 @@ use std::borrow::Cow;
 use gpui::prelude::*;
 use gpui::{
     App, AppContext, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    WindowOptions, point, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 use mellifer_ui::{SANS, color, hsla};
@@ -29,10 +31,12 @@ const ICONS: &[(&str, &[u8])] = embedded!(
     "arrow-up",
     "attach",
     "audit",
+    "bell",
     "bot",
     "boxes",
     "branch",
     "check",
+    "check-done",
     "checklist",
     "chevron-down",
     "chevron-right",
@@ -41,24 +45,34 @@ const ICONS: &[(&str, &[u8])] = embedded!(
     "diff",
     "file",
     "filter",
-    "folder-ft",
     "folder",
+    "folder-ft",
+    "github",
     "ignored",
+    "import",
     "inbox",
     "info",
+    "integrations",
     "keyboard",
+    "layers",
+    "linear",
     "mic",
     "phone",
     "plug",
     "plus",
+    "puzzle",
     "review",
     "search",
+    "server",
     "sessions",
     "settings",
+    "shield",
     "ship",
+    "slack",
     "split",
     "swarm",
     "team",
+    "terminal",
     "usage",
 );
 const LOGO: &[u8] = include_bytes!("../assets/logo.svg");
@@ -97,7 +111,17 @@ fn theme(cx: &mut App) {
 }
 
 fn main() {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    // `--page <name>` and `--overlay help|palette` open the app on a given
+    // view, for screenshots and for jumping straight to a page.
+    let arg = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let start_page = arg("--page").and_then(|p| pages::Page::from_name(&p));
+    let start_overlay = arg("--overlay");
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -115,10 +139,12 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // No native title bar: the app draws to the top edge and
+                    // the traffic lights sit at the top of the icon rail.
                     titlebar: Some(TitlebarOptions {
                         title: Some("Mellifer".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(9.), px(12.))),
                     }),
                     window_min_size: Some(size(px(1100.), px(640.))),
                     ..Default::default()
@@ -129,7 +155,16 @@ fn main() {
                     } else {
                         live::Backend::live()
                     };
-                    let view = cx.new(|cx| view::MainView::new(backend, window, cx));
+                    let view = cx.new(|cx| {
+                        let mut v = view::MainView::new(backend, window, cx);
+                        if let Some(p) = start_page {
+                            v.go(p, cx);
+                        }
+                        if let Some(o) = start_overlay.as_deref() {
+                            v.open_overlay(o, window, cx);
+                        }
+                        v
+                    });
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

@@ -13,11 +13,12 @@ use mellifer_ui::{
 
 use crate::live::{Backend, Command};
 use crate::model::{Decision, FeedItem, FileKind, FileRow, Model, SessionView, prose_words};
+use crate::overlay::{self, Action, Item, Overlay};
+use crate::pages::{self, Page, States, drag_space};
 
-const RAIL_ICONS: [&str; 9] = [
-    "sessions", "inbox", "review", "ship", "boxes", "team", "usage", "access", "audit",
-];
 const RAIL_BOTTOM: [&str; 3] = ["phone", "keyboard", "settings"];
+/// Top padding of the rail, under the window's traffic lights.
+pub const TRAFFIC_LIGHTS_H: f32 = 28.;
 const IRAIL: [(&str, Option<usize>); 6] = [
     ("branch", None),
     ("folder-ft", None),
@@ -26,18 +27,28 @@ const IRAIL: [(&str, Option<usize>); 6] = [
     ("plug", Some(1)),
     ("info", None),
 ];
-const VIEWS: [&str; 4] = ["Session", "Project", "Goal", "Swarm"];
 const TABS: [&str; 4] = ["Conversation", "Terminal", "Browser", "History"];
 
 pub struct MainView {
-    model: Model,
-    backend: Backend,
+    pub(crate) model: Model,
+    pub(crate) backend: Backend,
     input: Entity<InputState>,
     feed_scroll: ScrollHandle,
-    rail: usize,
     irail: usize,
-    view: usize,
     tab: usize,
+    /// The view in the main card.
+    pub(crate) page: Page,
+    /// The agent view to return to from the sessions rail icon.
+    pub(crate) last_agent_view: Page,
+    /// Per-page UI state.
+    pub(crate) pages: States,
+    /// Keyboard focus when no text box has it.
+    focus: gpui::FocusHandle,
+    overlay: Overlay,
+    pub(crate) palette_input: Entity<InputState>,
+    pub(crate) palette_sel: usize,
+    /// When `G` was pressed, for `G <key>` shortcuts.
+    g_at: Option<std::time::Instant>,
 }
 
 impl MainView {
@@ -58,6 +69,29 @@ impl MainView {
             },
         )
         .detach();
+
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Go to, open a session, or run an action")
+        });
+        cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.palette_sel = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(it) = this.palette_items(cx).get(this.palette_sel).cloned() {
+                        this.run_action(it.action, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
 
         let model = backend.snapshot();
         let feed_scroll = ScrollHandle::new();
@@ -91,18 +125,175 @@ impl MainView {
             backend,
             input,
             feed_scroll,
-            rail: 0,
             irail: 1,
-            view: 0,
             tab: 0,
+            page: Page::Session,
+            last_agent_view: Page::Session,
+            pages: States::default(),
+            focus,
+            overlay: Overlay::None,
+            palette_input,
+            palette_sel: 0,
+            g_at: None,
         }
+    }
+
+    /// Palette items matching what is typed.
+    pub(crate) fn palette_items(&self, cx: &gpui::App) -> Vec<Item> {
+        let q = self.palette_input.read(cx).value().to_string();
+        overlay::filter(overlay::items(&self.model), &q)
+    }
+
+    pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Open "help" or "palette" (from `--overlay`).
+    pub(crate) fn open_overlay(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match name {
+            "help" => {
+                self.overlay = Overlay::Help;
+                cx.notify();
+            }
+            "palette" => self.open_palette(window, cx),
+            _ => {}
+        }
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::Palette;
+        self.palette_sel = 0;
+        self.palette_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
+        match a {
+            Action::Go(p) => self.go(p, cx),
+            Action::Select(key) => {
+                self.go(Page::Session, cx);
+                self.select(key, cx);
+            }
+            Action::Compose { crew, text } => {
+                self.go(Page::Session, cx);
+                self.select(crew, cx);
+                self.input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.focus(window, cx);
+                });
+            }
+            Action::NextNeed => self.next_need(cx),
+        }
+    }
+
+    /// Open the next session that needs you, after the current one.
+    fn next_need(&mut self, cx: &mut Context<Self>) {
+        let need: Vec<String> = self
+            .model
+            .boxes
+            .iter()
+            .flat_map(|b| &b.projects)
+            .flat_map(|p| &p.sessions)
+            .filter(|s| matches!(s.dot, mellifer_ui::Dot::Needs | mellifer_ui::Dot::Red))
+            .map(|s| s.key.clone())
+            .collect();
+        if need.is_empty() {
+            return;
+        }
+        let cur = self.model.selected.as_deref();
+        let next = match need.iter().position(|k| Some(k.as_str()) == cur) {
+            Some(i) => need[(i + 1) % need.len()].clone(),
+            None => need[0].clone(),
+        };
+        self.go(Page::Session, cx);
+        self.select(next, cx);
+    }
+
+    fn on_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        if ks.modifiers.platform && key == "k" {
+            if self.overlay == Overlay::Palette {
+                self.close_overlay(window, cx);
+            } else {
+                self.open_palette(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" {
+            if self.overlay != Overlay::None {
+                self.close_overlay(window, cx);
+            } else if self.page == Page::Settings {
+                self.go(self.last_agent_view, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
+            return;
+        }
+        if self.overlay == Overlay::Palette {
+            let n = self.palette_items(cx).len();
+            match key {
+                "down" if n > 0 => self.palette_sel = (self.palette_sel + 1) % n,
+                "up" if n > 0 => self.palette_sel = (self.palette_sel + n - 1) % n,
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // Single-key shortcuts only when no text box has focus.
+        if !self.focus.is_focused(window) || ks.modifiers.platform || ks.modifiers.control {
+            return;
+        }
+        let ch = ks.key_char.as_deref().unwrap_or(key);
+        if let Some(t) = self.g_at.take()
+            && t.elapsed() < std::time::Duration::from_millis(900)
+            && let Some(p) = Page::from_go_key(ch)
+        {
+            self.go(p, cx);
+            return;
+        }
+        match ch {
+            "g" => self.g_at = Some(std::time::Instant::now()),
+            "?" => {
+                self.overlay = if self.overlay == Overlay::Help {
+                    Overlay::None
+                } else {
+                    Overlay::Help
+                };
+                cx.notify();
+            }
+            "n" => self.next_need(cx),
+            "v" if self.page.is_agent_view() => {
+                let views = Page::AGENT_VIEWS;
+                let i = views.iter().position(|(_, p)| *p == self.page).unwrap_or(0);
+                self.go(views[(i + 1) % views.len()].1, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Switch the main card to `page`.
+    pub(crate) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page.is_agent_view() {
+            self.last_agent_view = page;
+        }
+        self.page = page;
+        cx.notify();
     }
 
     fn feed_len(&self) -> usize {
         feed_len(&self.model)
     }
 
-    fn select(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, key: String, cx: &mut Context<Self>) {
         self.model.selected = Some(key.clone());
         self.backend.send(Command::Select(key));
         if let Some(m) = self.backend.poll() {
@@ -119,7 +310,15 @@ fn feed_len(m: &Model) -> usize {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = match self.overlay {
+            Overlay::None => None,
+            Overlay::Help => Some(overlay::help(window.viewport_size(), cx)),
+            Overlay::Palette => Some(overlay::palette(self, window.viewport_size(), cx)),
+        };
         div()
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .size_full()
             .flex()
             .flex_col()
@@ -127,16 +326,31 @@ impl Render for MainView {
             .font_family(SANS)
             .text_size(px(14.))
             .text_color(c(INK))
-            .child(
+            .child(if self.page == Page::Settings {
+                div().flex().flex_1().min_h_0().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .m(px(8.))
+                        .flex()
+                        .bg(c(PAN))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(c(LINE))
+                        .overflow_hidden()
+                        .child(pages::render(Page::Settings, self, cx)),
+                )
+            } else {
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .child(self.render_rail(cx))
                     .child(self.render_sidebar(cx))
-                    .child(self.render_main(window, cx)),
-            )
+                    .child(self.render_main(window, cx))
+            })
             .child(self.render_status())
+            .children(overlay)
     }
 }
 
@@ -195,42 +409,54 @@ impl MainView {
                     )
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.rail = ix;
-                    cx.notify();
+                    match ix {
+                        0 => this.go(this.last_agent_view, cx),
+                        i if i < Page::RAIL.len() => this.go(Page::RAIL[i].1, cx),
+                        // phone, keyboard, settings
+                        i if i == Page::RAIL.len() + 2 => this.go(Page::Settings, cx),
+                        _ => {}
+                    }
                 }))
         };
 
         let mut top = div().flex().flex_col().items_center().gap(px(6.));
-        for (ix, name) in RAIL_ICONS.iter().enumerate() {
+        for (ix, (name, page)) in Page::RAIL.iter().enumerate() {
             let badge = if *name == "review" {
                 self.model.review_badge
             } else {
                 None
             };
-            top = top.child(item(ix, name, self.rail == ix, badge, cx));
+            let active = if ix == 0 {
+                self.page.is_agent_view()
+            } else {
+                self.page == *page
+            };
+            top = top.child(item(ix, name, active, badge, cx));
         }
         let mut bottom = div().flex().flex_col().items_center().gap(px(6.));
         for (ix, name) in RAIL_BOTTOM.iter().enumerate() {
-            let ix = ix + RAIL_ICONS.len();
-            bottom = bottom.child(item(ix, name, self.rail == ix, None, cx));
+            let ix = ix + Page::RAIL.len();
+            bottom = bottom.child(item(ix, name, false, None, cx));
         }
         bottom = bottom.child(div().mt(px(6.)).child(avatar("A", 26., false)));
 
         div()
+            .relative()
             .w(px(60.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(14.))
+            // Room for the window's traffic lights (see main.rs).
+            .pt(px(TRAFFIC_LIGHTS_H))
             .pb(px(14.))
             .border_r_1()
             .border_color(c(LINE))
             .child(
                 div()
                     .size(px(40.))
-                    .mb(px(10.))
+                    .mb(px(4.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -239,6 +465,14 @@ impl MainView {
             .child(top)
             .child(div().flex_1())
             .child(bottom)
+            .child(
+                drag_space()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(60.))
+                    .h(px(TRAFFIC_LIGHTS_H)),
+            )
     }
 }
 
@@ -253,11 +487,8 @@ impl MainView {
             .items_center()
             .pl(px(8.))
             .pr(px(4.))
-            .child(
-                text(m.org.clone(), 15., INK)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex_1(),
-            )
+            .child(text(m.org.clone(), 15., INK).font_weight(FontWeight::SEMIBOLD))
+            .child(drag_space())
             .child(
                 div()
                     .size(px(30.))
@@ -403,8 +634,10 @@ impl MainView {
                             .child(dot(s.dot))
                             .child(
                                 mono_text(s.name.clone(), 13., if on { INK } else { INK2 })
-                                    .flex_none()
-                                    .whitespace_nowrap(),
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis(),
                             )
                             .when(s.chip, |d| {
                                 d.child(
@@ -425,8 +658,7 @@ impl MainView {
                             .child(
                                 text(s.state.clone(), 11.5, DIM)
                                     .ml_auto()
-                                    .min_w_0()
-                                    .overflow_hidden()
+                                    .flex_none()
                                     .whitespace_nowrap(),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -491,16 +723,30 @@ impl MainView {
             .border_1()
             .border_color(c(LINE))
             .overflow_hidden()
-            .child(self.render_vbar(&session, cx))
-            .child(self.render_top(&session, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_conversation(&session))
-                    .child(self.render_inspector(cx)),
-            )
+            .when(self.page.is_agent_view(), |d| {
+                d.child(self.render_vbar(&session, cx))
+            })
+            .map(|d| {
+                if self.page == Page::Session {
+                    d.child(self.render_top(&session, cx)).child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_conversation(&session))
+                            .child(self.render_inspector(cx)),
+                    )
+                } else {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(pages::render(self.page, self, cx)),
+                    )
+                }
+            })
     }
 
     fn render_vbar(&self, s: &SessionView, cx: &mut Context<Self>) -> impl IntoElement {
@@ -533,8 +779,9 @@ impl MainView {
             .bg(c(SEG))
             .border_1()
             .border_color(c(LINE2));
-        for (ix, label) in VIEWS.iter().enumerate() {
-            let on = self.view == ix;
+        for (ix, (label, page)) in Page::AGENT_VIEWS.iter().enumerate() {
+            let page = *page;
+            let on = self.page == page;
             seg = seg.child(
                 div()
                     .id(("view", ix))
@@ -550,8 +797,7 @@ impl MainView {
                             .font_weight(FontWeight::MEDIUM),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.view = ix;
-                        cx.notify();
+                        this.go(page, cx);
                     })),
             );
         }
@@ -566,18 +812,25 @@ impl MainView {
             .gap(px(8.))
             .border_b_1()
             .border_color(c(LINE))
-            .when(!s.title.is_empty(), |d| d.child(stab))
-            .child(
-                div()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(c(HI)))
-                    .child(icon("plus", 14., MUTE)),
-            )
-            .child(div().flex_1())
+            .when(self.page == Page::Session && !s.title.is_empty(), |d| {
+                d.child(stab)
+            })
+            .when(self.page == Page::Session, |d| {
+                d.child(
+                    div()
+                        .size(px(30.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(c(HI)))
+                        .child(icon("plus", 14., MUTE)),
+                )
+            })
+            .when(self.page != Page::Session, |d| {
+                d.child(mono_text(pages::crumb(self.page, self), 13., INK2).whitespace_nowrap())
+            })
+            .child(drag_space())
             .child(seg)
     }
 
@@ -670,12 +923,12 @@ impl MainView {
                     .whitespace_nowrap()
                     .text_ellipsis(),
             )
-            .child(
-                small_btn("open-pr", "arrow-up", "Open PR")
-                    .when_some(s.pr_url.clone(), |d, url| {
-                        d.on_click(move |_: &ClickEvent, _, cx: &mut App| cx.open_url(&url))
-                    }),
-            )
+            .child(small_btn("open-pr", "arrow-up", "Open PR").when_some(
+                s.pr_url.clone(),
+                |d, url| {
+                    d.on_click(move |_: &ClickEvent, _, cx: &mut App| pages::open_web_url(&url, cx))
+                },
+            ))
             .child(presence)
             .child(small_btn("split", "split", "Split"))
             .child(tabs)

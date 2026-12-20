@@ -245,3 +245,34 @@ verified and the mistakes to avoid. Re-check versions; they move.
   daemon's home and the repo's `.git/config` (extra paths go in as `-D DENYn=` params, never spliced
   into the profile text), and test output is redacted (GitHub/Anthropic/OpenAI/AWS/Slack/GitLab/npm
   token shapes, URL userinfo, private key blocks) before it reaches the PR body.
+
+## All prototype views (2026-12-20, gpui 0.3.0)
+- No native title bar: `TitlebarOptions { appears_transparent: true,
+  traffic_light_position: Some(point(px(9.), px(12.))) }`. The traffic lights
+  then sit on top of our own UI, so leave ~28px clear at the top-left of the
+  rail and of the settings nav. Dragging is not automatic: give empty header
+  strips `on_mouse_down` → `window.start_window_move()` and call
+  `window.titlebar_double_click()` when `click_count >= 2` (`pages::drag_space()`).
+  A drag strip must be the rail's last child, or it covers the logo.
+- An `absolute()` child of the root with `size_full()`, `inset_0()` or
+  `relative(1.)` gets zero size in this layout. Size overlays from
+  `window.viewport_size()` instead (overlay.rs `scrim`).
+- Rows inside a `max_h` scroll list shrink to nothing unless they are
+  `flex_none()`.
+- `window.focus(&handle, cx)` takes the context too in 0.3.
+- A truncating text next to a fixed label: the text gets
+  `min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()`, the label
+  `flex_none()`. Swap them and the label disappears first.
+- Screens are checked by launching `Mellifer.app --args --demo --page <name>`
+  (or `--overlay help|palette`): computer-use key presses are refused while the
+  user is in a full-screen Space, so don't rely on typing `g p` to get there.
+- Each page lives in `crates/app/src/pages/<page>.rs` with a `State` and a
+  `render(v, cx)`, demo data copied from the prototype and a live mapping from
+  `StatusResult`/check-ins. Live pages show only what the daemon knows; things
+  not in this build (rented boxes, teams, secrets broker) get an honest empty
+  state, never fake numbers.
+- Only open `https://` URLs with a plain host (`pages::is_web_url`) and accept a
+  PR URL from `gh` output only when it looks like one: both come from text an
+  agent could influence.
+- Audit "merges" are the daemon's closing check-in ("Goal #N is ready for
+  review" / "is merged on branch"), not every line that says "merging".

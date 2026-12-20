@@ -200,6 +200,33 @@ pub enum BtnKind {
     Default,
     Ghost,
     Hold,
+    /// `.btn.pri`: ink background, dark text.
+    Primary,
+}
+
+/// `.btn.sm`: 30px high, 13px text.
+pub fn button_sm(kind: BtnKind) -> Div {
+    button(kind).h(px(30.)).px(px(11.)).text_size(px(13.))
+}
+
+/// Colour of a `.pill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Sage,
+    Amb,
+    Red,
+    Mute,
+}
+
+/// `.pill.p-sage` / `.p-amb` / `.p-red` / `.p-mute`.
+pub fn pill_tone(label: impl Into<SharedString>, tone: Tone) -> Div {
+    let (fg, bg) = match tone {
+        Tone::Sage => (color::SAGE, color::SAGEB),
+        Tone::Amb => (color::AMB, color::AMBB),
+        Tone::Red => (color::RED, color::REDB),
+        Tone::Mute => (color::MUTE, color::RAI),
+    };
+    pill(label).text_color(c(fg)).bg(c(bg))
 }
 
 /// `.btn`: 36px, radius 9, 14px medium.
@@ -228,6 +255,10 @@ pub fn button(kind: BtnKind) -> Div {
             .bg(c(color::AMBB))
             .border_color(c(color::BORDER_HOLD))
             .text_color(c(color::INK)),
+        BtnKind::Primary => b
+            .bg(c(color::INK))
+            .border_color(c(color::INK))
+            .text_color(c(0x121211)),
     }
 }
 

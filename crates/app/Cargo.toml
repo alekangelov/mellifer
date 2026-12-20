@@ -19,6 +19,7 @@ anyhow = "1.0.105"
 gpui = "0.3"
 gpui-component = "1"
 gpui_platform = { version = "0.3", features = ["font-kit"] }
+jiff = "0.2"
 mellifer-core = { version = "0.1.0", path = "../core" }
 mellifer-protocol = { version = "0.1.0", path = "../protocol" }
 mellifer-ui = { version = "0.1.0", path = "../ui" }

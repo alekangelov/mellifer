@@ -16,6 +16,12 @@ pub struct Model {
     pub status: StatusBar,
     /// Set when the daemon could not be reached.
     pub offline: Option<String>,
+    /// Running with `--demo`: pages show the prototype's data.
+    pub demo: bool,
+    /// The daemon's latest `status`, for the pages that show live data.
+    pub live: Option<std::sync::Arc<mellifer_protocol::StatusResult>>,
+    /// Recent check-ins across all crews, newest last.
+    pub checkins: Vec<mellifer_core::CheckIn>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +167,9 @@ impl Model {
     pub fn demo() -> Model {
         let s = |x: &str| x.to_string();
         Model {
+            demo: true,
+            live: None,
+            checkins: Vec::new(),
             org: s("Acme Labs"),
             need_count: 4,
             review_badge: Some(6),
