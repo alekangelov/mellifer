@@ -430,3 +430,13 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   Bash may fail without it), codex's sandbox on Linux, whether `ps -o pgid=` exists on
   minimal images (pgid is then unknown and only the pid is signalled), and the forward
   keep-alive timing.
+- Real ssh end to end against a podman box (ubuntu 24.04 + sshd, 2026-12-20):
+  box add/check, workers in box mode, branches fetched back and merged,
+  proof run, `box forward`/`unforward`, pause sends SIGINT to the box
+  processes (no SIGTERM, nothing left running), resume on the same box.
+  Two bugs only real ssh showed: (1) ControlPath `<home>/ssh/%C` can pass the
+  104-byte unix socket limit with a long home, so long homes use
+  `/tmp/mellifer-ssh-<uid>-<n>`, the first one that is a real 0700 directory
+  owned by us; (2) two workers starting together raced `git init --bare` on
+  the box, so repo setup is serialized per box and repo in the daemon.
+- `box unforward` takes the LOCAL port.

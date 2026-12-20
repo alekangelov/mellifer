@@ -63,12 +63,46 @@ impl Out {
 }
 
 /// `~/.mellifer/ssh`, private to the user: the ControlMaster sockets.
+///
+/// A unix socket path must fit in 104 bytes, and ssh names the socket
+/// `<dir>/<40 hex chars>` plus a temporary `.XXXXXXXXXXXXXXXX` suffix while
+/// it starts the master. With a long home that doesn't fit, so the sockets
+/// go to `/tmp/mellifer-ssh-<uid>` instead, which must be a real directory
+/// owned by this user with mode 0700.
 pub fn control_dir(d: &Daemon) -> PathBuf {
     let dir = d.inner.cfg.home.join("ssh");
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    if fits_socket(&dir) && private_dir(&dir) {
+        return dir;
     }
-    dir
+    // Someone else may have made /tmp/mellifer-ssh-<uid> first (and could then
+    // swap our sockets), so take the first candidate that is really ours.
+    let uid = nix::unistd::getuid();
+    (0..16)
+        .map(|n| PathBuf::from(format!("/tmp/mellifer-ssh-{uid}-{n}")))
+        .find(|p| private_dir(p))
+        .unwrap_or(dir)
+}
+
+/// Whether ssh's control sockets fit under `dir` (see [`control_dir`]).
+pub fn fits_socket(dir: &Path) -> bool {
+    dir.as_os_str().len() + 1 + 40 + 17 < 104
+}
+
+/// Create `dir` with mode 0700 and say whether it is safe for our sockets: a
+/// real directory (not a symlink) owned by this user, with mode 0700.
+fn private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() || meta.uid() != nix::unistd::getuid().as_raw() {
+        return false;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
 }
 
 /// The options every ssh call gets.
@@ -389,6 +423,18 @@ fn fail_step(d: &Daemon, host: &BoxHost, what: &str, out: &Out) -> Error {
     Error::Invalid(format!("{what} on box {}: {}", host.name, out.why()))
 }
 
+/// The lock that serializes repo setup for one repo on one box.
+fn setup_lock(box_name: &str, repo: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut m = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    m.entry(format!("{box_name}\0{repo}")).or_default().clone()
+}
+
 /// Get a worker's worktree ready on its box: the crew's bare repo (made if
 /// missing), the worker branch at the Mac's `HEAD` (pushed if the box doesn't
 /// have it yet, e.g. not when resuming), and a worktree for it.
@@ -408,7 +454,11 @@ pub async fn prepare_worker(
     let wt_q = format!("\"$HOME\"/{}", shell_quote(&rel_wt));
     let ref_q = shell_quote(&format!("refs/heads/{branch}"));
 
-    // 1. The bare repo, and whether it has the branch already.
+    // 1. The bare repo, and whether it has the branch already. Two workers
+    // starting together would race `git init --bare` ("File exists"), so one
+    // setup per box and repo at a time.
+    let lock = setup_lock(&host.name, &rel_repo);
+    let _setup = lock.lock().await;
     let out = ssh_sh(
         d,
         &host,
@@ -692,4 +742,26 @@ pub async fn disconnect(d: &Daemon, host: &BoxHost) {
         let _ = ssh_ctl(d, host, "cancel", &["-L".into(), forward_spec(&f)]).await;
     }
     let _ = ssh_ctl(d, host, "exit", &[]).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_homes_get_a_short_private_socket_dir() {
+        assert!(fits_socket(Path::new("/Users/alek/.mellifer/ssh")));
+        assert!(!fits_socket(Path::new(
+            "/private/tmp/claude-501/s/164177521320/scratchpad/boxe2e/home/ssh"
+        )));
+        let t = tempfile::tempdir().unwrap();
+        let mine = t.path().join("a/b");
+        assert!(private_dir(&mine));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mine).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&mine, &link).unwrap();
+        assert!(!private_dir(&link), "a symlink is not ours");
+    }
 }
