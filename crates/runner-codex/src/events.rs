@@ -177,11 +177,14 @@ pub fn is_delta(method: &str) -> bool {
 
 /// What to answer a server→client request with, and whether it is a denial.
 pub fn answer_request(method: &str) -> (Result<Value, Value>, bool) {
-    if method.ends_with("/requestApproval") {
+    if method == "item/permissions/requestApproval" {
+        // Answered with the permissions granted, not a decision: grant none.
+        (Ok(serde_json::json!({"permissions": {}, "scope": "turn"})), true)
+    } else if method.ends_with("/requestApproval") {
         (Ok(serde_json::json!({"decision": "decline"})), true)
     } else if matches!(method, "execCommandApproval" | "applyPatchApproval") {
-        // Older protocol names; their decision enum says "denied".
-        (Ok(serde_json::json!({"decision": "denied"})), true)
+        // Older protocol names (ReviewDecision): "abort" is the plain no.
+        (Ok(serde_json::json!({"decision": "abort"})), true)
     } else {
         (
             Err(serde_json::json!({
@@ -266,7 +269,10 @@ mod tests {
         assert!(denied);
         assert_eq!(denial_name("item/fileChange/requestApproval"), "fileChange");
         let (r, denied) = answer_request("applyPatchApproval");
-        assert_eq!(r.unwrap()["decision"], "denied");
+        assert_eq!(r.unwrap()["decision"], "abort");
+        assert!(denied);
+        let (r, denied) = answer_request("item/permissions/requestApproval");
+        assert_eq!(r.unwrap()["permissions"], serde_json::json!({}));
         assert!(denied);
         let (r, denied) = answer_request("account/chatgptAuthTokens/refresh");
         assert!(r.is_err() && !denied);

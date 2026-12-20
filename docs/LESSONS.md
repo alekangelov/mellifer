@@ -314,3 +314,19 @@ verified and the mistakes to avoid. Re-check versions; they move.
   `git commit` work in a linked worktree (its `.git` admin dir is outside the cwd; if not, the
   daemon's commit fallback commits the work). First real check: generate the schema with the
   installed binary (`codex app-server generate-json-schema`) and diff it against `runner-codex/src`, then one recorded run.
+
+## Real Codex runs on this Mac (2026-12-20, codex-cli 0.179.0)
+- `codex app-server generate-json-schema --out DIR` gives the exact protocol of the
+  installed binary; check runner-codex against it after every codex upgrade.
+- Server→client requests in 0.179: `item/{commandExecution,fileChange,permissions}/requestApproval`,
+  `item/tool/requestUserInput`, `item/tool/call`, `mcpServer/elicitation/request`,
+  `account/chatgptAuthTokens/refresh`, `attestation/generate`, legacy
+  `execCommandApproval`/`applyPatchApproval`. We decline approvals
+  (`decline`; legacy `abort`; permissions → `{permissions:{}}` = grant none) and
+  answer everything else with a -32601 error. Never answer the token refresh.
+- `thread/resume` accepts `approvalPolicy`, `sandbox`, `cwd`, `developerInstructions`.
+- Goals #6 and #7 ran codex workers end to end: #7 edited stats.py and
+  test_stats.py. Codex cannot `git commit` in a linked worktree under
+  `workspace-write` (the common .git dir is outside the sandbox), so the
+  daemon's fallback commit (`worktree::commit_all`) is what lands the work.
+  Merge and proof then ran as for claude workers. Lead cost only; codex shows $0.
