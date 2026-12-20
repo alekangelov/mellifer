@@ -505,6 +505,37 @@ fn demo() -> Vec<Card> {
     cards
 }
 
+/// The ids of the goals with a live card, in card order.
+fn live_goal_ids(st: &StatusResult) -> Vec<i64> {
+    let mut v: Vec<(i64, i64)> = st
+        .crews
+        .iter()
+        .flat_map(|cv| cv.goals.iter().map(|gv| &gv.goal))
+        .filter(|g| g.status == GoalStatus::Done || g.pr_url.is_some())
+        .map(|g| (g.updated_at, g.id))
+        .collect();
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
+    v.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Live: goal `id` has a card here.
+pub fn has_goal(st: &StatusResult, id: i64) -> bool {
+    live_goal_ids(st).contains(&id)
+}
+
+/// Live: put goal `id`'s card in front (Ship › Review).
+pub fn show_goal(v: &mut MainView, id: i64) {
+    let Some(st) = v.model.live.as_deref() else {
+        return;
+    };
+    if let Some(i) = live_goal_ids(st).iter().position(|g| *g == id) {
+        let rs = &mut v.pages.review;
+        rs.front = i;
+        rs.full = None;
+        rs.sheet = false;
+    }
+}
+
 /// Goals that are done or have a pull request, newest first.
 fn live_cards(st: &StatusResult) -> Vec<Card> {
     let mut out: Vec<(i64, Card)> = Vec::new();

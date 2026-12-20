@@ -121,6 +121,48 @@ impl Backend {
         }
     }
 
+    /// Demo: a new working session `name` under the project `repo` in the
+    /// sidebar (the prototype's `createSession`), selected. Returns the name
+    /// it got (`-2` is added while it is taken).
+    pub fn demo_add_session(&self, repo: &str, name: &str) -> String {
+        if self.tx.is_some() {
+            return name.to_string();
+        }
+        let mut s = self.shared.lock().unwrap();
+        let taken = |m: &Model, n: &str| {
+            m.boxes
+                .iter()
+                .flat_map(|b| &b.projects)
+                .flat_map(|p| &p.sessions)
+                .any(|r| r.key == n)
+        };
+        let mut name = name.to_string();
+        while taken(&s.model, &name) {
+            name.push_str("-2");
+        }
+        if let Some(p) = s
+            .model
+            .boxes
+            .iter_mut()
+            .flat_map(|b| b.projects.iter_mut())
+            .find(|p| p.name == repo)
+        {
+            p.sessions.insert(
+                0,
+                SessionRow {
+                    key: name.clone(),
+                    name: name.clone(),
+                    dot: Dot::Working,
+                    state: "working".into(),
+                    chip: false,
+                },
+            );
+        }
+        s.model.selected = Some(name.clone());
+        s.dirty = true;
+        name
+    }
+
     /// Forget the answer stored under `tag`.
     pub fn clear_reply(&self, tag: &str) {
         let mut s = self.shared.lock().unwrap();

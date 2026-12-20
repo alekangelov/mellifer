@@ -162,6 +162,8 @@ pub struct Inputs {
     pub crew: [Entity<InputState>; 3],
     /// Boxes (live): connect, forward and rent forms.
     pub bx: boxes::Inputs,
+    /// The New goal, New crew, New bot and Draft a pull request sheets.
+    pub form: crate::forms::Inputs,
     /// The page text box that has keyboard focus, for its focus border.
     pub focused: Option<gpui::EntityId>,
 }
@@ -228,11 +230,13 @@ impl Inputs {
             .detach();
         }
         let bx = boxes::Inputs::new(window, cx);
+        let form = crate::forms::Inputs::new(window, cx);
         // The focus border (`.fi:focus`).
         for i in [&name, &search, &invite]
             .into_iter()
             .chain(crew.iter())
             .chain(bx.all())
+            .chain(form.all())
         {
             cx.subscribe_in(i, window, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Focus => {
@@ -255,6 +259,7 @@ impl Inputs {
             invite,
             crew,
             bx,
+            form,
             focused: None,
         }
     }
@@ -448,6 +453,20 @@ pub fn dropdown(
     id: impl Into<SharedString>,
     options: &'static [&'static str],
     on: usize,
+    size: (f32, f32),
+    v: &MainView,
+    cx: &mut Context<MainView>,
+    pick: Pick,
+) -> Stateful<Div> {
+    let options = options.iter().map(|o| SharedString::from(*o)).collect();
+    dropdown_owned(id, options, on, size, v, cx, pick)
+}
+
+/// [`dropdown`] with options made at run time (crew names, goals).
+pub fn dropdown_owned(
+    id: impl Into<SharedString>,
+    options: Vec<SharedString>,
+    on: usize,
     (w, h): (f32, f32),
     v: &MainView,
     cx: &mut Context<MainView>,
@@ -462,7 +481,7 @@ pub fn dropdown(
         .flex()
         .flex_col()
         .cursor_pointer()
-        .child(select_box(options.get(on).copied().unwrap_or(""), w).h(px(h)))
+        .child(select_box(options.get(on).cloned().unwrap_or_default(), w).h(px(h)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             let m = &mut this.pages.menu;
             *m = if m.as_ref() == Some(&toggle_id) {
@@ -504,7 +523,7 @@ pub fn dropdown(
             .occlude()
             .flex()
             .flex_col();
-        for (ix, label) in options.iter().enumerate() {
+        for (ix, label) in options.into_iter().enumerate() {
             let pick = pick.clone();
             let sel = ix == on;
             list = list.child(
@@ -518,7 +537,7 @@ pub fn dropdown(
                     .cursor_pointer()
                     .when(sel, |d| d.bg(c(HI)))
                     .when(!sel, |d| d.hover(|s| s.bg(c(HOVER))))
-                    .child(text(*label, 14., INK).whitespace_nowrap())
+                    .child(text(label, 14., INK).whitespace_nowrap())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         pick(this, ix);
                         this.pages.menu = None;

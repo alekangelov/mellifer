@@ -1,6 +1,7 @@
 //! Mellifer desktop app. Talks to melliferd through `mellifer-protocol`;
 //! `--demo` shows the prototype's screen with sample data instead.
 
+mod forms;
 mod live;
 mod model;
 mod overlay;

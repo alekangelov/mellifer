@@ -61,6 +61,8 @@ pub struct MainView {
     tick_gen: u64,
     /// The toast at the bottom of the window.
     pub(crate) toasts: crate::toast::Toasts,
+    /// The open sheet (`Overlay::Form`).
+    pub(crate) form: Option<crate::forms::Form>,
 }
 
 impl MainView {
@@ -153,6 +155,7 @@ impl MainView {
             ticking: false,
             tick_gen: 0,
             toasts: Default::default(),
+            form: None,
         }
     }
 
@@ -212,6 +215,8 @@ impl MainView {
 
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Overlay::None;
+        self.form = None;
+        self.pages.menu = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -228,7 +233,15 @@ impl MainView {
         }
     }
 
-    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open a sheet from `forms.rs` over the window.
+    pub(crate) fn open_form(&mut self, f: crate::forms::Form, cx: &mut Context<Self>) {
+        self.pages.menu = None;
+        self.form = Some(f);
+        self.overlay = Overlay::Form;
+        cx.notify();
+    }
+
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Overlay::Palette;
         self.palette_sel = 0;
         self.palette_input.update(cx, |s, cx| {
@@ -255,6 +268,15 @@ impl MainView {
                 });
             }
             Action::NextNeed => self.next_need(cx),
+            Action::NewAgent => crate::forms::new_agent(self, None, window, cx),
+            Action::NewGoal => {
+                self.go(Page::Goal, cx);
+                crate::forms::new_goal(self, window, cx);
+            }
+            Action::DraftPr => {
+                self.go(Page::Ship, cx);
+                crate::forms::draft_pr(self, window, cx);
+            }
         }
     }
 
@@ -298,6 +320,7 @@ impl MainView {
                 self.close_overlay(window, cx);
             } else if self.pages.menu.take().is_some()
                 || (self.page == Page::Review && pages::review::escape(self))
+                || (self.page == Page::Ship && pages::ship::escape(self))
             {
                 cx.notify();
             } else if self.page == Page::Settings {
@@ -345,6 +368,7 @@ impl MainView {
                 cx.notify();
             }
             "n" => self.next_need(cx),
+            "c" => crate::forms::new_agent(self, None, window, cx),
             "v" if self.page.is_agent_view() => {
                 let views = Page::AGENT_VIEWS;
                 let i = views.iter().position(|(_, p)| *p == self.page).unwrap_or(0);
@@ -391,10 +415,12 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_ticker(cx);
         crate::tabs::prepare(self, window, cx);
+        crate::forms::settle(self, window, cx);
         let overlay = match self.overlay {
             Overlay::None => None,
             Overlay::Help => Some(overlay::help(window.viewport_size(), cx)),
             Overlay::Palette => Some(overlay::palette(self, window.viewport_size(), cx)),
+            Overlay::Form => crate::forms::render(self, window.viewport_size(), cx),
         };
         div()
             .relative()
@@ -573,13 +599,18 @@ impl MainView {
             .child(drag_space())
             .child(
                 div()
+                    .id("new-agent")
                     .size(px(30.))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .cursor_pointer()
                     .hover(|s| s.bg(c(HI)))
-                    .child(icon("plus", 15., MUTE)),
+                    .child(icon("plus", 15., MUTE))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        crate::forms::new_agent(this, None, window, cx);
+                    })),
             );
 
         let cmdk = div()
@@ -907,14 +938,20 @@ impl MainView {
             })
             .when(self.page == Page::Session, |d| {
                 d.child(
+                    // `#stabNew`: "Open a session (⌘K)".
                     div()
+                        .id("stab-new")
                         .size(px(30.))
                         .rounded(px(8.))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .cursor_pointer()
                         .hover(|s| s.bg(c(HI)))
-                        .child(icon("plus", 14., MUTE)),
+                        .child(icon("plus", 14., MUTE))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_palette(window, cx);
+                        })),
                 )
             })
             .when(self.page != Page::Session, |d| {

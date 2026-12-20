@@ -20,6 +20,8 @@ pub enum Overlay {
     None,
     Help,
     Palette,
+    /// A sheet from `forms.rs` (New goal, New crew, …).
+    Form,
 }
 
 /// What a palette item does.
@@ -34,6 +36,10 @@ pub enum Action {
         text: String,
     },
     NextNeed,
+    /// Open a sheet: Start an agent, New goal, Draft a pull request.
+    NewAgent,
+    NewGoal,
+    DraftPr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +86,18 @@ pub fn items(m: &Model) -> Vec<Item> {
         keys: "G ,",
         action: Action::Go(Page::Settings),
     });
+    for (group, label, keys, action) in [
+        ("Start", "New agent", "C", Action::NewAgent),
+        ("Goals", "New goal", "", Action::NewGoal),
+        ("Actions", "Draft a pull request", "", Action::DraftPr),
+    ] {
+        v.push(Item {
+            group,
+            label: label.into(),
+            keys,
+            action,
+        });
+    }
     for b in &m.boxes {
         for p in &b.projects {
             for s in &p.sessions {

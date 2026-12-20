@@ -17,9 +17,72 @@ use super::project::{open_session, run_name};
 use super::{Page, lab, rank, top};
 use crate::view::MainView;
 
-/// The goals page has no UI state of its own yet.
+/// Demo: goals made with New goal this session, newest first
+/// (`GOALS.unshift`).
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    added: Vec<Added>,
+}
+
+/// A goal made in the demo: title, project, budget, done-when lines and
+/// the session working on it.
+struct Added {
+    title: String,
+    repo: String,
+    budget: f64,
+    crit: Vec<String>,
+    session: String,
+}
+
+/// Demo: a goal was created with `session` working on it.
+pub fn add_demo(
+    v: &mut MainView,
+    title: &str,
+    repo: &str,
+    budget: f64,
+    crit: Vec<String>,
+    session: &str,
+) {
+    v.pages.goal.added.insert(
+        0,
+        Added {
+            title: title.into(),
+            repo: repo.into(),
+            budget,
+            crit,
+            session: session.into(),
+        },
+    );
+}
+
+fn added_row(a: &Added) -> Row {
+    let crit: Vec<(String, Mark)> = if a.crit.is_empty() {
+        vec![("Work merged to main".into(), Mark::Run)]
+    } else {
+        a.crit
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.clone(), if i == 0 { Mark::Run } else { Mark::No }))
+            .collect()
+    };
+    let n = crit.len();
+    Row {
+        rank: 2,
+        pill: ("In progress", Tone::Mute),
+        title: a.title.clone(),
+        repo: a.repo.clone(),
+        spent: 0.,
+        budget: a.budget,
+        crit,
+        summary: None,
+        chips: vec![Chip::Run(
+            a.session.clone(),
+            Dot::Working,
+            a.session.clone(),
+        )],
+        progress: Some((0, n, "done")),
+    }
+}
 
 // ------------------------------------------------------------------ model
 
@@ -260,7 +323,10 @@ fn demo_rows() -> Vec<Row> {
 
 fn rows(v: &MainView) -> Option<Vec<Row>> {
     if v.model.demo {
-        Some(demo_rows())
+        let mut rows: Vec<Row> = v.pages.goal.added.iter().map(added_row).collect();
+        rows.extend(demo_rows());
+        rows.sort_by_key(|r| r.rank);
+        Some(rows)
     } else {
         v.model.live.as_deref().map(live_rows)
     }
@@ -467,7 +533,6 @@ fn goal_card(r: &Row, gix: usize, cx: &mut Context<MainView>) -> Div {
 }
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
-    let State {} = &v.pages.goal;
     let rows = rows(v).unwrap_or_default();
     let need = rows.iter().filter(|r| r.rank == 0).count();
     let sub = format!("{} goals · {need} need you", rows.len());
@@ -476,7 +541,15 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .items_center()
         .gap(px(8.))
         .child(text("Sorted by what needs you", 13.5, MUTE).whitespace_nowrap())
-        .child(button(BtnKind::Primary).child("New goal"));
+        .child(
+            button(BtnKind::Primary)
+                .id("goal-new")
+                .cursor_pointer()
+                .child("New goal")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    crate::forms::new_goal(this, window, cx);
+                })),
+        );
     let body = if rows.is_empty() {
         div().flex_1().flex().child(super::empty(
             "No goals yet",

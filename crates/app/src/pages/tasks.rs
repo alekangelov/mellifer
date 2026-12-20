@@ -263,6 +263,17 @@ fn pick_filter(v: &mut MainView, i: usize) {
     v.pages.tasks.filter = i;
 }
 
+/// `#tkNew`: opens the Start an agent sheet.
+fn new_agent_button(cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
+    button(BtnKind::Primary)
+        .id("tasks-new")
+        .cursor_pointer()
+        .child("New agent")
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            crate::forms::new_agent(this, None, window, cx);
+        }))
+}
+
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let st = &v.pages.tasks;
     let segc = seg(
@@ -281,7 +292,16 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(top("Tasks", sub, segc))
+            .child(top(
+                "Tasks",
+                sub,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(segc)
+                    .child(new_agent_button(cx)),
+            ))
             .child(empty(
                 "No tasks synced",
                 "Connect GitHub, Linear or Slack to see issues here. Not in this build yet.",
@@ -351,7 +371,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .child(segc)
-                .child(button(BtnKind::Primary).child("New agent")),
+                .child(new_agent_button(cx)),
         ))
         .child(
             sbody()
@@ -504,11 +524,33 @@ fn detail(i: &Issue, bot: Option<usize>, v: &MainView, cx: &mut Context<MainView
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(
+                    .child({
+                        // `tkStart`: newAgent with the issue as the prompt.
+                        let prompt = if i.body.is_empty() {
+                            format!("{} Fix it and prove it with a test.", i.title)
+                        } else {
+                            format!("{}. {} Fix it and prove it with a test.", i.title, i.body)
+                        };
+                        let from = format!("{} · {}", i.key, i.src.long());
+                        let repo = i.repo;
                         button(BtnKind::Primary)
+                            .id("tasks-start")
                             .justify_center()
-                            .child("Start a session from this"),
-                    )
+                            .cursor_pointer()
+                            .child("Start a session from this")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                crate::forms::new_agent(
+                                    this,
+                                    Some(crate::forms::Prefill {
+                                        text: prompt.clone(),
+                                        from: Some(from.clone()),
+                                        repo: Some(repo.to_string()),
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    })
                     .child({
                         let (id, key) = (i.id, i.key);
                         div()

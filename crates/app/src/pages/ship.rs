@@ -31,11 +31,44 @@ pub struct State {
     resolved: Vec<u32>,
     /// Conflict radar rows dealt with, and what happened (`o.done`).
     ovl_done: [Option<String>; 3],
+    /// Pull requests opened with "Draft a pull request", oldest first.
+    drafted: Vec<Pr>,
+    /// Reviews given in the diff view, by PR number.
+    revs: Vec<(u32, Rev)>,
+    /// The diff view (`#dview`) over the page.
+    dv: Option<Dv>,
+}
+
+/// The open diff view: which PR, file and proof tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dv {
+    n: u32,
+    file: usize,
+    /// 0 Proof, 1 Checks, 2 Reviewer agent.
+    tab: usize,
 }
 
 impl State {
     fn ci_fail(&self, p: &Pr) -> bool {
         p.ci_fail && !self.fixing.contains(&p.n) && !self.fixed.contains(&p.n)
+    }
+
+    fn rev(&self, p: &Pr) -> Rev {
+        self.revs
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == p.n)
+            .map(|(_, r)| *r)
+            .unwrap_or(p.rev)
+    }
+
+    /// Every demo PR, newest drafts first.
+    fn prs(&self) -> impl Iterator<Item = &Pr> {
+        self.drafted.iter().rev().chain(PRS.iter())
+    }
+
+    fn find(&self, n: u32) -> Option<&Pr> {
+        self.prs().find(|p| p.n == n)
     }
 }
 
@@ -48,7 +81,7 @@ enum Ck {
     Run,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rev {
     Approved,
     Changes,
@@ -138,6 +171,95 @@ const PRS: [Pr; 5] = [
     },
 ];
 
+/// The demo sessions (`ORDER`), their project and what they were asked
+/// (`SESS[n].asked`), for Draft a pull request.
+pub const SESSIONS: [(&str, &str, &str); 8] = [
+    (
+        "fix-auth-redirect",
+        "api-server",
+        "Login redirects loop forever once the session cookie expires. Find the cause, fix it, then run the auth tests and the login smoke test.",
+    ),
+    ("checkout-perf", "api-server", "Make checkout 2× faster."),
+    (
+        "add-pagination",
+        "api-server",
+        "Add cursor pagination to GET /orders. Keep the old offset params working for one release.",
+    ),
+    (
+        "webhook-retry",
+        "api-server",
+        "The Stripe webhook test is flaky. Make it deterministic.",
+    ),
+    (
+        "a11y-pass",
+        "web",
+        "Add accessible labels to every form in web/. Keep the test suite green.",
+    ),
+    (
+        "migrate-to-vite",
+        "web",
+        "Move web from webpack to Vite. Keep every route working.",
+    ),
+    (
+        "eval-sweep",
+        "ml-evals",
+        "Bump the tokenizer to 0.21 and rerun the eval suite.",
+    ),
+    (
+        "dataloader-speed",
+        "ml-evals",
+        "The eval dataloader is the bottleneck. Profile it and speed it up.",
+    ),
+];
+
+/// The files a session changed, for the PR body and the diff view
+/// (`diffFor`).
+pub fn changed_files(sess: &str) -> Vec<&'static str> {
+    diff_for(sess).into_iter().map(|(f, _)| f).collect()
+}
+
+/// Demo: "Commit, push and open PR". The checks go green 5 s later.
+pub fn drafted(
+    v: &mut MainView,
+    title: &str,
+    sess: &'static str,
+    draft: bool,
+    cx: &mut Context<MainView>,
+) {
+    let st = &mut v.pages.ship;
+    let n = st.prs().map(|p| p.n).max().unwrap_or(419) + 1;
+    let cost = SESSIONS
+        .iter()
+        .position(|s| s.0 == sess)
+        .map(|i| 0.3 + i as f64 * 0.11)
+        .unwrap_or(0.5);
+    st.drafted.push(Pr {
+        n,
+        // Demo text the user typed; one per click, kept for the session.
+        title: Box::leak(title.to_string().into_boxed_str()),
+        sess,
+        checks: &[Ck::Run, Ck::Run],
+        ci_fail: false,
+        rev: Rev::Pending,
+        cmts: 0,
+        cost,
+        by: "Alek",
+        draft,
+        conflict: false,
+    });
+    crate::toast::push(v, format!("PR #{n} opened"));
+    super::after(cx, std::time::Duration::from_secs(5), move |v| {
+        if let Some(p) = v.pages.ship.drafted.iter_mut().find(|p| p.n == n) {
+            p.checks = &[Ck::Pass, Ck::Pass];
+        }
+    });
+}
+
+/// Esc: close the diff view. True if it was open.
+pub fn escape(v: &mut MainView) -> bool {
+    v.pages.ship.dv.take().is_some()
+}
+
 /// `OVL`: a × b, where, label, tone, why.
 const OVL: [(&str, &str, &str, &str, Tone, &str); 3] = [
     (
@@ -201,6 +323,7 @@ fn node_ix(name: &str) -> usize {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
+    goal_id: i64,
     branch: String,
     goal: String,
     crew: String,
@@ -257,6 +380,7 @@ fn live_rows(st: &StatusResult) -> Vec<Row> {
                     (
                         g.updated_at,
                         Row {
+                            goal_id: g.id,
                             branch: b.clone(),
                             goal: g.text.clone(),
                             crew: cv.crew.name.clone(),
@@ -281,8 +405,20 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         Some(SharedString::from(
             "Pull requests, the merge train and conflicts between agents",
         )),
-        button(BtnKind::Default).child("Draft a pull request"),
+        button(BtnKind::Default)
+            .id("ship-draft")
+            .cursor_pointer()
+            .child("Draft a pull request")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                crate::forms::draft_pr(this, window, cx);
+            })),
     );
+    if v.model.demo
+        && let Some(dv) = v.pages.ship.dv
+        && let Some(p) = v.pages.ship.find(dv.n)
+    {
+        return diff_view(v, p, dv, cx);
+    }
     let body = if v.model.demo {
         demo_body(v, cx)
     } else {
@@ -350,13 +486,13 @@ fn panel(title: impl Into<SharedString>, right: Option<Div>) -> Div {
 
 fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let st = &v.pages.ship;
-    let fail = PRS.iter().filter(|p| st.ci_fail(p)).count();
+    let fail = st.prs().filter(|p| st.ci_fail(p)).count();
     let kpis = div()
         .flex()
         .gap(px(12.))
         .child(kpi(
             "Open pull requests",
-            PRS.len().to_string(),
+            st.prs().count().to_string(),
             "across 2 projects",
         ))
         .child(kpi(
@@ -553,7 +689,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
 
     // Pull requests.
     let mut prs = panel("Pull requests", None);
-    for (ix, p) in PRS.iter().enumerate() {
+    for (ix, p) in st.prs().enumerate() {
         prs = prs.child(pr_row(p, ix == 0, st, cx));
     }
 
@@ -571,7 +707,7 @@ fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
     let fixing = st.fixing.contains(&n);
     let fixed = st.fixed.contains(&n);
     let conflict = p.conflict && !st.resolved.contains(&n);
-    let (rev, tone) = match p.rev {
+    let (rev, tone) = match st.rev(p) {
         Rev::Approved => ("Approved", Tone::Sage),
         Rev::Changes => ("Changes asked", Tone::Red),
         Rev::Pending => ("Needs review", Tone::Mute),
@@ -607,15 +743,7 @@ fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
                 .cursor_pointer()
                 .child("Send failure to agent")
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.pages.ship.fixing.push(n);
-                    crate::toast::push(this, format!("Sent to {sess}"));
-                    super::after(cx, std::time::Duration::from_secs(6), move |v| {
-                        let st = &mut v.pages.ship;
-                        st.fixing.retain(|x| *x != n);
-                        st.fixed.push(n);
-                        crate::toast::push(v, format!("#{n} is green again"));
-                    });
-                    cx.notify();
+                    send_failure(this, n, sess, cx);
                 })),
         );
     }
@@ -664,11 +792,22 @@ fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
                 })),
         );
     }
-    acts = acts.child(if p.rev == Rev::Approved {
-        button_sm(BtnKind::Default).child("Diff")
-    } else {
-        button_sm(BtnKind::Primary).child("Review")
-    });
+    let approved = st.rev(p) == Rev::Approved;
+    acts = acts.child(
+        button_sm(if approved {
+            BtnKind::Default
+        } else {
+            BtnKind::Primary
+        })
+        .id(("ship-dv", n as usize))
+        .cursor_pointer()
+        .child(if approved { "Diff" } else { "Review" })
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            // `openDiff(n)`.
+            this.pages.ship.dv = Some(Dv { n, file: 0, tab: 0 });
+            cx.notify();
+        })),
+    );
     div()
         .flex()
         .items_center()
@@ -925,6 +1064,19 @@ fn live_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     super::open_web_url(&url, cx);
                 }))
         });
+        // The daemon keeps no diff of its own (the stat goes into the PR
+        // body), so Review opens the goal's card on the Review page.
+        let goal_id = r.goal_id;
+        let review = super::review::has_goal(st, goal_id).then(|| {
+            button_sm(BtnKind::Primary)
+                .id(("ship-rv", ix))
+                .cursor_pointer()
+                .child("Review")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    super::review::show_goal(this, goal_id);
+                    this.go(super::Page::Review, cx);
+                }))
+        });
         list = list.child(
             div()
                 .flex()
@@ -966,16 +1118,515 @@ fn live_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 )
                 .child(
                     div()
-                        .w(px(110.))
+                        .w(px(190.))
                         .flex_none()
                         .flex()
                         .justify_end()
+                        .gap(px(6.))
+                        .children(review)
                         .children(pr),
                 ),
         );
     }
 
     rank("ship").child(kpis).child(list).into_any_element()
+}
+
+// ------------------------------------------------------------- diff view
+
+/// A diff line: `'c'` context, `'m'` removed, `'p'` added; line number; code.
+type Line = (char, &'static str, &'static str);
+
+const MIDDLEWARE: &[Line] = &[
+    (
+        'c',
+        "18",
+        "export function requireSession(req, res, next) {",
+    ),
+    (
+        'm',
+        "19",
+        "  if (!req.session) return res.redirect('/login')",
+    ),
+    (
+        'p',
+        "19",
+        "  if (PUBLIC_ROUTES.has(req.path)) return next()",
+    ),
+    ('p', "20", "  if (!req.session) {"),
+    ('p', "21", "    const depth = Number(req.query.r ?? 0)"),
+    ('p', "22", "    if (depth > 2) return res.status(401).end()"),
+    (
+        'p',
+        "23",
+        "    return res.redirect(`/login?r=${depth + 1}`)",
+    ),
+    ('p', "24", "  }"),
+    ('c', "25", "  next()"),
+    ('c', "26", "}"),
+];
+const ROUTES: &[Line] = &[
+    ('c', "4", "import { Router } from 'express'"),
+    (
+        'p',
+        "5",
+        "export const PUBLIC_ROUTES = new Set(['/login', '/logout', '/callback'])",
+    ),
+    ('c', "6", "const r = Router()"),
+];
+const AUTH_SPEC: &[Line] = &[
+    (
+        'p',
+        "41",
+        "it('does not loop when the cookie has expired', async () => {",
+    ),
+    (
+        'p',
+        "42",
+        "  const res = await agent.get('/dashboard').set('Cookie', expired)",
+    ),
+    ('p', "43", "  expect(res.status).toBe(302)"),
+    (
+        'p',
+        "44",
+        "  const next = await agent.get(res.headers.location)",
+    ),
+    ('p', "45", "  expect(next.status).toBe(200)"),
+    ('p', "46", "})"),
+];
+const CART: &[Line] = &[
+    ('c', "18", "export function onLineChange(cart, line) {"),
+    ('m', "19", "  cart.total = priceCart(cart)"),
+    (
+        'p',
+        "19",
+        "  cart.total = cart.total - line.prev + priceLine(line)",
+    ),
+    ('c', "20", "}"),
+];
+const PRICE: &[Line] = &[
+    ('c', "3", "import Decimal from 'decimal.js'"),
+    ('p', "4", "const cache = new Map<string, Decimal>()"),
+    ('c', "12", "export function priceLine(item) {"),
+    ('m', "13", "  return compute(item)"),
+    ('p', "13", "  return cache.get(item.sku) ?? remember(item)"),
+    ('c', "14", "}"),
+];
+const ORDERS_SPEC: &[Line] = &[
+    ('p', "1", "describe('GET /orders cursor', () => {"),
+    ('p', "2", "  it('returns the next page after the cursor')"),
+];
+const LOADER: &[Line] = &[
+    ('m', "22", "    rows = [json.loads(l) for l in f]"),
+    ('p', "22", "    with Pool(4) as pool:"),
+    (
+        'p',
+        "23",
+        "        rows = pool.map(json.loads, f, chunksize=512)",
+    ),
+];
+
+/// `diffFor(p)`: the files a session changed. Sessions without recorded
+/// edits fall back to the auth fix, like the prototype.
+fn diff_for(sess: &str) -> Vec<(&'static str, &'static [Line])> {
+    match sess {
+        "checkout-perf" => vec![
+            ("src/checkout/cart.ts", CART),
+            ("src/checkout/price.ts", PRICE),
+        ],
+        "add-pagination" => vec![("test/orders.spec.ts", ORDERS_SPEC)],
+        "dataloader-speed" => vec![("evals/loader.py", LOADER)],
+        _ => vec![
+            ("src/auth/middleware.ts", MIDDLEWARE),
+            ("src/auth/routes.ts", ROUTES),
+            ("test/auth.spec.ts", AUTH_SPEC),
+        ],
+    }
+}
+
+/// The checks' names and what a failing one said (`p.checks`).
+fn check_names(n: u32) -> &'static [(&'static str, &'static str)] {
+    match n {
+        417 => &[
+            ("unit", ""),
+            ("e2e", "login smoke test timed out after 30 s on /checkout"),
+            ("lint", ""),
+        ],
+        415 => &[("unit", ""), ("e2e", ""), ("bench", "")],
+        416 => &[("unit", ""), ("50× flaky run", "")],
+        414 => &[("build", ""), ("routes", "")],
+        _ => &[("unit", ""), ("e2e", "")],
+    }
+}
+
+/// A check's state as shown now: a fix in flight reruns it, a fix done
+/// makes it pass.
+fn shown_check(st: &State, p: &Pr, ck: Ck) -> Ck {
+    if st.fixed.contains(&p.n) {
+        Ck::Pass
+    } else if ck == Ck::Fail && st.fixing.contains(&p.n) {
+        Ck::Run
+    } else {
+        ck
+    }
+}
+
+/// "Send failure to agent": the checks rerun and go green 6 s later.
+fn send_failure(v: &mut MainView, n: u32, sess: &'static str, cx: &mut Context<MainView>) {
+    v.pages.ship.fixing.push(n);
+    crate::toast::push(v, format!("Sent to {sess}"));
+    super::after(cx, std::time::Duration::from_secs(6), move |v| {
+        let st = &mut v.pages.ship;
+        st.fixing.retain(|x| *x != n);
+        st.fixed.push(n);
+        crate::toast::push(v, format!("#{n} is green again"));
+    });
+    cx.notify();
+}
+
+/// `#dview`: a pull request's diff with its proof, over the ship page.
+fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyElement {
+    let st = &v.pages.ship;
+    let n = p.n;
+    let sess = p.sess;
+    let files = diff_for(sess);
+    let fi = dv.file.min(files.len().saturating_sub(1));
+    let ci_fail = st.ci_fail(p);
+    let ci_pass = !ci_fail && p.checks.iter().all(|c| shown_check(st, p, *c) == Ck::Pass);
+
+    let mut dots = div().flex().gap(px(3.));
+    for ck in p.checks {
+        let d = div().size(px(9.)).rounded_full();
+        dots = dots.child(match shown_check(st, p, *ck) {
+            Ck::Pass => d.bg(c(SAGE)),
+            Ck::Fail => d.bg(c(RED)),
+            Ck::Run => d.border(px(1.5)).border_color(c(MUTE)),
+        });
+    }
+    let head = div()
+        .h(px(64.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .px(px(24.))
+        .border_b_1()
+        .border_color(c(LINE))
+        .child(
+            button_sm(BtnKind::Ghost)
+                .id("dv-x")
+                .cursor_pointer()
+                .child("← Ship")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.pages.ship.dv = None;
+                    cx.notify();
+                })),
+        )
+        .child(
+            mono_text(format!("#{n}"), 17., INK)
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_none(),
+        )
+        .child(
+            text(p.title, 14., MUTE)
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+        )
+        .child(super::drag_space())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .flex_none()
+                .child(dots)
+                .child(mono_text(format!("{sess} · {}", p.by), 12.5, MUTE)),
+        );
+
+    // `.dfiles`
+    let mut nav = div()
+        .id("dv-files")
+        .w(px(250.))
+        .flex_none()
+        .h_full()
+        .overflow_y_scroll()
+        .border_r_1()
+        .border_color(c(LINE))
+        .py(px(14.))
+        .px(px(10.))
+        .flex()
+        .flex_col()
+        .child(
+            super::lab(format!("{} files", files.len()))
+                .px(px(8.))
+                .pb(px(8.)),
+        );
+    for (ix, (f, lines)) in files.iter().enumerate() {
+        let on = ix == fi;
+        let add = lines.iter().filter(|l| l.0 == 'p').count();
+        let del = lines.iter().filter(|l| l.0 == 'm').count();
+        let name = f.rsplit('/').next().unwrap_or(f);
+        nav = nav.child(
+            div()
+                .id(("dv-f", ix))
+                .flex_none()
+                .flex()
+                .gap(px(8.))
+                .py(px(7.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(c(HI)))
+                .child(mono_text(name, 12.5, if on { INK } else { INK2 }).whitespace_nowrap())
+                .child(div().flex_1())
+                .child(mono_text(format!("+{add} −{del}"), 12.5, DIM).whitespace_nowrap())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(d) = &mut this.pages.ship.dv {
+                        d.file = ix;
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+
+    // `.dcode`
+    let (fname, lines) = files.get(fi).copied().unwrap_or(("", &[]));
+    let mut code = div()
+        .id("dv-code")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_y_scroll()
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .child(
+            mono_text(fname, 12.5, MUTE)
+                .flex_none()
+                .pt(px(4.))
+                .px(px(20.))
+                .pb(px(10.)),
+        );
+    for (k, d, l) in lines.iter().copied() {
+        let (bg, sg, sgc) = match k {
+            'p' => (Some(ca(SAGE, 0.07)), "+", SAGE),
+            'm' => (Some(ca(RED, 0.07)), "−", RED),
+            _ => (None, " ", DIM),
+        };
+        code = code.child(
+            div()
+                .flex_none()
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .when_some(bg, |el, bg| el.bg(bg))
+                .child(
+                    mono_text(d, 13., 0x5F5F5A)
+                        .w(px(54.))
+                        .flex_none()
+                        .pr(px(14.))
+                        .flex()
+                        .justify_end(),
+                )
+                .child(mono_text(sg, 13., sgc).w(px(18.)).flex_none())
+                .child(mono_text(l, 13., INK)),
+        );
+    }
+
+    // `aside.proof`
+    let ov = |pill: Div, body: Div| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .py(px(10.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .bg(c(0x151514))
+            .child(pill)
+            .child(body.flex_1().min_w_0())
+    };
+    let mut proof = div()
+        .id("dv-proof")
+        .w(px(340.))
+        .flex_none()
+        .h_full()
+        .overflow_y_scroll()
+        .border_l_1()
+        .border_color(c(LINE))
+        .p(px(18.))
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(div().flex().child(super::seg(
+            "dv-tab",
+            &["Proof", "Checks", "Reviewer agent"],
+            dv.tab,
+            26.,
+            cx,
+            |v, i| {
+                if let Some(d) = &mut v.pages.ship.dv {
+                    d.tab = i;
+                }
+            },
+        )));
+    match dv.tab {
+        1 => {
+            for ((name, why), ck) in check_names(n).iter().zip(p.checks) {
+                let (label, tone) = match shown_check(st, p, *ck) {
+                    Ck::Pass => ("Passed", Tone::Sage),
+                    Ck::Fail => ("Failed", Tone::Red),
+                    Ck::Run => ("Running", Tone::Mute),
+                };
+                let failing = shown_check(st, p, *ck) == Ck::Fail;
+                proof = proof.child(ov(
+                    pill_tone(label, tone),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(mono_text(*name, 13., INK).font_weight(FontWeight::BOLD))
+                        .when(failing && !why.is_empty(), |d| {
+                            d.child(text(*why, 13., INK2).line_height(px(19.)))
+                        }),
+                ));
+            }
+            if ci_fail {
+                proof = proof.child(
+                    button(BtnKind::Default)
+                        .id("dv-fix")
+                        .cursor_pointer()
+                        .child(format!("Send the failure to {sess}"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            send_failure(this, n, sess, cx);
+                        })),
+                );
+            }
+        }
+        2 => {
+            proof = proof
+                .child(ov(
+                    pill_tone("1 flag", Tone::Amb),
+                    text(
+                        "Line 22 returns 401 with no body. The web client shows a blank page on 401. Suggest redirecting to /login?expired=1.",
+                        13.5,
+                        INK2,
+                    )
+                    .line_height(px(20.)),
+                ))
+                .child(ov(
+                    pill_tone("OK", Tone::Sage),
+                    text(
+                        "No secrets, no new dependencies, nothing outside src/auth and its tests.",
+                        13.5,
+                        INK2,
+                    )
+                    .line_height(px(20.)),
+                ))
+                .child(text("review-bot · Claude Opus · $0.09", 12.5, MUTE));
+        }
+        _ => {
+            proof = proof
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(super::lab("Tests"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(6.))
+                                .mt(px(2.))
+                                .child(
+                                    text(if ci_fail { "47 of 48" } else { "48 of 48" }, 24., INK)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(text("passed · 1 new test", 13., MUTE).pb(px(4.))),
+                        ),
+                )
+                .child(
+                    text(
+                        "Every pull request from an agent carries this proof, so you can approve on evidence instead of reading every line.",
+                        12.5,
+                        MUTE,
+                    )
+                    .line_height(px(19.)),
+                );
+        }
+    }
+
+    // `.tray`
+    let tray = div()
+        .flex_none()
+        .border_t_1()
+        .border_color(c(LINE))
+        .py(px(12.))
+        .px(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .bg(c(INSP))
+        .child(text("No notes yet", 13.5, MUTE))
+        .child(div().flex_1())
+        .child(
+            button(BtnKind::Default)
+                .id("dv-ch")
+                .cursor_pointer()
+                .child("Request changes")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let st = &mut this.pages.ship;
+                    st.revs.push((n, Rev::Changes));
+                    st.dv = None;
+                    crate::toast::push(this, format!("Changes requested on #{n}. Sent to {sess}"));
+                    cx.notify();
+                })),
+        )
+        .child(
+            button(BtnKind::Primary)
+                .id("dv-ok")
+                .cursor_pointer()
+                .child(if ci_pass {
+                    "Approve and add to merge train"
+                } else {
+                    "Approve"
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let st = &mut this.pages.ship;
+                    st.revs.push((n, Rev::Approved));
+                    st.dv = None;
+                    crate::toast::push(
+                        this,
+                        if ci_pass {
+                            format!("#{n} approved and added to the merge train")
+                        } else {
+                            format!("#{n} approved")
+                        },
+                    );
+                    cx.notify();
+                })),
+        );
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(c(BG))
+        .child(head)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(nav)
+                .child(code)
+                .child(proof),
+        )
+        .child(tray)
+        .into_any_element()
 }
 
 fn status_pill(s: GoalStatus) -> (&'static str, Tone) {

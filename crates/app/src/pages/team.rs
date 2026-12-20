@@ -136,6 +136,19 @@ pub fn send_to_crew(
         return;
     }
     state.update(cx, |s, cx| s.set_value("", window, cx));
+    if let Some((w, bx)) = crew_message(v, org, &msg) {
+        crate::toast::push(v, format!("{w} is working on {bx}"));
+    }
+    cx.notify();
+}
+
+/// Demo: `msg` lands in crew `org`'s conversation; its lead wakes and hands
+/// it to a worker. Returns the worker and the box it works on.
+pub fn crew_message(
+    v: &mut MainView,
+    org: usize,
+    msg: &str,
+) -> Option<(&'static str, &'static str)> {
     let st = &mut v.pages.team;
     if st.org != org {
         switch_org(st, org);
@@ -146,15 +159,40 @@ pub fn send_to_crew(
         .find(|b| b.team == org && !b.lead && b.on && b.perms[2])
         .or_else(|| BOTS.iter().find(|b| b.team == org && !b.lead && b.on));
     st.clock += 1;
-    push_line(st, "you", &msg, "");
-    if let (Some(l), Some(w)) = (lead, worker) {
-        push_line(st, l.n, "woke on your message · planning", "");
-        st.clock += 1;
-        push_line(st, l.n, &format!("→ {}: {msg}", w.n), "");
-        let bx = w.boxes.first().copied().unwrap_or("gpu-box");
-        crate::toast::push(v, format!("{} is working on {bx}", w.n));
-    }
-    cx.notify();
+    push_line(st, "you", msg, "");
+    let (l, w) = (lead?, worker?);
+    push_line(st, l.n, "woke on your message · planning", "");
+    st.clock += 1;
+    push_line(st, l.n, &format!("→ {}: {msg}", w.n), "");
+    Some((w.n, w.boxes.first().copied().unwrap_or("gpu-box")))
+}
+
+/// The lead of crew `org` (demo).
+pub fn lead_of(org: usize) -> &'static str {
+    BOTS.iter()
+        .find(|b| b.team == org && b.lead)
+        .map(|b| b.n)
+        .unwrap_or("lead")
+}
+
+/// Show the Bot orgs tab.
+pub fn open_orgs(v: &mut MainView) {
+    v.pages.team.tab = 1;
+}
+
+/// The demo crews' names: Platform, Web, ML.
+pub fn team_names() -> [&'static str; 3] {
+    TEAMS.map(|t| t.0)
+}
+
+/// Demo: "Create bot" in the New bot sheet. Shows the crew's Bot orgs tab
+/// with the new bot's first line (`tmTab='bots'; orgTeam=NB.team`).
+pub fn bot_created(v: &mut MainView, team: usize, name: &str, job: &str) {
+    let st = &mut v.pages.team;
+    st.tab = 1;
+    switch_org(st, team);
+    push_line(st, name, &format!("joined the crew · {job}"), "");
+    crate::toast::push(v, format!("{name} joined {}", TEAMS[team].0));
 }
 
 /// People invited this session (demo).
@@ -264,11 +302,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         )
         .into_any_element(),
         (Some(s), 0) => live_people(s).into_any_element(),
-        (Some(_), 1) => empty(
-            "No bot orgs",
-            "Mellifer doesn't run bots with their own heartbeat yet. Each crew plans its goals with a lead run and does the work in worker runs.",
-        )
-        .into_any_element(),
+        (Some(_), 1) => live_orgs(cx).into_any_element(),
         (Some(_), _) => empty(
             "Every crew runs on this Mac",
             "Box access decides which team can use which box. This build has one box, this Mac, and one person.",
@@ -279,6 +313,33 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(top("Team", Some("1 person · just you".into()), right))
         .child(sbody().child(body))
         .into_any_element()
+}
+
+/// Live Bot orgs: bots are crews here, so "New bot" opens the New crew
+/// sheet.
+fn live_orgs(cx: &mut Context<MainView>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div().flex().pt(px(26.)).px(px(30.)).child(
+                div().ml_auto().child(
+                    button(BtnKind::Primary)
+                        .id("team-newbot")
+                        .cursor_pointer()
+                        .child("New bot")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            crate::forms::new_crew(this, true, window, cx);
+                        })),
+                ),
+            ),
+        )
+        .child(empty(
+            "Bots are crews",
+            "Mellifer doesn't run bots with their own heartbeat yet. A crew is the bot: its lead plans each goal and its workers do the work. Create one with Connect a crew.",
+        ))
 }
 
 fn page() -> Div {
@@ -1150,7 +1211,15 @@ fn demo_orgs(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                             })),
                     ),
                 )
-                .child(button(BtnKind::Primary).child("New bot")),
+                .child(
+                    button(BtnKind::Primary)
+                        .id("team-newbot")
+                        .cursor_pointer()
+                        .child("New bot")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            crate::forms::new_bot(this, window, cx);
+                        })),
+                ),
         )
         .child(text(
             "Each bot wakes on its heartbeat, checks its goals and inbox, delegates down and reports up. One shared conversation per crew.",
