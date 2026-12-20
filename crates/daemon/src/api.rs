@@ -2,7 +2,7 @@
 
 use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, parse_chat};
 use mellifer_protocol::{
-    APP_ERROR, ChatListParams, ChatSendParams, CrewAddParams, CrewUpdateParams, CrewView,
+    APP_ERROR, ChatListParams, ChatSendParams, CrewAddParams, CrewInfo, CrewUpdateParams, CrewView,
     EventView, GoalBudgetParams, GoalCreateParams, GoalView, INVALID_PARAMS, METHOD_NOT_FOUND,
     PingResult, RpcError, RunEventsParams, RunParams, StatusResult, TargetParams, method,
 };
@@ -22,6 +22,17 @@ fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcError> {
         v
     };
     serde_json::from_value(v).map_err(|e| RpcError::new(INVALID_PARAMS, format!("bad params: {e}")))
+}
+
+/// A crew with its agent, as `crew.*` methods return it.
+fn crew_info(
+    s: &mellifer_store::Store,
+    crew: mellifer_core::Crew,
+) -> mellifer_store::Result<CrewInfo> {
+    Ok(CrewInfo {
+        agent: s.crew_agent(crew.id)?,
+        crew,
+    })
 }
 
 fn ok<T: Serialize>(v: T) -> R {
@@ -47,6 +58,7 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
             let mut c = NewCrew::new(p.name, repo);
             c.test_cmd = p.test_cmd.filter(|s| !s.trim().is_empty());
             c.model = p.model.filter(|s| !s.trim().is_empty());
+            c.agent = p.agent.unwrap_or_default();
             if let Some(v) = p.checkin_minutes {
                 c.checkin_minutes = v.max(1);
             }
@@ -56,9 +68,17 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
             if let Some(v) = p.default_budget_usd {
                 c.default_budget_usd = v;
             }
-            ok(d.db(|s| s.add_crew(&c))?)
+            ok(d.db(|s| {
+                let crew = s.add_crew(&c)?;
+                crew_info(s, crew)
+            })?)
         }
-        method::CREW_LIST => ok(d.db(|s| s.crews())?),
+        method::CREW_LIST => ok(d.db(|s| {
+            s.crews()?
+                .into_iter()
+                .map(|c| crew_info(s, c))
+                .collect::<mellifer_store::Result<Vec<_>>>()
+        })?),
         method::CREW_UPDATE => {
             let p: CrewUpdateParams = params(p)?;
             let crew = d.db(|s| {
@@ -80,7 +100,11 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
                 if let Some(v) = p.default_budget_usd {
                     c.default_budget_usd = v;
                 }
-                s.update_crew(&c)
+                if let Some(a) = p.agent {
+                    s.set_crew_agent(c.id, a)?;
+                }
+                let crew = s.update_crew(&c)?;
+                crew_info(s, crew)
             })?;
             d.wake();
             ok(crew)

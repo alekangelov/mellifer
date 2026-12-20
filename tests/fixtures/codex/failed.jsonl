@@ -1,0 +1,11 @@
+// The model call fails: an error notification, then turn/completed failed.
+{"c": {"method": "initialize"}}
+{"s": {"id": "$initialize", "result": {"userAgent": "codex_cli_rs/0.0.0 (fake)"}}}
+{"c": {"method": "initialized"}}
+{"c": {"method": "thread/start"}}
+{"s": {"id": "$thread/start", "result": {"thread": {"id": "thr_fail"}}}}
+{"c": {"method": "turn/start"}}
+{"s": {"id": "$turn/start", "result": {"turn": {"id": "turn_1", "items": [], "status": "inProgress"}}}}
+{"s": {"method": "error", "params": {"threadId": "thr_fail", "turnId": "turn_1", "willRetry": true, "error": {"message": "stream disconnected, retrying"}}}}
+{"s": {"method": "error", "params": {"threadId": "thr_fail", "turnId": "turn_1", "willRetry": false, "error": {"message": "usage limit reached"}}}}
+{"s": {"method": "turn/completed", "params": {"threadId": "thr_fail", "turn": {"id": "turn_1", "items": [], "status": "failed", "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}}}}

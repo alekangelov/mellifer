@@ -1,0 +1,18 @@
+// A worker turn that edits a file, runs the tests and finishes.
+{"c": {"method": "initialize", "params": {"clientInfo": {"name": "mellifer"}}}}
+{"s": {"id": "$initialize", "result": {"userAgent": "codex_cli_rs/0.0.0 (fake)"}}}
+{"c": {"method": "initialized"}}
+{"c": {"method": "thread/start", "params": {"approvalPolicy": "never", "sandbox": "workspace-write", "developerInstructions": "*"}}}
+{"s": {"id": "$thread/start", "result": {"thread": {"id": "thr_happy", "preview": "", "modelProvider": "openai", "createdAt": 1766200000}, "model": "gpt-5-codex", "approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}}}}
+{"s": {"method": "thread/started", "params": {"thread": {"id": "thr_happy"}}}}
+{"c": {"method": "turn/start", "params": {"threadId": "thr_happy", "input": [{"type": "text", "text": "*"}]}}}
+{"s": {"id": "$turn/start", "result": {"turn": {"id": "turn_1", "items": [], "status": "inProgress", "error": null}}}}
+{"s": {"method": "turn/started", "params": {"threadId": "thr_happy", "turn": {"id": "turn_1", "items": [], "status": "inProgress", "error": null}}}}
+{"s": {"method": "item/started", "params": {"threadId": "thr_happy", "turnId": "turn_1", "item": {"type": "fileChange", "id": "fc_1", "changes": [{"path": "src/lib.rs", "kind": "update", "diff": "-a\n+b\n"}], "status": "inProgress"}}}}
+{"s": {"method": "item/completed", "params": {"threadId": "thr_happy", "turnId": "turn_1", "item": {"type": "fileChange", "id": "fc_1", "changes": [{"path": "src/lib.rs", "kind": "update", "diff": "-a\n+b\n"}], "status": "completed"}}}}
+{"s": {"method": "item/commandExecution/outputDelta", "params": {"threadId": "thr_happy", "turnId": "turn_1", "itemId": "ce_1", "delta": "ok\n"}}}
+{"s": {"method": "item/completed", "params": {"threadId": "thr_happy", "turnId": "turn_1", "item": {"type": "commandExecution", "id": "ce_1", "command": "cargo test", "cwd": "/w", "status": "completed", "exitCode": 0, "aggregatedOutput": "ok\n", "durationMs": 1200}}}}
+{"s": {"method": "item/agentMessage/delta", "params": {"threadId": "thr_happy", "turnId": "turn_1", "itemId": "msg_1", "delta": "Fixed "}}}
+{"s": {"method": "item/completed", "params": {"threadId": "thr_happy", "turnId": "turn_1", "item": {"type": "agentMessage", "id": "msg_1", "text": "Fixed the off-by-one in src/lib.rs; cargo test passes."}}}}
+{"s": {"method": "thread/tokenUsage/updated", "params": {"threadId": "thr_happy", "turnId": "turn_1", "tokenUsage": {"total": {"totalTokens": 5300, "inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 300, "reasoningOutputTokens": 120}, "last": {"totalTokens": 5300, "inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 300, "reasoningOutputTokens": 120}, "modelContextWindow": 272000}}}}
+{"s": {"method": "turn/completed", "params": {"threadId": "thr_happy", "turn": {"id": "turn_1", "items": [], "status": "completed", "error": null}}}}

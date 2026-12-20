@@ -201,9 +201,8 @@ verified and the mistakes to avoid. Re-check versions; they move.
   (haiku, $0.006, no denials) created goal #4, which the crew finished ($0.25).
 - Keep-awake: `caffeinate -s -w <melliferd pid>` only prevents system sleep on AC power, which is
   the rule we want. Seen in `pmset -g assertions` while a run was live; gone once runs ended.
-- Codex runner: not done. `codex` is not installed here and needs the user's own sign-in, so
-  `codex app-server` could not be driven or recorded. Generate the exact protocol types with the
-  installed binary (`codex app-server generate-json-schema`) before writing `runner-codex`.
+- Codex runner: built against fakes only (see "Codex runner" below). `codex` is still not
+  installed here, so `codex app-server` has not been driven or recorded for real.
 
 ## Proof command sandbox (after the security review of merge.rs)
 
@@ -276,3 +275,42 @@ verified and the mistakes to avoid. Re-check versions; they move.
   agent could influence.
 - Audit "merges" are the daemon's closing check-in ("Goal #N is ready for
   review" / "is merged on branch"), not every line that says "merging".
+
+## Codex runner (2026-12-20, fakes only; `codex` not installed on this Mac)
+- `crates/runner-codex` mirrors runner-claude: `RunConfig` / `Run::spawn` / `next_raw` /
+  `Stopper` / `wait() -> Outcome` (`session_id()` = thread id, `cost_usd()` = 0, tokens in `usage`).
+  It runs `<codex_bin> app-server` in its own process group, cwd = the worktree, and speaks the
+  protocol above: `initialize` → `initialized` → `thread/start {cwd, approvalPolicy:"never",
+  sandbox:"workspace-write", model?, developerInstructions?}` or `thread/resume {threadId, cwd,
+  approvalPolicy, sandbox, model?}` → `turn/start`. Ends on `turn/completed`, then closes stdin so
+  the server exits; SIGINTs the group if it hasn't after `stop_grace` (10 s).
+- Every server→client request ending `/requestApproval` gets `{decision:"decline"}` and is
+  stored as a denial `{tool_name:"commandExecution"|"fileChange", tool_input: params}` (same shape
+  as claude's). Old names `execCommandApproval`/`applyPatchApproval` get `"denied"`. Anything
+  else gets a JSON-RPC error -32601. `…/delta` / `…Delta` notifications are recorded but not
+  returned; the daemon also drops `account/*` notifications (the user's plan and rate limits).
+- Stop = `turn/interrupt {threadId, turnId}` (deferred until `turn/start` answers if needed),
+  then SIGINT to the group after the grace period. Never SIGTERM.
+- `codex` not on PATH → spawn ENOENT → `Error::NotInstalled`, shown as "codex is not installed;
+  install it and sign in inside codex": the run fails with that text and it lands in the check-in.
+- Daemon: crews have an `agent` column (migration 2, `DEFAULT 'claude'`, so old databases load).
+  `crew.add`/`crew.update` take `agent`; `crew.*` replies are the crew's fields plus `agent`
+  (`CrewInfo`, flattened), so clients reading a plain `Crew` still work. `core::Crew` itself has no
+  `agent` field yet because the app builds `Crew` literals. CLI: `mellifer crew add … --agent codex`,
+  `crew set … --agent`. `MELLIFER_CODEX` overrides the binary.
+- Only workers use the crew's agent. **The lead always plans on claude** (it needs `--json-schema`),
+  and the lead's optional per-task `agent` is ignored (it can't know what's installed). A codex
+  crew's `model` is a codex model, so its lead gets no `--model`.
+- Workers keep the same flow: same worktree, prompt and `WORKER_SYSTEM_PROMPT` (as
+  `developerInstructions`), same check-ins, the plumbing commit fallback, merge and proof.
+- Tests: `tests/fixtures/codex/fake_codex.py` replays a `*.jsonl` conversation (`{"c":…}` = what the
+  client must send, subset match, `"*"` = anything; `{"s":…}` = what the server sends, `"id":"$<method>"`
+  answers the client's request; `{"do":{"write"|"sleep"}}`), logs what the client sent, exits 3 on a
+  mismatch and 130 on SIGINT. `RunConfig::record_to` writes the same `{"c"}/{"s"}` format, so a real
+  recording can become a fixture (sanitize it first: thread ids, paths, account notices).
+- **Unverified until a real `codex` runs here:** the exact result shapes (`thread.id`, `turn.id`),
+  whether `thread/resume` accepts `approvalPolicy`/`sandbox`/`cwd`, the `error` and
+  `thread/tokenUsage/updated` param shapes, and whether codex's `workspace-write` sandbox lets
+  `git commit` work in a linked worktree (its `.git` admin dir is outside the cwd; if not, the
+  daemon's commit fallback commits the work). First real check: generate the schema with the
+  installed binary (`codex app-server generate-json-schema`) and diff it against `runner-codex/src`, then one recorded run.

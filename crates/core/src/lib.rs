@@ -89,7 +89,10 @@ str_enum!(
 );
 
 str_enum!(
+    /// Which coding agent a run uses. Crews default to claude.
+    #[derive(Default)]
     Agent {
+        #[default]
         Claude = "claude",
         Codex = "codex",
     }

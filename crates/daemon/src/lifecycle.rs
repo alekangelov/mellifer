@@ -130,8 +130,8 @@ fn stop_live(d: &Daemon, run_ids: &[Id]) {
     for id in run_ids {
         if let Some(l) = live.get_mut(id) {
             l.stop_requested = true;
-            if let Some(s) = l.stopper {
-                let _ = s.stop();
+            if let Some(s) = &l.stopper {
+                s.stop();
             }
         }
     }
@@ -323,13 +323,16 @@ fn start_plan(d: &Daemon, goal: &Goal, lead: &Run, plan: &LeadPlan) -> Result<()
     let crew = d.db(|s| s.crew(goal.crew_id))?;
     d.db(|s| {
         s.set_goal_plan(goal.id, &plan.summary)?;
+        // Workers use the crew's agent. The plan schema lets the lead name
+        // one per task, but the lead doesn't know which agents are installed
+        // and signed in here, so that choice is ignored.
+        let agent = s.crew_agent(goal.crew_id)?;
         for t in &plan.tasks {
             s.insert_run(&NewRun {
                 crew_id: goal.crew_id,
                 goal_id: Some(goal.id),
                 kind: RunKind::Worker,
-                // Codex comes in step 7; until then every task runs on claude.
-                agent: Agent::Claude,
+                agent,
                 title: t.title.trim().to_string(),
                 prompt: mellifer_core::plan::worker_prompt(goal, t),
                 attempt: 1,

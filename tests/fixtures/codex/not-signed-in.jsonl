@@ -1,0 +1,6 @@
+// thread/start is refused (e.g. codex is not signed in).
+{"c": {"method": "initialize"}}
+{"s": {"id": "$initialize", "result": {"userAgent": "codex_cli_rs/0.0.0 (fake)"}}}
+{"c": {"method": "initialized"}}
+{"c": {"method": "thread/start"}}
+{"s": {"id": "$thread/start", "error": {"code": -32600, "message": "not logged in; run codex login"}}}

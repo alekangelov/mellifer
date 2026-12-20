@@ -1,0 +1,10 @@
+// Resume an earlier thread and finish it.
+{"c": {"method": "initialize"}}
+{"s": {"id": "$initialize", "result": {"userAgent": "codex_cli_rs/0.0.0 (fake)"}}}
+{"c": {"method": "initialized"}}
+{"c": {"method": "thread/resume", "params": {"threadId": "thr_old", "approvalPolicy": "never", "sandbox": "workspace-write"}}}
+{"s": {"id": "$thread/resume", "result": {"thread": {"id": "thr_old"}}}}
+{"c": {"method": "turn/start", "params": {"threadId": "thr_old", "input": [{"type": "text", "text": "carry on"}]}}}
+{"s": {"id": "$turn/start", "result": {"turn": {"id": "turn_2", "items": [], "status": "inProgress"}}}}
+{"s": {"method": "item/completed", "params": {"threadId": "thr_old", "turnId": "turn_2", "item": {"type": "agentMessage", "id": "m", "text": "Picked up where I left off."}}}}
+{"s": {"method": "turn/completed", "params": {"threadId": "thr_old", "turn": {"id": "turn_2", "items": [], "status": "completed", "error": null}}}}

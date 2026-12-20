@@ -106,6 +106,8 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX checkins_crew ON checkins(crew_id, id);
     "#,
+    // 2: which agent a crew's workers use; old crews stay on claude
+    "ALTER TABLE crews ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';",
 ];
 
 /// Fields for a new crew.
@@ -118,6 +120,8 @@ pub struct NewCrew {
     pub max_parallel: u32,
     pub default_budget_usd: f64,
     pub model: Option<String>,
+    /// Agent for the crew's worker runs (the lead always runs on claude).
+    pub agent: Agent,
 }
 
 impl NewCrew {
@@ -130,6 +134,7 @@ impl NewCrew {
             max_parallel: 3,
             default_budget_usd: 10.0,
             model: None,
+            agent: Agent::Claude,
         }
     }
 }
@@ -304,8 +309,8 @@ impl Store {
             return Err(Error::Invalid(format!("crew {:?} already exists", c.name)));
         }
         self.conn.execute(
-            "INSERT INTO crews (name, repo, test_cmd, checkin_minutes, max_parallel, default_budget_usd, model, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO crews (name, repo, test_cmd, checkin_minutes, max_parallel, default_budget_usd, model, created_at, agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 c.name,
                 c.repo.to_string_lossy(),
@@ -314,7 +319,8 @@ impl Store {
                 c.max_parallel.max(1),
                 c.default_budget_usd,
                 c.model,
-                now()
+                now(),
+                c.agent.as_str()
             ],
         )?;
         self.crew(self.conn.last_insert_rowid())
@@ -359,6 +365,29 @@ impl Store {
             return Err(Error::NotFound(format!("crew {}", c.id)));
         }
         self.crew(c.id)
+    }
+
+    /// The agent a crew's worker runs use.
+    pub fn crew_agent(&self, crew_id: Id) -> Result<Agent> {
+        let a: Option<String> = self
+            .conn
+            .query_row("SELECT agent FROM crews WHERE id=?1", [crew_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let a = a.ok_or_else(|| Error::NotFound(format!("crew {crew_id}")))?;
+        Agent::parse(&a).ok_or_else(|| Error::Invalid(format!("crew {crew_id} has agent {a:?}")))
+    }
+
+    pub fn set_crew_agent(&self, crew_id: Id, agent: Agent) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE crews SET agent=?2 WHERE id=?1",
+            params![crew_id, agent.as_str()],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("crew {crew_id}")));
+        }
+        Ok(())
     }
 
     pub fn last_checkin_at(&self, crew_id: Id) -> Result<Option<i64>> {
@@ -734,6 +763,36 @@ mod tests {
         assert_eq!(s.crew_by_name("web").unwrap().unwrap().id, crew.id);
         assert!(s.crew_by_name("nope").unwrap().is_none());
         assert!(matches!(s.crew(99), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn crew_agent_defaults_to_claude_and_old_crews_load() {
+        let (s, crew) = store_with_crew();
+        assert_eq!(s.crew_agent(crew.id).unwrap(), Agent::Claude);
+        s.set_crew_agent(crew.id, Agent::Codex).unwrap();
+        assert_eq!(s.crew_agent(crew.id).unwrap(), Agent::Codex);
+        let mut c = NewCrew::new("cx", "/r");
+        c.agent = Agent::Codex;
+        let cx = s.add_crew(&c).unwrap();
+        assert_eq!(s.crew_agent(cx.id).unwrap(), Agent::Codex);
+        assert!(matches!(s.crew_agent(99), Err(Error::NotFound(_))));
+
+        // A database from before the agent column: its crews are claude crews.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO crews (name, repo, created_at) VALUES ('old', '/r', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&p).unwrap();
+        let old = s.crew_by_name("old").unwrap().unwrap();
+        assert_eq!(s.crew_agent(old.id).unwrap(), Agent::Claude);
     }
 
     #[test]

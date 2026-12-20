@@ -1,12 +1,14 @@
-//! Run one queued run: make its worktree, start `claude -p`, store its
-//! events, record how it ended and hand over to the lifecycle.
+//! Run one queued run: make its worktree, start `claude -p` (or, for a
+//! codex crew's workers, `codex app-server`), store its events, record how
+//! it ended and hand over to the lifecycle.
 
 use mellifer_core::plan::{LEAD_SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT};
-use mellifer_core::{Crew, Id, Run, RunKind, RunStatus, lead_schema, run_branch};
+use mellifer_core::{Agent, Crew, Id, Run, RunKind, RunStatus, lead_schema, run_branch};
 use mellifer_runner_claude::{Event, Outcome, Run as ClaudeRun, RunConfig};
+use mellifer_runner_codex as codex;
 use mellifer_store::RunEnd;
 
-use crate::{Daemon, Error, Result, lifecycle};
+use crate::{Daemon, Error, Result, Stopper, lifecycle};
 
 const RESUME_PROMPT: &str =
     "You were interrupted. Continue the task where you left off, then finish as instructed.";
@@ -40,13 +42,24 @@ pub fn sandbox_settings(auto_allow_bash: bool) -> String {
     .to_string()
 }
 
-/// The `claude` command line for a run.
-pub fn run_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> RunConfig {
+/// The `claude` command line for a run. `crew_agent` is the agent the crew's
+/// workers use: a codex crew's model names a codex model, so its claude lead
+/// runs on the user's default claude model.
+pub fn run_config(
+    d: &Daemon,
+    run: &Run,
+    crew: &Crew,
+    crew_agent: Agent,
+    cwd: &std::path::Path,
+) -> RunConfig {
     let resuming = run.session_id.is_some();
     let mut cfg = RunConfig::new(cwd, if resuming { RESUME_PROMPT } else { &run.prompt });
     cfg.claude_bin = d.inner.cfg.claude_bin.clone();
     cfg.resume = run.session_id.clone();
-    cfg.model = crew.model.clone();
+    cfg.model = match crew_agent {
+        Agent::Claude => crew.model.clone(),
+        Agent::Codex => None,
+    };
     match run.kind {
         RunKind::Lead => {
             // Read-only: anything not listed is denied, not guessed at. No
@@ -85,6 +98,20 @@ pub fn run_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> 
             cfg.append_system_prompt = Some(WORKER_SYSTEM_PROMPT.into());
         }
     }
+    cfg
+}
+
+/// The `codex app-server` session for a codex worker: same worktree, same
+/// prompt and worker instructions. `approvalPolicy: never` with the
+/// `workspace-write` sandbox: writes only in the worktree, no network, and
+/// nothing escalates (any approval request that still comes is declined).
+pub fn codex_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> codex::RunConfig {
+    let resuming = run.session_id.is_some();
+    let mut cfg = codex::RunConfig::new(cwd, if resuming { RESUME_PROMPT } else { &run.prompt });
+    cfg.codex_bin = d.inner.cfg.codex_bin.clone();
+    cfg.resume = run.session_id.clone();
+    cfg.model = crew.model.clone();
+    cfg.developer_instructions = Some(WORKER_SYSTEM_PROMPT.into());
     cfg
 }
 
@@ -135,13 +162,13 @@ fn error_text(o: &Outcome) -> Option<String> {
     })
 }
 
-fn set_stopper(d: &Daemon, id: Id, run: &ClaudeRun) {
+fn set_stopper(d: &Daemon, id: Id, stopper: Stopper) {
     let mut live = d.inner.live.lock().unwrap_or_else(|p| p.into_inner());
     let l = live.entry(id).or_default();
-    l.stopper = Some(run.stopper());
     if l.stop_requested {
-        let _ = run.stopper().stop();
+        stopper.stop();
     }
+    l.stopper = Some(stopper);
 }
 
 fn stop_was_requested(d: &Daemon, id: Id) -> bool {
@@ -152,12 +179,29 @@ fn stop_was_requested(d: &Daemon, id: Id) -> bool {
         .unwrap_or(false)
 }
 
-async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, RunEnd)> {
-    let (cwd, branch) = prepare_cwd(run, crew)?;
-    d.db(|s| s.start_run(run.id, Some(&cwd), branch.as_deref()))?;
-    let cfg = run_config(d, run, crew, &cwd);
+/// How an agent run ended, whichever agent ran it.
+struct Ended {
+    session_id: Option<String>,
+    cost_usd: f64,
+    result_text: Option<String>,
+    structured: Option<serde_json::Value>,
+    denials: serde_json::Value,
+    succeeded: bool,
+    /// The agent says it was cut off (SIGINT or `turn/interrupt`).
+    aborted: bool,
+    error: Option<String>,
+}
+
+async fn drive_claude(
+    d: &Daemon,
+    run: &Run,
+    crew: &Crew,
+    crew_agent: Agent,
+    cwd: &std::path::Path,
+) -> Result<Ended> {
+    let cfg = run_config(d, run, crew, crew_agent, cwd);
     let mut proc = ClaudeRun::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
-    set_stopper(d, run.id, &proc);
+    set_stopper(d, run.id, Stopper::Claude(proc.stopper()));
     let mut session_saved = false;
     while let Some((raw, ev)) = proc
         .next_raw()
@@ -180,20 +224,88 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
     // Anything the agent left running in its process group must not keep
     // changing the worktree while we read it.
     let _ = group.stop_group();
+    let r = out.result.as_ref();
+    Ok(Ended {
+        session_id: out.session_id.clone(),
+        cost_usd: out.cost_usd(),
+        result_text: r.and_then(|r| r.result.clone()),
+        structured: r.and_then(|r| r.structured_output.clone()),
+        denials: r
+            .map(|r| serde_json::to_value(&r.permission_denials).unwrap_or_default())
+            .unwrap_or_else(|| serde_json::json!([])),
+        succeeded: out.succeeded(),
+        aborted: r.and_then(|r| r.terminal_reason.as_deref()) == Some("aborted_streaming"),
+        error: error_text(&out),
+    })
+}
 
-    let aborted = out
-        .result
-        .as_ref()
-        .and_then(|r| r.terminal_reason.as_deref())
-        == Some("aborted_streaming");
-    let mut status = if out.succeeded() {
+/// Codex messages worth storing: not the account notices (plan and rate
+/// limits of the user's ChatGPT account are theirs, not the run's).
+fn keep_codex_event(ev: &codex::Event) -> bool {
+    match ev {
+        codex::Event::Other(v) => !v
+            .get("method")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.starts_with("account/")),
+        _ => true,
+    }
+}
+
+async fn drive_codex(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -> Result<Ended> {
+    let cfg = codex_config(d, run, crew, cwd);
+    let mut proc = codex::Run::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
+    set_stopper(d, run.id, Stopper::Codex(proc.stopper()));
+    let mut session_saved = false;
+    while let Some((raw, ev)) = proc
+        .next_raw()
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+    {
+        if !session_saved && let codex::Event::ThreadStarted { thread_id } = &ev {
+            d.db(|s| s.set_run_session(run.id, thread_id))?;
+            session_saved = true;
+        }
+        if keep_codex_event(&ev) {
+            d.db(|s| s.append_event(run.id, &raw))?;
+        }
+    }
+    let group = proc.stopper();
+    let out = proc
+        .wait()
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let _ = group.stop_group();
+    Ok(Ended {
+        session_id: out.session_id().map(str::to_string),
+        cost_usd: out.cost_usd(),
+        result_text: out.result_text().map(str::to_string),
+        structured: None,
+        denials: serde_json::to_value(&out.denials).unwrap_or_else(|_| serde_json::json!([])),
+        succeeded: out.succeeded(),
+        aborted: out.interrupted(),
+        error: out.error_text(),
+    })
+}
+
+async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, RunEnd)> {
+    let crew_agent = d.db(|s| s.crew_agent(crew.id))?;
+    let (cwd, branch) = prepare_cwd(run, crew)?;
+    d.db(|s| s.start_run(run.id, Some(&cwd), branch.as_deref()))?;
+    // The lead always plans on claude (it needs `--json-schema`).
+    let out = match (run.kind, run.agent) {
+        (RunKind::Worker, Agent::Codex) => drive_codex(d, run, crew, &cwd).await?,
+        _ => drive_claude(d, run, crew, crew_agent, &cwd).await?,
+    };
+
+    let mut status = if out.succeeded {
         RunStatus::Succeeded
-    } else if stop_was_requested(d, run.id) || aborted {
+    } else if stop_was_requested(d, run.id) || out.aborted {
         RunStatus::Stopped
     } else {
         RunStatus::Failed
     };
-    // A worker that forgot to commit still hands over its work.
+    // A worker that forgot to commit (or, under codex's sandbox, couldn't)
+    // still hands over its work.
     if status == RunStatus::Succeeded && run.kind == RunKind::Worker {
         let msg = format!(
             "mellifer: uncommitted work from run #{} ({})",
@@ -209,26 +321,23 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
                 status,
                 RunEnd {
                     session_id: out.session_id.clone(),
-                    cost_usd: out.cost_usd(),
+                    cost_usd: out.cost_usd,
                     error: Some(format!("could not commit the worker's changes: {e}")),
                     ..Default::default()
                 },
             ));
         }
     }
-    let r = out.result.as_ref();
     let end = RunEnd {
-        session_id: out.session_id.clone(),
-        cost_usd: out.cost_usd(),
-        result_text: r.and_then(|r| r.result.clone()),
-        structured: r.and_then(|r| r.structured_output.clone()),
-        denials: r
-            .map(|r| serde_json::to_value(&r.permission_denials).unwrap_or_default())
-            .unwrap_or_else(|| serde_json::json!([])),
-        error: if status == RunStatus::Stopped {
-            Some("stopped".into())
-        } else {
-            error_text(&out)
+        session_id: out.session_id,
+        cost_usd: out.cost_usd,
+        result_text: out.result_text,
+        structured: out.structured,
+        denials: out.denials,
+        error: match status {
+            RunStatus::Stopped => Some("stopped".into()),
+            RunStatus::Succeeded => None,
+            _ => out.error,
         },
     };
     Ok((status, end))
@@ -310,6 +419,7 @@ mod tests {
             db: home.join("m.db"),
             home,
             claude_bin: "claude".into(),
+            codex_bin: "codex".into(),
             gh_bin: "gh".into(),
             max_live: 1,
             tick: std::time::Duration::from_secs(1),
@@ -321,7 +431,13 @@ mod tests {
     #[test]
     fn lead_is_read_only_and_sandboxed() {
         let (_t, d) = daemon();
-        let cfg = run_config(&d, &run(RunKind::Lead), &crew(), std::path::Path::new("/r"));
+        let cfg = run_config(
+            &d,
+            &run(RunKind::Lead),
+            &crew(),
+            Agent::Claude,
+            std::path::Path::new("/r"),
+        );
         assert_eq!(cfg.permission_mode, "dontAsk");
         assert!(
             !cfg.allowed_tools
@@ -346,6 +462,7 @@ mod tests {
             &d,
             &run(RunKind::Worker),
             &crew(),
+            Agent::Claude,
             std::path::Path::new("/w"),
         );
         let s: serde_json::Value = serde_json::from_str(cfg.settings.as_deref().unwrap()).unwrap();
@@ -362,8 +479,43 @@ mod tests {
         let (_t, d) = daemon();
         let mut r = run(RunKind::Worker);
         r.session_id = Some("s1".into());
-        let cfg = run_config(&d, &r, &crew(), std::path::Path::new("/w"));
+        let cfg = run_config(&d, &r, &crew(), Agent::Claude, std::path::Path::new("/w"));
         assert_eq!(cfg.resume.as_deref(), Some("s1"));
         assert_eq!(cfg.prompt, RESUME_PROMPT);
+    }
+
+    #[test]
+    fn codex_worker_gets_same_prompt_in_the_sandbox() {
+        let (_t, d) = daemon();
+        let mut c = crew();
+        c.model = Some("gpt-5-codex".into());
+        let mut r = run(RunKind::Worker);
+        r.agent = Agent::Codex;
+        let cfg = codex_config(&d, &r, &c, std::path::Path::new("/w"));
+        assert_eq!(cfg.codex_bin, std::path::PathBuf::from("codex"));
+        assert_eq!(cfg.prompt, "--do it");
+        assert_eq!(cfg.approval_policy, "never");
+        assert_eq!(cfg.sandbox, "workspace-write");
+        assert_eq!(cfg.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(
+            cfg.developer_instructions.as_deref(),
+            Some(WORKER_SYSTEM_PROMPT)
+        );
+        assert_eq!(cfg.cwd, std::path::PathBuf::from("/w"));
+
+        r.session_id = Some("thr_1".into());
+        let cfg = codex_config(&d, &r, &c, std::path::Path::new("/w"));
+        assert_eq!(cfg.resume.as_deref(), Some("thr_1"));
+        assert_eq!(cfg.prompt, RESUME_PROMPT);
+
+        // The crew's model is a codex model, so its claude lead uses the default.
+        let lead = run_config(
+            &d,
+            &run(RunKind::Lead),
+            &c,
+            Agent::Codex,
+            std::path::Path::new("/r"),
+        );
+        assert_eq!(lead.model, None);
     }
 }

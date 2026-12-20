@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use mellifer_core::{self as core, CheckIn, Crew, Goal, Id, Run};
+pub use mellifer_core::{self as core, Agent, CheckIn, Crew, Goal, Id, Run};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,6 +141,9 @@ pub struct CrewAddParams {
     pub default_budget_usd: Option<f64>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Agent for the crew's workers; `None` means claude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
 }
 
 /// Change a crew. `None` keeps a field; `Some("")` clears `test_cmd`/`model`.
@@ -157,6 +160,20 @@ pub struct CrewUpdateParams {
     pub default_budget_usd: Option<f64>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+}
+
+/// What `crew.add`, `crew.list` and `crew.update` return: the crew's fields
+/// plus `agent` on the same object, so a client that reads it as a plain
+/// [`Crew`] still works.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CrewInfo {
+    #[serde(flatten)]
+    pub crew: Crew,
+    /// Agent for the crew's worker runs. Missing means claude.
+    #[serde(default)]
+    pub agent: Agent,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -351,6 +368,38 @@ mod tests {
         );
         let p: RunEventsParams = serde_json::from_str(r#"{"run_id":3}"#).unwrap();
         assert_eq!((p.after_seq, p.limit), (0, 500));
+    }
+
+    #[test]
+    fn crew_info_is_a_crew_with_an_agent() {
+        let crew = Crew {
+            id: 1,
+            name: "web".into(),
+            repo: "/r".into(),
+            test_cmd: None,
+            checkin_minutes: 240,
+            max_parallel: 3,
+            default_budget_usd: 10.0,
+            model: None,
+            created_at: 0,
+        };
+        let info = CrewInfo {
+            crew: crew.clone(),
+            agent: Agent::Codex,
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["agent"], "codex");
+        assert_eq!(v["name"], "web");
+        // Old clients read it as a plain crew.
+        assert_eq!(serde_json::from_value::<Crew>(v).unwrap(), crew);
+        // Old daemons send no agent: that's claude.
+        let old: CrewInfo = serde_json::from_value(serde_json::to_value(&crew).unwrap()).unwrap();
+        assert_eq!(old.agent, Agent::Claude);
+        let p: CrewAddParams = serde_json::from_str(r#"{"name":"x","repo":"/r"}"#).unwrap();
+        assert_eq!(p.agent, None);
+        let p: CrewAddParams =
+            serde_json::from_str(r#"{"name":"x","repo":"/r","agent":"codex"}"#).unwrap();
+        assert_eq!(p.agent, Some(Agent::Codex));
     }
 
     #[test]

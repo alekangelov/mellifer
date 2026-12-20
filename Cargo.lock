@@ -3334,6 +3334,7 @@ dependencies = [
  "mellifer-core",
  "mellifer-protocol",
  "mellifer-runner-claude",
+ "mellifer-runner-codex",
  "mellifer-store",
  "mellifer-worktree",
  "nix",
@@ -3371,6 +3372,14 @@ dependencies = [
 [[package]]
 name = "mellifer-runner-codex"
 version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "mellifer-store"

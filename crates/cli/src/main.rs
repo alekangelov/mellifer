@@ -6,9 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use mellifer_core::{CheckIn, Crew, Goal, GoalStatus, Run, RunKind, usd};
+use mellifer_core::{Agent, CheckIn, Crew, Goal, GoalStatus, Run, RunKind, usd};
 use mellifer_protocol::{
-    ChatListParams, ChatSendParams, Client, ClientError, CrewAddParams, CrewUpdateParams,
+    ChatListParams, ChatSendParams, Client, ClientError, CrewAddParams, CrewInfo, CrewUpdateParams,
     EventView, GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams, RunParams,
     StatusResult, TargetParams, method,
 };
@@ -107,6 +107,10 @@ enum CrewCmd {
         /// Model for this crew's runs (default: your claude default).
         #[arg(long)]
         model: Option<String>,
+        /// Agent for the crew's workers: claude (default) or codex. The lead
+        /// always plans on claude.
+        #[arg(long, value_parser = parse_agent)]
+        agent: Option<Agent>,
     },
     /// List crews.
     List,
@@ -123,7 +127,15 @@ enum CrewCmd {
         checkin: Option<u32>,
         #[arg(long)]
         model: Option<String>,
+        /// claude or codex.
+        #[arg(long, value_parser = parse_agent)]
+        agent: Option<Agent>,
     },
+}
+
+fn parse_agent(s: &str) -> Result<Agent, String> {
+    Agent::parse(&s.to_ascii_lowercase())
+        .ok_or_else(|| format!("unknown agent {s:?}: use claude or codex"))
 }
 
 #[derive(Subcommand)]
@@ -296,6 +308,9 @@ fn print_checkin(c: &CheckIn) {
 
 /// One line per interesting event.
 fn event_line(e: &Value) -> Option<String> {
+    if let Some(m) = e.get("method").and_then(Value::as_str) {
+        return codex_event_line(m, e.get("params").unwrap_or(&Value::Null));
+    }
     let ty = e.get("type")?.as_str()?;
     match ty {
         "system" if e.get("subtype")?.as_str()? == "init" => Some(format!(
@@ -337,6 +352,51 @@ fn event_line(e: &Value) -> Option<String> {
                 Some(n) if n > 0 => format!(" · {n} denied"),
                 _ => String::new(),
             }
+        )),
+        _ => None,
+    }
+}
+
+/// A line for a stored `codex app-server` message (a Codex run's events).
+fn codex_event_line(method: &str, p: &Value) -> Option<String> {
+    let one_line =
+        |s: &str| -> String { s.lines().next().unwrap_or("").chars().take(100).collect() };
+    match method {
+        "item/completed" => {
+            let item = p.get("item")?;
+            match item["type"].as_str()? {
+                "agentMessage" => Some(item["text"].as_str()?.trim().to_string()),
+                "commandExecution" => Some(format!(
+                    "→ command {}{}",
+                    one_line(item["command"].as_str().unwrap_or("")),
+                    item["exitCode"]
+                        .as_i64()
+                        .map(|c| format!(" (exit {c})"))
+                        .unwrap_or_default()
+                )),
+                "fileChange" => {
+                    let paths: Vec<&str> = item["changes"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|c| c["path"].as_str())
+                        .collect();
+                    Some(format!("→ edit {}", paths.join(", ")))
+                }
+                _ => None,
+            }
+        }
+        "turn/completed" => Some(format!(
+            "result: {}{}",
+            p.pointer("/turn/status")?.as_str()?,
+            p.pointer("/turn/error/message")
+                .and_then(Value::as_str)
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default()
+        )),
+        m if m.ends_with("/requestApproval") => Some(format!(
+            "denied {}",
+            m.trim_start_matches("item/")
+                .trim_end_matches("/requestApproval")
         )),
         _ => None,
     }
@@ -385,7 +445,7 @@ fn crew_for_cwd(c: &mut Client) -> Res<String> {
         name = format!("{base}-{n}");
         n += 1;
     }
-    let added: Crew = c.call(
+    let added: CrewInfo = c.call(
         method::CREW_ADD,
         CrewAddParams {
             name,
@@ -395,8 +455,10 @@ fn crew_for_cwd(c: &mut Client) -> Res<String> {
             max_parallel: None,
             default_budget_usd: None,
             model: None,
+            agent: None,
         },
     )?;
+    let added = added.crew;
     eprintln!(
         "Added crew {} for {} (set a test command: mellifer crew set {} --test '<cmd>').",
         added.name,
@@ -547,10 +609,11 @@ fn run(cli: Cli) -> Res<()> {
             budget,
             checkin,
             model,
+            agent,
         }) => {
             let repo =
                 std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
-            let c: Crew = client()?.call(
+            let info: CrewInfo = client()?.call(
                 method::CREW_ADD,
                 CrewAddParams {
                     name,
@@ -560,12 +623,15 @@ fn run(cli: Cli) -> Res<()> {
                     max_parallel: parallel,
                     default_budget_usd: budget,
                     model,
+                    agent,
                 },
             )?;
+            let c = info.crew;
             println!(
-                "Crew {} on {} (up to {} at once, goals {} by default{}).",
+                "Crew {} on {} ({} workers, up to {} at once, goals {} by default{}).",
                 c.name,
                 c.repo.display(),
+                info.agent,
                 c.max_parallel,
                 usd(c.default_budget_usd),
                 c.test_cmd
@@ -574,10 +640,10 @@ fn run(cli: Cli) -> Res<()> {
             );
         }
         Cmd::Crew(CrewCmd::List) => {
-            let crews: Vec<Crew> = client()?.call(method::CREW_LIST, ())?;
-            for c in crews {
+            let crews: Vec<CrewInfo> = client()?.call(method::CREW_LIST, ())?;
+            for CrewInfo { crew: c, agent } in crews {
                 println!(
-                    "{:<12} {}  parallel {}  budget {}  test {}",
+                    "{:<12} {}  {agent}  parallel {}  budget {}  test {}",
                     c.name,
                     c.repo.display(),
                     c.max_parallel,
@@ -593,8 +659,9 @@ fn run(cli: Cli) -> Res<()> {
             budget,
             checkin,
             model,
+            agent,
         }) => {
-            let c: Crew = client()?.call(
+            let c: CrewInfo = client()?.call(
                 method::CREW_UPDATE,
                 CrewUpdateParams {
                     name,
@@ -603,9 +670,10 @@ fn run(cli: Cli) -> Res<()> {
                     max_parallel: parallel,
                     default_budget_usd: budget,
                     model,
+                    agent,
                 },
             )?;
-            println!("Updated {}.", c.name);
+            println!("Updated {} ({} workers).", c.crew.name, c.agent);
         }
         Cmd::Daemon(DaemonCmd::Start) => match Client::connect_default() {
             Ok(_) => println!("melliferd is already running."),
@@ -661,6 +729,43 @@ mod tests {
             "result: ok · 3 turns · $0.50 · 1 denied"
         );
         assert!(event_line(&serde_json::json!({"type":"rate_limit_event"})).is_none());
+    }
+
+    #[test]
+    fn codex_event_lines() {
+        let line = |v: serde_json::Value| event_line(&v);
+        assert_eq!(
+            line(
+                serde_json::json!({"method":"item/completed","params":{"item":
+                {"type":"commandExecution","command":"cargo test","exitCode":0}}})
+            )
+            .unwrap(),
+            "→ command cargo test (exit 0)"
+        );
+        assert_eq!(
+            line(
+                serde_json::json!({"method":"item/completed","params":{"item":
+                {"type":"agentMessage","text":" done "}}})
+            )
+            .unwrap(),
+            "done"
+        );
+        assert_eq!(
+            line(
+                serde_json::json!({"method":"turn/completed","params":{"turn":
+                {"status":"failed","error":{"message":"limit"}}}})
+            )
+            .unwrap(),
+            "result: failed · limit"
+        );
+        assert_eq!(
+            line(
+                serde_json::json!({"id":0,"method":"item/fileChange/requestApproval","params":{}})
+            )
+            .unwrap(),
+            "denied fileChange"
+        );
+        assert!(line(serde_json::json!({"method":"turn/started","params":{}})).is_none());
     }
 
     #[test]

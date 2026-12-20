@@ -83,6 +83,30 @@ echo "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session
     path
 }
 
+fn codex_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/codex")
+        .join(name)
+}
+
+/// A fake `codex app-server` (tests/fixtures/codex/fake_codex.py) replaying
+/// `fixtures` in turn: the first run gets the first, the next run the next.
+fn fake_codex(dir: &Path, fixtures: &[&str]) {
+    let mut body = String::from(
+        "#!/bin/sh\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
+    );
+    for (i, f) in fixtures.iter().enumerate() {
+        body.push_str(&format!(
+            "  {i}) exec python3 '{}' '{}' '{}' \"$@\";;\n",
+            codex_fixture("fake_codex.py").display(),
+            codex_fixture(f).display(),
+            dir.join("codex.log").display()
+        ));
+    }
+    body.push_str("esac\necho 'fake codex: no more fixtures' >&2\nexit 9\n");
+    write_exe(&dir.join("codex"), &body);
+}
+
 fn set_plan(dir: &Path, titles: &[&str]) {
     let tasks: Vec<Value> = titles
         .iter()
@@ -101,6 +125,12 @@ struct Env {
 }
 
 fn setup(lead_cost: f64, test_cmd: &str) -> Env {
+    setup_with(lead_cost, test_cmd, "claude")
+}
+
+/// `agent` is the crew's worker agent. A codex crew runs `<dir>/codex`,
+/// which a test writes with [`fake_codex`] (or leaves missing).
+fn setup_with(lead_cost: f64, test_cmd: &str, agent: &str) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let origin = dir.join("origin.git");
@@ -128,6 +158,7 @@ fn setup(lead_cost: f64, test_cmd: &str) -> Env {
         db: home.join("mellifer.db"),
         home,
         claude_bin: claude,
+        codex_bin: dir.join("codex"),
         gh_bin: gh,
         max_live: 6,
         tick: Duration::from_millis(50),
@@ -137,7 +168,7 @@ fn setup(lead_cost: f64, test_cmd: &str) -> Env {
     call(
         &d,
         method::CREW_ADD,
-        json!({"name": "web", "repo": repo, "test_cmd": test_cmd, "max_parallel": 2}),
+        json!({"name": "web", "repo": repo, "test_cmd": test_cmd, "max_parallel": 2, "agent": agent}),
     );
     Env {
         _tmp: tmp,
@@ -431,6 +462,143 @@ async fn chat_commands() {
     api::chat_send(&e.d, "web", "/pause").unwrap();
     assert_eq!(goal_status(&e.d, goals[0].id), GoalStatus::Paused);
     assert!(api::chat_send(&e.d, "nope", "hi").is_err());
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_crew_workers_run_through_app_server() {
+    let e = setup_with(0.2, "test -f codex-did-it.txt && echo proof-ok", "codex");
+    fake_codex(&e.dir, &["daemon-worker.jsonl"]);
+    set_plan(&e.dir, &["codex task"]);
+    let crews = call(&e.d, method::CREW_LIST, Value::Null);
+    assert_eq!(crews[0]["agent"], "codex");
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "Codex goal"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+
+    let runs = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    let lead = runs.iter().find(|r| r.kind == RunKind::Lead).unwrap();
+    assert_eq!(lead.agent, mellifer_core::Agent::Claude);
+    let w = runs.iter().find(|r| r.kind == RunKind::Worker).unwrap();
+    assert_eq!(w.agent, mellifer_core::Agent::Codex);
+    assert_eq!(w.status, RunStatus::Succeeded);
+    assert_eq!(w.session_id.as_deref(), Some("thr_worker"));
+    assert_eq!(w.result_text.as_deref(), Some("Wrote codex-did-it.txt."));
+    assert_eq!(w.cost_usd, 0.0);
+    assert_eq!(w.denial_count(), 1);
+    assert_eq!(w.denials[0]["tool_name"], "commandExecution");
+
+    // The worker ran in its own worktree with the worker prompt.
+    let sent = std::fs::read_to_string(e.dir.join("codex.log")).unwrap();
+    assert!(sent.contains("codex task"), "{sent}");
+    assert!(sent.contains("You are a worker in a crew"), "{sent}");
+    assert!(sent.contains(".mellifer-worktrees/web"), "{sent}");
+
+    // Its events are stored; account notices and deltas are not.
+    let evs = e.d.db(|s| s.events(w.id, 0, 100)).unwrap();
+    assert!(evs.iter().any(|ev| ev.json.contains("turn/completed")));
+    assert!(!evs.iter().any(|ev| ev.json.contains("account/")));
+
+    // The daemon committed the uncommitted file, merged it and proved it.
+    let goal = e.d.db(|s| s.goal(gid)).unwrap();
+    let branch = goal.branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    assert!(files.contains("codex-did-it.txt"), "{files}");
+    assert!(goal.pr_url.is_some());
+    let text: Vec<String> = chat(&e.d).into_iter().map(|(_, t)| t).collect();
+    assert!(
+        text.iter()
+            .any(|t| t.starts_with("✓ ") && t.contains("1 permission denial")),
+        "{text:?}"
+    );
+    assert!(text.iter().any(|t| t.contains("Tests passed")), "{text:?}");
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_pause_interrupts_and_resume_continues_thread() {
+    let e = setup_with(0.01, "", "codex");
+    fake_codex(&e.dir, &["daemon-interrupt.jsonl", "daemon-resume.jsonl"]);
+    set_plan(&e.dir, &["slow codex job"]);
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "slow codex goal"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    let worker = || {
+        e.d.db(|s| s.runs_for_goal(gid))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == RunKind::Worker)
+    };
+    wait_for("worker running", || {
+        worker().is_some_and(|w| w.status == RunStatus::Running && w.session_id.is_some())
+    })
+    .await;
+    // Wait until the turn is started, so the pause becomes turn/interrupt.
+    let log = e.dir.join("codex.log");
+    wait_for("turn started", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("turn/start"))
+    })
+    .await;
+    call(&e.d, method::PAUSE, json!({"goal_id": gid}));
+    wait_for("worker stopped", || {
+        worker().unwrap().status == RunStatus::Stopped
+    })
+    .await;
+    assert_eq!(goal_status(&e.d, gid), GoalStatus::Paused);
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("turn/interrupt"), "{sent}");
+
+    api::chat_send(&e.d, "web", &format!("/resume #{gid}")).unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+    let w = worker().unwrap();
+    assert_eq!(w.status, RunStatus::Succeeded);
+    assert_eq!(w.session_id.as_deref(), Some("thr_slow"));
+    let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    assert!(files.contains("resumed-by-codex.txt"), "{files}");
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_codex_fails_with_a_clear_check_in() {
+    // No fake codex is written: `<dir>/codex` doesn't exist.
+    let e = setup_with(0.01, "", "codex");
+    set_plan(&e.dir, &["needs codex"]);
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "no codex"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("goal failed", || {
+        goal_status(&e.d, gid) == GoalStatus::Failed
+    })
+    .await;
+    let w = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    let w = w.iter().find(|r| r.kind == RunKind::Worker).unwrap();
+    assert_eq!(
+        w.error.as_deref(),
+        Some("codex is not installed; install it and sign in inside codex")
+    );
+    let text: Vec<String> = chat(&e.d).into_iter().map(|(_, t)| t).collect();
+    assert!(
+        text.iter()
+            .any(|t| t.contains("codex is not installed; install it and sign in inside codex")),
+        "{text:?}"
+    );
     e.d.request_shutdown();
     srv.await.unwrap();
 }

@@ -20,6 +20,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 mellifer-core = { version = "0.1.0", path = "../core" }
 mellifer-protocol = { version = "0.1.0", path = "../protocol" }
 mellifer-runner-claude = { version = "0.1.0", path = "../runner-claude" }
+mellifer-runner-codex = { version = "0.1.0", path = "../runner-codex" }
 mellifer-store = { version = "0.1.0", path = "../store" }
 mellifer-worktree = { version = "0.1.0", path = "../worktree" }
 nix = { version = "0.32.0", features = ["process", "signal", "hostname", "fs", "user"] }

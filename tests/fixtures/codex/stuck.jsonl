@@ -1,0 +1,9 @@
+// The server takes turn/interrupt but never ends the turn: the client must SIGINT it.
+{"c": {"method": "initialize"}}
+{"s": {"id": "$initialize", "result": {"userAgent": "codex_cli_rs/0.0.0 (fake)"}}}
+{"c": {"method": "initialized"}}
+{"c": {"method": "thread/start"}}
+{"s": {"id": "$thread/start", "result": {"thread": {"id": "thr_stuck"}}}}
+{"c": {"method": "turn/start"}}
+{"s": {"id": "$turn/start", "result": {"turn": {"id": "turn_1", "items": [], "status": "inProgress"}}}}
+{"c": {"method": "turn/interrupt"}}

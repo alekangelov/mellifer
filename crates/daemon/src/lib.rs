@@ -1,6 +1,6 @@
 //! melliferd: owns every crew, goal and run. Serves JSON-RPC on
-//! `~/.mellifer/d.sock`, runs a queue of `claude -p` runs, merges finished
-//! goals and posts check-ins. Knows nothing about UI.
+//! `~/.mellifer/d.sock`, runs a queue of `claude -p` (and `codex app-server`)
+//! runs, merges finished goals and posts check-ins. Knows nothing about UI.
 
 pub mod api;
 pub mod awake;
@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mellifer_core::Id;
-use mellifer_runner_claude::Stopper;
 use mellifer_store::Store;
 use tokio::sync::{Notify, watch};
 
@@ -40,6 +39,8 @@ pub struct Config {
     pub db: PathBuf,
     /// The user's own `claude`. `MELLIFER_CLAUDE` overrides (tests use a fake).
     pub claude_bin: PathBuf,
+    /// The user's own `codex`, for codex crews. `MELLIFER_CODEX` overrides.
+    pub codex_bin: PathBuf,
     /// The user's own `gh`. `MELLIFER_GH` overrides.
     pub gh_bin: PathBuf,
     /// Runs at once across all crews.
@@ -62,11 +63,30 @@ impl Config {
             db: home.join("mellifer.db"),
             home,
             claude_bin: bin_from_env("MELLIFER_CLAUDE", "claude"),
+            codex_bin: bin_from_env("MELLIFER_CODEX", "codex"),
             gh_bin: bin_from_env("MELLIFER_GH", "gh"),
             max_live: 6,
             tick: Duration::from_secs(5),
             keep_awake: cfg!(target_os = "macos"),
         }
+    }
+}
+
+/// Stops a live run, whichever agent it is.
+#[derive(Debug, Clone)]
+pub(crate) enum Stopper {
+    /// SIGINT to the `claude` process.
+    Claude(mellifer_runner_claude::Stopper),
+    /// `turn/interrupt`, then SIGINT to the process group after a grace period.
+    Codex(mellifer_runner_codex::Stopper),
+}
+
+impl Stopper {
+    pub fn stop(&self) {
+        let _ = match self {
+            Self::Claude(s) => s.stop().map_err(|e| e.to_string()),
+            Self::Codex(s) => s.stop().map_err(|e| e.to_string()),
+        };
     }
 }
 
