@@ -4,16 +4,26 @@
 //! `MELLIFER_HOME` overrides `~/.mellifer` (tests use it).
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mellifer_sys::UnixStream;
+
+pub mod files;
+
+pub use mellifer_core::activity::{Activity, Doing, Helper};
+pub use mellifer_core::connect::{Step, Trouble};
 pub use mellifer_core::{
-    self as core, Agent, BoxCheck, BoxHost, CheckIn, Crew, Goal, Id, Run, RunMode,
+    self as core, Agent, BoxCheck, BoxHost, ChatEnd, CheckIn, Crew, Goal, Id, Project, Run,
+    RunMode, Session, SessionKind, SessionState, session::ChatOptions,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub mod library;
+
+pub mod phone;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,8 +34,9 @@ pub fn home_dir() -> PathBuf {
     if let Some(h) = std::env::var_os("MELLIFER_HOME") {
         return PathBuf::from(h);
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(".mellifer")
+    mellifer_sys::user_home()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".mellifer")
 }
 
 pub fn socket_path() -> PathBuf {
@@ -120,14 +131,66 @@ pub mod method {
     pub const RUN_EVENTS: &str = "run.events";
     pub const CHAT_LIST: &str = "chat.list";
     pub const CHAT_SEND: &str = "chat.send";
+    pub const PROJECT_ADD: &str = "project.add";
+    pub const PROJECT_REMOVE: &str = "project.remove";
+    pub const SESSION_CREATE: &str = "session.create";
+    pub const SESSION_SEND: &str = "session.send";
+    pub const SESSION_STOP: &str = "session.stop";
+    /// To a box or back, with the folder's work.
+    pub const SESSION_MOVE: &str = "session.move";
+    /// Take a message back before the agent got to it.
+    pub const SESSION_UNQUEUE: &str = "session.unqueue";
+    /// Change the agent, model, effort or mode from the next message on.
+    pub const SESSION_UPDATE: &str = "session.update";
+    /// The models and commands an agent offers in a project.
+    pub const AGENT_OPTIONS: &str = "agent.options";
+    /// The files in a project, for mentioning them.
+    pub const PROJECT_FILES: &str = "project.files";
+    /// The files of a project on a box and what changed in them.
+    pub const PROJECT_CHANGES: &str = "project.changes";
+    /// A file of a project on a box: read, save, what changed in it.
+    pub const FILE_READ: &str = "file.read";
+    pub const FILE_SAVE: &str = "file.save";
+    pub const FILE_DIFF: &str = "file.diff";
+    /// Start sending a file to a box, or bringing one here.
+    pub const FILE_SEND: &str = "file.send";
+    pub const FILE_FETCH: &str = "file.fetch";
+    /// How that goes; answers when something changed.
+    pub const FILE_TRANSFER: &str = "file.transfer";
+    pub const FILE_CANCEL: &str = "file.cancel";
+    pub const SESSION_RENAME: &str = "session.rename";
+    pub const SESSION_REMOVE: &str = "session.remove";
+    pub const SESSION_EVENTS: &str = "session.events";
+    /// The user has looked at how the chat's last answer ended.
+    pub const SESSION_SEEN: &str = "session.seen";
+    /// What ended while the user was away.
+    pub const AWAY: &str = "away";
+    /// Whether phones can reach this computer, and which ones.
+    pub const PHONE: &str = "phone.status";
+    pub const PHONE_ON: &str = "phone.on";
+    pub const PHONE_OFF: &str = "phone.off";
+    /// A new one-time code.
+    pub const PHONE_PAIR: &str = "phone.pair";
+    pub const PHONE_REMOVE: &str = "phone.remove";
     pub const SHUTDOWN: &str = "daemon.shutdown";
     pub const BOX_ADD: &str = "box.add";
     pub const BOX_LIST: &str = "box.list";
     pub const BOX_REMOVE: &str = "box.remove";
     pub const BOX_CHECK: &str = "box.check";
+    /// The hosts in the user's ssh config: names and addresses only.
+    pub const BOX_HOSTS: &str = "box.hosts";
+    /// Check a box step by step, and add it once ssh works.
+    pub const BOX_CONNECT: &str = "box.connect";
+    /// How that goes; answers when something changed.
+    pub const BOX_CONNECTING: &str = "box.connecting";
+    /// Add the host key the user was shown to their known_hosts.
+    pub const BOX_TRUST: &str = "box.trust";
+    /// Look at a box again: load, memory, disk.
+    pub const BOX_FACTS: &str = "box.facts";
     pub const BOX_FORWARD: &str = "box.forward";
     pub const BOX_UNFORWARD: &str = "box.unforward";
     pub const BOX_FORWARDS: &str = "box.forwards";
+    pub const BOX_AUTO_PORTS: &str = "box.auto_ports";
     pub const BOX_PRICES: &str = "box.prices";
     pub const BOX_RENT: &str = "box.rent";
     pub const BOX_RELEASE: &str = "box.release";
@@ -249,6 +312,240 @@ fn default_limit() -> u32 {
     500
 }
 
+/// Add a folder as a project.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProjectAddParams {
+    /// On a box, `~` is the box user's home.
+    pub path: String,
+    /// The box the folder is on; `None` for this computer.
+    #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
+    pub box_name: Option<String>,
+}
+
+/// `project.remove`, `session.stop` and `session.remove`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdParams {
+    pub id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCreateParams {
+    pub project_id: Id,
+    pub kind: SessionKind,
+    /// The first message of a chat, sent right away.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub options: ChatOptions,
+}
+
+/// What the user sends: text, and files on this computer that go with it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatMessage {
+    pub text: String,
+    /// Absolute paths. Images and PDFs are shown to the agent, text files
+    /// are quoted in the message. A file that was sent to the project's box
+    /// ([`files::on_box`]) is named there.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+impl From<&str> for ChatMessage {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionSendParams {
+    pub id: Id,
+    #[serde(flatten)]
+    pub message: ChatMessage,
+    /// Stop the answer being written and take this message first.
+    #[serde(default)]
+    pub now: bool,
+}
+
+/// A message waiting for the answer before it. `session.stop` returns the
+/// ones it dropped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Waiting {
+    pub n: u64,
+    #[serde(flatten)]
+    pub message: ChatMessage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionUnqueueParams {
+    pub id: Id,
+    /// [`Waiting::n`]
+    pub n: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionUpdateParams {
+    pub id: Id,
+    /// Another agent takes the chat over and is given the conversation.
+    pub kind: SessionKind,
+    #[serde(default)]
+    pub options: ChatOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentOptionsParams {
+    pub project_id: Id,
+    pub kind: SessionKind,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AgentOptions {
+    pub models: Vec<ModelInfo>,
+    pub commands: Vec<CommandInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelInfo {
+    /// What goes in [`ChatOptions::model`]; empty for the agent's default.
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    /// Lowest first.
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CommandInfo {
+    /// As typed: `/review` for claude, `$review` for codex.
+    pub name: String,
+    pub about: String,
+}
+
+/// `session.rename`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionTextParams {
+    pub id: Id,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionEventsParams {
+    pub id: Id,
+    #[serde(default)]
+    pub after_seq: i64,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+/// What `session.events` returns: the stored events, and the answer being
+/// written after them, from one moment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionFeed {
+    pub events: Vec<EventView>,
+    /// The part of the answer that has arrived so far.
+    #[serde(default)]
+    pub partial: String,
+    /// The agent is answering.
+    #[serde(default)]
+    pub working: bool,
+    /// Sent, and waiting for this answer to end.
+    #[serde(default)]
+    pub waiting: Vec<Waiting>,
+    /// The connection to the box is gone; the agent works on there.
+    #[serde(default)]
+    pub away: bool,
+    /// On its way to this box, or to "this computer".
+    #[serde(default)]
+    pub moving: Option<String>,
+    /// The plan's usage limit is used up; the chat goes on by itself then.
+    #[serde(default)]
+    pub resumes_at: Option<i64>,
+    /// What the agent does while it answers.
+    #[serde(default)]
+    pub activity: Activity,
+}
+
+/// What a chat or run is doing, in [`StatusInfo`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Now {
+    #[serde(default)]
+    pub activity: Activity,
+    /// The connection to its box is gone; it works on there.
+    #[serde(default)]
+    pub away: bool,
+    /// On its way to this box, or to "this computer".
+    #[serde(default)]
+    pub moving: Option<String>,
+    /// Waiting for the usage limit until then.
+    #[serde(default)]
+    pub resumes_at: Option<i64>,
+}
+
+/// `session.seen`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionSeenParams {
+    pub id: Id,
+    /// The end that was on screen; a later one stays unread.
+    pub end: Id,
+}
+
+/// `away`: from `since` up to `until`, in Unix seconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AwayParams {
+    pub since: i64,
+    #[serde(default)]
+    pub until: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AwayView {
+    /// Every answer that ended, oldest first.
+    #[serde(default)]
+    pub chats: Vec<ChatEnd>,
+    #[serde(default)]
+    pub goals: Vec<GoalNews>,
+}
+
+/// A goal that finished, failed or paused by itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalNews {
+    pub crew: String,
+    pub goal: Goal,
+    /// What its runs that ended in that time cost.
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// The boxes those ran on.
+    #[serde(default)]
+    pub boxes: Vec<String>,
+}
+
+/// The `type` of the event that tells of a move, with its `text`.
+pub const MOVED: &str = "mellifer_moved";
+
+/// `session.move`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMoveParams {
+    pub id: Id,
+    /// `None`: to this computer.
+    #[serde(default, rename = "box")]
+    pub box_name: Option<String>,
+}
+
+/// The `type` of the event that holds what the user wrote in a chat.
+pub use mellifer_core::said::USER_MESSAGE;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectView {
+    #[serde(flatten)]
+    pub project: Project,
+    /// Oldest first.
+    pub sessions: Vec<Session>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EventView {
     pub seq: i64,
@@ -305,7 +602,7 @@ pub struct StatusResult {
 pub enum BoxHealth {
     /// Never checked.
     Unknown,
-    /// Reachable, with git and claude: takes new work.
+    /// Reachable, with git and an agent: takes new work.
     Ok,
     /// Unreachable or missing tools: takes no new work.
     Failing,
@@ -328,6 +625,9 @@ pub struct BoxView {
     pub running: u32,
     #[serde(default)]
     pub forwards: Vec<ForwardView>,
+    /// Whether ports that open on the box are forwarded here by themselves.
+    #[serde(default)]
+    pub auto_ports: bool,
     /// The Hetzner server id, for a box Mellifer rented.
     #[serde(default)]
     pub hetzner_id: Option<i64>,
@@ -345,10 +645,16 @@ impl BoxView {
         self
     }
 
+    pub fn with_auto_ports(mut self, on: bool) -> Self {
+        self.auto_ports = on;
+        self
+    }
+
     pub fn from_host(b: BoxHost, running: u32, forwards: Vec<ForwardView>) -> Self {
         let health = match &b.check {
             None => BoxHealth::Unknown,
-            Some(c) if c.healthy() => BoxHealth::Ok,
+            // Crews ask for their own agent (`healthy_for`).
+            Some(c) if c.healthy() || c.healthy_for(Agent::Codex) => BoxHealth::Ok,
             Some(_) => BoxHealth::Failing,
         };
         Self {
@@ -360,6 +666,7 @@ impl BoxView {
             check: b.check,
             running,
             forwards,
+            auto_ports: false,
             hetzner_id: None,
             provision: None,
         }
@@ -410,12 +717,63 @@ pub struct Forward {
     pub local_port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ForwardView {
     #[serde(rename = "box")]
     pub box_name: String,
     pub remote_port: u16,
     pub local_port: u16,
+    /// Mellifer opened it because something started listening on the box, and
+    /// closes it when that stops. Absent for forwards the user asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// What listens on it, short: `vite`, `python -m http.server`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// That process on the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The project (or crew) on the box whose folder it runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Its address by name, `http://shop.localhost:1355/`. Absent when it has
+    /// none (no project, or a database): then it is `localhost:<local_port>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl ForwardView {
+    /// Where a browser finds it.
+    pub fn address(&self) -> String {
+        match &self.url {
+            Some(u) => u.clone(),
+            None => format!("http://localhost:{}/", self.local_port),
+        }
+    }
+
+    /// The address as people write it: `shop.localhost:1355`.
+    pub fn short_address(&self) -> String {
+        let a = self.address();
+        let a = a.strip_prefix("http://").unwrap_or(&a);
+        a.trim_end_matches('/').to_string()
+    }
+
+    /// Whose it is and what it runs: `shop · vite`, else `port 3000 on hz1`.
+    pub fn label(&self) -> String {
+        match (&self.project, &self.command) {
+            (Some(p), Some(c)) => format!("{p} · {c}"),
+            (Some(p), None) => format!("{p} · port {}", self.remote_port),
+            (None, Some(c)) => format!("{c} on {}", self.box_name),
+            (None, None) => format!("port {} on {}", self.remote_port, self.box_name),
+        }
+    }
+}
+
+/// `box.auto_ports`: forward ports that open on a box by themselves, or not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoxAutoPortsParams {
+    pub name: String,
+    pub on: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -423,6 +781,76 @@ pub struct BoxAddParams {
     pub name: String,
     /// What you'd type after `ssh`: an alias, `user@host` or `ssh://user@host:port`.
     pub destination: String,
+}
+
+/// `box.connect`: a check the app can follow. Adds the box when ssh works.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoxConnectParams {
+    /// Made from the destination when missing.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub destination: String,
+}
+
+/// `box.connecting`: waits until `rev` isn't `seen` any more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoxConnectingParams {
+    pub name: String,
+    #[serde(default)]
+    pub seen: u64,
+}
+
+/// `box.trust`: the fingerprint has to be the one the last try showed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoxTrustParams {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    Running,
+    Ok,
+    /// Works, but something is missing: not installed, not signed in.
+    Todo,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Waiting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StepView {
+    pub step: Step,
+    #[serde(default)]
+    pub state: StepState,
+    /// How long it took.
+    #[serde(default)]
+    pub ms: Option<u64>,
+    /// A version, or what is missing.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A connection check as it goes, or how it ended.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConnectView {
+    pub name: String,
+    pub destination: String,
+    /// Goes up with every change.
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub steps: Vec<StepView>,
+    #[serde(default)]
+    pub done: bool,
+    /// Why it stopped, if ssh didn't work.
+    #[serde(default)]
+    pub trouble: Option<Trouble>,
+    /// What the box said, once it is done.
+    #[serde(default)]
+    pub check: Option<BoxCheck>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -466,6 +894,21 @@ pub struct StatusInfo {
     /// Crew id → its boxes and run mode.
     #[serde(default)]
     pub crew_boxes: std::collections::BTreeMap<Id, CrewBoxes>,
+    /// Folders on this computer and on boxes, with their chats and terminals.
+    #[serde(default)]
+    pub projects: Vec<ProjectView>,
+    /// How chats ended that nobody has looked at since.
+    #[serde(default)]
+    pub unread: Vec<ChatEnd>,
+    /// Prompts, project settings, pairs of chats, schedules.
+    #[serde(default)]
+    pub library: library::Library,
+    /// Chats at work or waiting for a limit, and what they do.
+    #[serde(default)]
+    pub chats_now: std::collections::BTreeMap<Id, Now>,
+    /// The same for a crew's runs.
+    #[serde(default)]
+    pub runs_now: std::collections::BTreeMap<Id, Now>,
 }
 
 impl StatusInfo {
@@ -494,6 +937,27 @@ pub enum ClientError {
     Closed,
 }
 
+impl ClientError {
+    /// It took the call and didn't answer in time.
+    pub fn timed_out(&self) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        matches!(self, ClientError::Io(e) if matches!(e.kind(), TimedOut | WouldBlock))
+    }
+
+    /// For the app's window.
+    pub fn plain(&self) -> String {
+        match self {
+            ClientError::Connect { .. } => "Mellifer’s background service isn’t running".into(),
+            ClientError::Closed => "Mellifer’s background service stopped".into(),
+            ClientError::Io(_) => "Mellifer’s background service isn’t answering".into(),
+            ClientError::Rpc { message, .. } => message.clone(),
+            ClientError::Decode(e) => {
+                format!("The background service answered something unexpected: {e}")
+            }
+        }
+    }
+}
+
 /// A blocking client: one request at a time on one connection.
 pub struct Client {
     reader: BufReader<UnixStream>,
@@ -513,6 +977,13 @@ impl Client {
             writer: s,
             next_id: 1,
         })
+    }
+
+    /// Give up on an answer after `d` (60 s at first). The connection is no
+    /// use after that.
+    pub fn wait_at_most(&self, d: Duration) -> Result<(), ClientError> {
+        // On Windows the copy has a setting of its own.
+        Ok(self.reader.get_ref().set_read_timeout(Some(d))?)
     }
 
     pub fn connect_default() -> Result<Client, ClientError> {
@@ -614,6 +1085,25 @@ mod tests {
     }
 
     #[test]
+    fn a_service_that_never_answers_is_noticed() {
+        let path = std::env::temp_dir().join(format!("mellifer-mute-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _mute = mellifer_sys::UnixListener::bind(&path).unwrap();
+        let mut c = Client::connect(&path).unwrap();
+        c.wait_at_most(Duration::from_millis(200)).unwrap();
+        // Its own thread, so that a wait without end fails the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(c.call::<_, Value>("status", ()).unwrap_err()));
+        let e = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(e.timed_out(), "{e:?}");
+        assert!(e.plain().contains("isn’t answering"));
+        drop(_mute);
+        let gone = Client::connect(&path).err().unwrap();
+        assert!(gone.plain().contains("isn’t running") && !gone.timed_out());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn status_info_is_a_status_result_with_boxes() {
         let st = StatusResult {
             version: "x".into(),
@@ -643,6 +1133,11 @@ mod tests {
             boxes: vec![BoxView::from_host(host, 1, vec![])],
             run_boxes: [(7, "hz1".to_string())].into(),
             crew_boxes: Default::default(),
+            projects: Vec::new(),
+            unread: Vec::new(),
+            library: Default::default(),
+            chats_now: Default::default(),
+            runs_now: Default::default(),
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["hostname"], "mac");
@@ -665,7 +1160,7 @@ mod tests {
     fn client_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = mellifer_sys::UnixListener::bind(&path).unwrap();
         let t = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());

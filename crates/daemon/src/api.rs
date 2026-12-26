@@ -1,23 +1,32 @@
 //! JSON-RPC method dispatch.
 
 use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, parse_chat};
+use mellifer_protocol::files::TransferParams;
+use mellifer_protocol::phone::PhoneOnParams;
 use mellifer_protocol::{
-    APP_ERROR, BoxAddParams, BoxForwardParams, BoxNameParams, BoxReleaseParams, BoxRentParams,
-    BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams, CrewAddParams, CrewBoxes,
-    CrewInfo, CrewUpdateParams, CrewView, EventView, GoalBudgetParams, GoalCreateParams, GoalView,
-    INVALID_PARAMS, METHOD_NOT_FOUND, PingResult, RpcError, RunEventsParams, RunParams, StatusInfo,
-    StatusResult, TargetParams, method,
+    APP_ERROR, AgentOptionsParams, AwayParams, BoxAddParams, BoxAutoPortsParams, BoxConnectParams,
+    BoxConnectingParams, BoxForwardParams, BoxNameParams, BoxReleaseParams, BoxRentParams,
+    BoxTrustParams, BoxUnforwardParams, BoxView, ChatListParams, ChatMessage, ChatSendParams,
+    CrewAddParams, CrewBoxes, CrewInfo, CrewUpdateParams, CrewView, EventView, GoalBudgetParams,
+    GoalCreateParams, GoalView, INVALID_PARAMS, IdParams, METHOD_NOT_FOUND, PingResult,
+    ProjectAddParams, RpcError, RunEventsParams, RunParams, SessionCreateParams,
+    SessionEventsParams, SessionMoveParams, SessionSeenParams, SessionSendParams,
+    SessionTextParams, SessionUnqueueParams, SessionUpdateParams, StatusInfo, StatusResult,
+    TargetParams, method,
 };
 use mellifer_store::NewCrew;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Daemon, Error, boxes, lifecycle, rent};
+use crate::{
+    Daemon, Error, box_files, boxes, carry, catalog, chats, connect, ends, lifecycle, phone, ports,
+    rent,
+};
 
-type R = Result<Value, RpcError>;
+pub(crate) type R = Result<Value, RpcError>;
 
-fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcError> {
+pub(crate) fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcError> {
     let v = if v.is_null() {
         Value::Object(Default::default())
     } else {
@@ -59,7 +68,7 @@ fn crew_box_list(
     Ok(out)
 }
 
-fn ok<T: Serialize>(v: T) -> R {
+pub(crate) fn ok<T: Serialize>(v: T) -> R {
     serde_json::to_value(v).map_err(|e| RpcError::new(APP_ERROR, e.to_string()))
 }
 
@@ -86,6 +95,25 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             d.wake();
             ok(box_view(d, &p.name)?)
         }
+        method::BOX_HOSTS => ok(connect::hosts(d)?),
+        method::BOX_CONNECT => {
+            let p: BoxConnectParams = params(p)?;
+            ok(connect::start(d, p.name.as_deref(), p.destination.trim())?)
+        }
+        method::BOX_CONNECTING => {
+            let p: BoxConnectingParams = params(p)?;
+            ok(connect::follow(d, &p.name, p.seen).await?)
+        }
+        method::BOX_TRUST => {
+            let p: BoxTrustParams = params(p)?;
+            connect::trust(d, &p.name, &p.fingerprint).await?;
+            ok(true)
+        }
+        method::BOX_FACTS => {
+            let p: BoxNameParams = params(p)?;
+            connect::look(d, &p.name).await?;
+            ok(box_view(d, &p.name)?)
+        }
         method::BOX_REMOVE => {
             let p: BoxNameParams = params(p)?;
             let host = d.db(|s| s.box_named(&p.name))?;
@@ -99,13 +127,13 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
                     ),
                 ));
             }
-            boxes::disconnect(d, &host).await;
+            ports::disconnect(d, &host).await;
             d.db(|s| s.remove_box(&p.name))?;
             ok(true)
         }
         method::BOX_FORWARD => {
             let p: BoxForwardParams = params(p)?;
-            ok(boxes::forward(
+            ok(ports::forward(
                 d,
                 &p.name,
                 p.remote_port,
@@ -115,7 +143,108 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
         }
         method::BOX_UNFORWARD => {
             let p: BoxUnforwardParams = params(p)?;
-            ok(boxes::unforward(d, &p.name, p.local_port).await?)
+            ok(ports::unforward(d, &p.name, p.local_port).await?)
+        }
+        method::BOX_AUTO_PORTS => {
+            let p: BoxAutoPortsParams = params(p)?;
+            ports::set_auto(d, &p.name, p.on).await?;
+            ok(box_view(d, &p.name)?)
+        }
+        method::PROJECT_ADD => {
+            let p: ProjectAddParams = params(p)?;
+            ok(chats::add_project(d, &p.path, p.box_name.as_deref()).await?)
+        }
+        method::PROJECT_REMOVE => {
+            let p: IdParams = params(p)?;
+            chats::remove_project(d, p.id)?;
+            ok(true)
+        }
+        method::SESSION_CREATE => {
+            let p: SessionCreateParams = params(p)?;
+            let first = ChatMessage {
+                text: p.text.unwrap_or_default(),
+                attachments: p.attachments,
+            };
+            ok(chats::create(d, p.project_id, p.kind, p.options, first)?)
+        }
+        method::SESSION_SEND => {
+            let p: SessionSendParams = params(p)?;
+            ok(chats::send(d, p.id, p.message, p.now)?)
+        }
+        method::SESSION_STOP => {
+            let p: IdParams = params(p)?;
+            ok(chats::stop(d, p.id))
+        }
+        method::SESSION_UNQUEUE => {
+            let p: SessionUnqueueParams = params(p)?;
+            ok(chats::unqueue(d, p.id, p.n)?)
+        }
+        method::SESSION_UPDATE => {
+            let p: SessionUpdateParams = params(p)?;
+            ok(chats::update(d, p.id, p.kind, p.options)?)
+        }
+        method::AGENT_OPTIONS => {
+            let p: AgentOptionsParams = params(p)?;
+            ok(catalog::options(d, p.project_id, p.kind).await?)
+        }
+        method::PROJECT_FILES => {
+            let p: IdParams = params(p)?;
+            ok(catalog::files(d, p.id).await?)
+        }
+        method::PROJECT_CHANGES => ok(box_files::changes(d, params(p)?).await?),
+        method::FILE_READ => ok(box_files::read(d, params(p)?).await?),
+        method::FILE_SAVE => ok(box_files::save(d, params(p)?).await?),
+        method::FILE_DIFF => ok(box_files::diff(d, params(p)?).await?),
+        method::FILE_SEND => ok(box_files::send(d, params(p)?)?),
+        method::FILE_FETCH => ok(box_files::fetch(d, params(p)?)?),
+        method::FILE_TRANSFER => ok(box_files::follow(d, params(p)?).await?),
+        method::FILE_CANCEL => {
+            let p: TransferParams = params(p)?;
+            box_files::cancel(d, p.id);
+            ok(true)
+        }
+        method::SESSION_MOVE => {
+            let p: SessionMoveParams = params(p)?;
+            carry::move_chat(d, p.id, p.box_name.as_deref())?;
+            ok(true)
+        }
+        method::SESSION_REMOVE => {
+            let p: IdParams = params(p)?;
+            chats::remove(d, p.id)?;
+            ok(true)
+        }
+        method::SESSION_RENAME => {
+            let p: SessionTextParams = params(p)?;
+            let title = mellifer_core::session::title_from(&p.text);
+            if title.is_empty() {
+                return Err(RpcError::new(APP_ERROR, "the name is empty"));
+            }
+            d.db(|s| s.rename_session(p.id, &title))?;
+            ok(d.db(|s| s.session(p.id))?)
+        }
+        method::SESSION_EVENTS => {
+            let p: SessionEventsParams = params(p)?;
+            ok(chats::feed(d, p.id, p.after_seq, p.limit.min(5000))?)
+        }
+        method::SESSION_SEEN => {
+            let p: SessionSeenParams = params(p)?;
+            d.db(|s| s.see_chat(p.id, p.end))?;
+            ok(true)
+        }
+        method::AWAY => {
+            let p: AwayParams = params(p)?;
+            ok(ends::away(d, p.since, p.until)?)
+        }
+        method::PHONE => ok(phone::view(d)?),
+        method::PHONE_ON => {
+            let p: PhoneOnParams = params(p)?;
+            ok(phone::turn_on(d, &p.ip).await?)
+        }
+        method::PHONE_OFF => ok(phone::turn_off(d).await?),
+        method::PHONE_PAIR => ok(phone::pair(d)?),
+        method::PHONE_REMOVE => {
+            let p: IdParams = params(p)?;
+            ok(phone::remove(d, p.id)?)
         }
         method::BOX_PRICES => ok(rent::prices(d).await?),
         method::BOX_RENT => {
@@ -126,7 +255,10 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             let p: BoxReleaseParams = params(p)?;
             ok(rent::release(d, p).await?)
         }
-        _ => handle(d, m, p),
+        _ => match crate::library::handle(d, m, &p).await {
+            Some(r) => r,
+            None => handle(d, m, p),
+        },
     }
 }
 
@@ -141,20 +273,30 @@ pub(crate) fn box_running(d: &Daemon, name: &str) -> u32 {
                 .count() as u32
         })
         .unwrap_or(0)
+        + chats::running_on(d, name)
 }
 
 fn box_view(d: &Daemon, name: &str) -> Result<BoxView, Error> {
-    let (host, r) = d.db(|s| Ok((s.box_named(name)?, s.box_rental(name)?)))?;
-    let fw = boxes::forwards(d)
+    let (host, r, auto) = d.db(|s| {
+        Ok((
+            s.box_named(name)?,
+            s.box_rental(name)?,
+            s.auto_port_boxes()?.contains(name),
+        ))
+    })?;
+    let fw = ports::forwards(d)
         .into_iter()
         .filter(|f| f.box_name == name)
         .collect();
-    Ok(BoxView::from_host(host, box_running(d, name), fw).with_rental(r.hetzner_id, r.provision))
+    Ok(BoxView::from_host(host, box_running(d, name), fw)
+        .with_auto_ports(auto)
+        .with_rental(r.hetzner_id, r.provision))
 }
 
 pub fn box_views(d: &Daemon) -> Result<Vec<BoxView>, Error> {
-    let (hosts, mut rentals) = d.db(|s| Ok((s.boxes()?, s.box_rentals()?)))?;
-    let fw = boxes::forwards(d);
+    let (hosts, mut rentals, auto) =
+        d.db(|s| Ok((s.boxes()?, s.box_rentals()?, s.auto_port_boxes()?)))?;
+    let fw = ports::forwards(d);
     let mut v: Vec<BoxView> = hosts
         .into_iter()
         .map(|h| {
@@ -165,7 +307,10 @@ pub fn box_views(d: &Daemon) -> Result<Vec<BoxView>, Error> {
                 .collect();
             let running = box_running(d, &h.name);
             let r = rentals.remove(&h.name).unwrap_or_default();
-            BoxView::from_host(h, running, mine).with_rental(r.hetzner_id, r.provision)
+            let auto = auto.contains(&h.name);
+            BoxView::from_host(h, running, mine)
+                .with_auto_ports(auto)
+                .with_rental(r.hetzner_id, r.provision)
         })
         .collect();
     // Boxes Hetzner is still creating (not in the store yet).
@@ -195,6 +340,11 @@ pub fn status_info(d: &Daemon) -> Result<StatusInfo, Error> {
         boxes: box_views(d)?,
         run_boxes,
         crew_boxes,
+        projects: chats::views(d)?,
+        unread: d.db(|s| s.unread())?,
+        library: crate::library::view(d)?,
+        chats_now: chats::now(d)?,
+        runs_now: crate::now::runs(d),
     })
 }
 
@@ -291,14 +441,14 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
         }
         method::STATUS => ok(status_info(d)?),
         method::BOX_LIST => ok(box_views(d)?),
-        method::BOX_FORWARDS => ok(boxes::forwards(d)),
+        method::BOX_FORWARDS => ok(ports::forwards(d)),
         method::PAUSE | method::RESUME => {
             let p: TargetParams = params(p)?;
             let goals = lifecycle::resolve_targets(d, p.crew.as_deref(), p.goal_id)?;
             let mut out = Vec::new();
             for g in goals {
                 out.push(if m == method::PAUSE {
-                    lifecycle::pause_goal(d, g, "paused by you")?
+                    lifecycle::pause_goal(d, g, mellifer_core::stop::BY_YOU_NOTE)?
                 } else {
                     lifecycle::resume_goal(d, g)?
                 });
@@ -386,14 +536,18 @@ pub fn chat_send(
                 say("No open goals to pause.".into())?;
             }
             for g in goals {
-                lifecycle::pause_goal(d, g, "paused by you")?;
+                lifecycle::pause_goal(d, g, mellifer_core::stop::BY_YOU_NOTE)?;
             }
         }
         ChatCommand::Resume(t) => {
             let goals = target(t)?;
             let goals: Vec<_> = goals
                 .into_iter()
-                .filter(|g| g.status == GoalStatus::Paused || has_stopped_runs(d, g.id))
+                .filter(|g| {
+                    // A failed goal is only here when it was named.
+                    matches!(g.status, GoalStatus::Paused | GoalStatus::Failed)
+                        || has_stopped_runs(d, g.id)
+                })
                 .collect();
             if goals.is_empty() {
                 say("Nothing to resume.".into())?;
@@ -476,11 +630,9 @@ pub fn status(d: &Daemon) -> Result<StatusResult, Error> {
     Ok(StatusResult {
         version: mellifer_protocol::VERSION.into(),
         pid: std::process::id(),
-        hostname: nix::unistd::gethostname()
-            .ok()
-            .and_then(|h| h.into_string().ok())
+        hostname: mellifer_sys::hostname()
             .map(|h| h.trim_end_matches(".local").to_string())
-            .unwrap_or_else(|| "this-mac".into()),
+            .unwrap_or_else(|| mellifer_sys::THIS_MACHINE.replace(' ', "-")),
         crews,
         running,
         queued,

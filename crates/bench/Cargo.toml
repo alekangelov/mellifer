@@ -1,0 +1,25 @@
+[package]
+name = "mellifer-bench"
+description = "Measures the app and the service: cargo run --release -p mellifer-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+jiff = "0.2"
+mellifer-core = { version = "0.1.0", path = "../core" }
+mellifer-protocol = { version = "0.1.0", path = "../protocol" }
+mellifer-store = { version = "0.1.0", path = "../store" }
+mellifer-sys = { version = "0.1.0", path = "../sys" }
+portable-pty = "0.9"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tempfile = "3.27.0"

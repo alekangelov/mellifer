@@ -1,6 +1,8 @@
 //! `mellifer`: give crews goals and see how they're doing. Talks only to
 //! melliferd, starting it if it isn't running.
 
+mod inbox;
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -8,9 +10,9 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use mellifer_core::{Agent, CheckIn, Crew, Goal, GoalStatus, Run, RunKind, RunMode, usd};
 use mellifer_protocol::{
-    BoxAddParams, BoxForwardParams, BoxHealth, BoxNameParams, BoxOffer, BoxReleaseParams,
-    BoxRentParams, BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams, Client,
-    ClientError, CrewAddParams, CrewInfo, CrewUpdateParams, EventView, ForwardView,
+    BoxAddParams, BoxAutoPortsParams, BoxForwardParams, BoxHealth, BoxNameParams, BoxOffer,
+    BoxReleaseParams, BoxRentParams, BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams,
+    Client, ClientError, CrewAddParams, CrewInfo, CrewUpdateParams, EventView, ForwardView,
     GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams, RunParams, StatusInfo,
     TargetParams, method,
 };
@@ -46,6 +48,22 @@ enum Cmd {
     },
     /// Crews, goals, runs and today's spend.
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// What needs you: blocked goals, unread chats, work to review, and the
+    /// next command.
+    #[command(after_long_help = inbox::HELP)]
+    Inbox {
+        /// Only this crew's goals, without chats.
+        #[arg(long)]
+        crew: Option<String>,
+        /// Leave out goals that finished more than this many days ago (the
+        /// daemon keeps 1 day at most; see Limits in --help).
+        #[arg(long, default_value_t = mellifer_core::attention::DEFAULT_DAYS,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+        /// Print a JSON array instead (fields in --help).
         #[arg(long)]
         json: bool,
     },
@@ -217,9 +235,14 @@ fn print_box(b: &BoxView) {
 
 fn print_forward(f: &ForwardView) {
     println!(
-        "             port {} → 127.0.0.1:{}",
-        f.remote_port, f.local_port
+        "             port {} → 127.0.0.1:{}{}",
+        f.remote_port,
+        f.local_port,
+        if f.auto { " (auto)" } else { "" }
     );
+    if f.project.is_some() || f.command.is_some() {
+        println!("               {} at {}", f.label(), f.short_address());
+    }
 }
 
 fn parse_agent(s: &str) -> Result<Agent, String> {
@@ -248,6 +271,13 @@ enum BoxCmd {
     Check { name: String },
     /// Reach a port on the box at 127.0.0.1 here: <port> or <remote>:<local>.
     Forward { name: String, port: String },
+    /// Turn on or off forwarding ports by themselves when something starts
+    /// listening on the box (on by default).
+    AutoPorts {
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Stop forwarding a local port.
     Unforward { name: String, local_port: u16 },
     /// Server types you can rent on your Hetzner account, with monthly prices.
@@ -283,7 +313,7 @@ enum BoxCmd {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    mellifer_sys::user_home().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// `~/x` → `$HOME/x`.
@@ -363,7 +393,7 @@ fn melliferd_path() -> PathBuf {
     if let Ok(me) = std::env::current_exe()
         && let Some(dir) = me.parent()
     {
-        let sib = dir.join("melliferd");
+        let sib = dir.join(format!("melliferd{}", std::env::consts::EXE_SUFFIX));
         if sib.exists() {
             return sib;
         }
@@ -372,6 +402,7 @@ fn melliferd_path() -> PathBuf {
 }
 
 fn start_daemon() -> Res<()> {
+    mellifer_sys::no_inherited_stdio();
     let status = Command::new(melliferd_path())
         .args(["run", "--detach"])
         .stdin(Stdio::null())
@@ -417,7 +448,11 @@ fn goal_id(s: &str) -> Res<i64> {
 }
 
 fn ago(at: i64) -> String {
-    let s = (chrono::Utc::now().timestamp() - at).max(0);
+    span((chrono::Utc::now().timestamp() - at).max(0))
+}
+
+/// Seconds as `5s`, `5m`, `5h` or `5d`.
+fn span(s: i64) -> String {
     match s {
         0..=59 => format!("{s}s"),
         60..=3599 => format!("{}m", s / 60),
@@ -646,11 +681,11 @@ fn crew_for_cwd(c: &mut Client) -> Res<String> {
         return Err("not in a git repo: pass --crew <name>".into());
     }
     let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let top = std::fs::canonicalize(&top).unwrap_or(top);
+    let top = mellifer_sys::canonicalize(&top).unwrap_or(top);
     let crews: Vec<Crew> = c.call(method::CREW_LIST, ())?;
     if let Some(found) = crews
         .iter()
-        .find(|k| std::fs::canonicalize(&k.repo).unwrap_or_else(|_| k.repo.clone()) == top)
+        .find(|k| mellifer_sys::canonicalize(&k.repo).unwrap_or_else(|_| k.repo.clone()) == top)
     {
         return Ok(found.name.clone());
     }
@@ -740,6 +775,20 @@ fn run(cli: Cli) -> Res<()> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 print_status(&st);
+            }
+        }
+        Cmd::Inbox { crew, days, json } => {
+            let st: StatusInfo = client()?.call(method::STATUS, ())?;
+            let now = chrono::Utc::now().timestamp();
+            let items = inbox::items(&st, crew.as_deref(), now, days)?;
+            let crews = &st.status.crews;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inbox::json(&items, crews))?
+                );
+            } else {
+                print!("{}", inbox::text(&items, crews));
             }
         }
         Cmd::Pause { goal, crew } => target(method::PAUSE, goal, crew, "Paused")?,
@@ -841,8 +890,8 @@ fn run(cli: Cli) -> Res<()> {
             boxes,
             run_mode,
         }) => {
-            let repo =
-                std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+            let repo = mellifer_sys::canonicalize(&repo)
+                .map_err(|e| format!("{}: {e}", repo.display()))?;
             let info: CrewInfo = client()?.call(
                 method::CREW_ADD,
                 CrewAddParams {
@@ -928,7 +977,7 @@ fn run(cli: Cli) -> Res<()> {
                 },
             )?;
             let place = if c.run_mode == RunMode::Local {
-                "on this Mac".to_string()
+                format!("on {}", mellifer_sys::THIS_MACHINE)
             } else {
                 format!("run {} on {}", c.run_mode, c.boxes.join(", "))
             };
@@ -981,6 +1030,20 @@ fn run(cli: Cli) -> Res<()> {
             println!(
                 "Port {} on {} is at http://127.0.0.1:{}",
                 f.remote_port, f.box_name, f.local_port
+            );
+        }
+        Cmd::Box(BoxCmd::AutoPorts { name, state }) => {
+            let on = state == "on";
+            let b: BoxView =
+                client()?.call(method::BOX_AUTO_PORTS, BoxAutoPortsParams { name, on })?;
+            println!(
+                "Ports that open on {} {} here by themselves.",
+                b.name,
+                if on {
+                    "now show up"
+                } else {
+                    "no longer show up"
+                }
             );
         }
         Cmd::Box(BoxCmd::Unforward { name, local_port }) => {
@@ -1154,6 +1217,13 @@ fn target(m: &str, goal: Option<String>, crew: Option<String>, verb: &str) -> Re
         println!("No open goals.");
     }
     for g in goals {
+        if verb == "Resumed" && g.status == GoalStatus::Paused {
+            println!(
+                "Goal #{} {} stays paused: its budget is used up. Raise it with `mellifer budget`.",
+                g.id, g.text
+            );
+            continue;
+        }
         println!("{verb} goal #{} {} [{}].", g.id, g.text, g.status);
     }
     Ok(())

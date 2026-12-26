@@ -15,6 +15,7 @@ name = "mellifer"
 path = "src/main.rs"
 
 [dependencies]
+mellifer-sys = { version = "0.1.0", path = "../sys" }
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 mellifer-core = { version = "0.1.0", path = "../core" }

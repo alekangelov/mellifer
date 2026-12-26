@@ -1,9 +1,22 @@
 //! Types and logic: Crew, Goal, Run, CheckIn, budget rules and crew-chat
 //! commands. No I/O, no UI.
 
+pub mod activity;
+pub mod attention;
 pub mod command;
+pub mod connect;
+pub mod ends;
+pub mod found;
+pub mod library;
+pub mod phone;
 pub mod plan;
+pub mod ports;
+pub mod probe;
 pub mod remote;
+pub mod said;
+pub mod session;
+pub mod stop;
+pub use session::{Project, Session, SessionKind, SessionState};
 
 use std::fmt;
 use std::path::PathBuf;
@@ -11,7 +24,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use command::{ChatCommand, GoalTarget, parse_chat};
-pub use plan::{LeadPlan, PlanTask, lead_prompt, lead_schema};
+pub use ends::ChatEnd;
+pub use plan::{LeadPlan, PlanTask, is_repair, latest_tries, lead_prompt, lead_schema, same_task};
 pub use remote::{BoxCheck, BoxHost, RunMode};
 
 pub type Id = i64;
@@ -273,12 +287,39 @@ pub fn slug(s: &str, max: usize) -> String {
 
 /// Format USD the way the app shows it.
 pub fn usd(v: f64) -> String {
-    format!("${v:.2}")
+    // Under half a cent is nothing, on either side (an empty sum is -0.0).
+    if v.abs() < 0.005 {
+        return "$0.00".into();
+    }
+    let sign = if v < 0. { "-" } else { "" };
+    format!("{sign}${:.2}", v.abs())
+}
+
+/// What one turn cost. After `--resume`, claude's `total_cost_usd` covers the
+/// whole session; `before` is the last total seen in it (0 for a new one).
+pub fn turn_cost(total: f64, before: f64) -> f64 {
+    // A smaller total can't include what came before: it is the turn's own.
+    if total < before {
+        total
+    } else {
+        total - before
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dollars() {
+        assert_eq!(usd(1.2), "$1.20");
+        assert_eq!(usd(0.), "$0.00");
+        assert_eq!(usd(-0.0), "$0.00");
+        assert_eq!(usd(0.004), "$0.00");
+        assert_eq!(usd(-0.004), "$0.00");
+        assert_eq!(usd(0.006), "$0.01");
+        assert_eq!(usd(-1.2), "-$1.20");
+    }
 
     #[test]
     fn budgets() {

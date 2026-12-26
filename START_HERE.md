@@ -1,5 +1,8 @@
 # Mellifer: start here
 
+**Where it stands now: `docs/STATUS.md`. The rules: `AGENTS.md`.** The rest of this page is the
+original handoff, kept for the build steps and their acceptance checks.
+
 This folder is a handoff for building the Mellifer client **from scratch** in Claude Code.
 A first attempt was built in a cloud sandbox. Its backend worked against test doubles, but its UI
 did not look like the mockup, and it was never run on a Mac. Don't reuse that code. Use these
@@ -7,7 +10,7 @@ docs and build it again here, where you can run it and compare screenshots.
 
 ## Read in this order
 
-1. `CLAUDE.md`: the rules every session in this repo follows.
+1. `AGENTS.md` (imported by `CLAUDE.md`): the rules every session in this repo follows.
 2. `docs/PLAN_90_DAYS.md`: the product, the bet, pricing, the day-30/60/90 gates.
 3. `docs/BUILD_GUIDE.md`: the credential rules, the architecture, the stack, the crate layout, the build order.
 4. `docs/MOCKUP.md` and `docs/prototype.html`: what the app must look like. **The UI must match it.**

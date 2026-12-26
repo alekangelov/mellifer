@@ -1,20 +1,27 @@
 //! The usage page. Reference: docs/screenshots/prototype-usage.png.
 //!
 //! Demo: the prototype's `KP` tiles, repository table, agent accounts
-//! (`ACC`) and budgets. Live: numbers from the runs and goals in `status`;
-//! agent accounts show only that Mellifer uses the user's own `claude`
-//! sign-in, never limits it can't see.
+//! (`ACC`) and budgets. Live: numbers from the runs and goals in `status`,
+//! which can be exported as CSV; budgets are changed here with
+//! `goal.budget`. Agent accounts show only what the runs say, never limits
+//! Mellifer can't see.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px,
+    AnyElement, AppContext, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder,
 };
-use mellifer_core::{GoalStatus, RunStatus};
-use mellifer_protocol::StatusResult;
-use mellifer_ui::{BtnKind, Tone, button_sm, c, color::*, mono_text, pill_tone, text};
+use gpui_component::input::{InputEvent, InputState};
+use mellifer_core::{Agent, GoalStatus, Id, RunStatus, SessionKind};
+use mellifer_protocol::{GoalBudgetParams, ProjectView, StatusResult, method};
+use mellifer_ui::{
+    BtnKind, Tone, button, button_sm, c, color::*, mono_text, pill_tone, px, rd, text, ts,
+};
 
-use super::{ctx, empty, lab, rank, sbody, top, usd};
+use super::tasks::waiting;
+use super::{Page, any_value, ctx, empty, lab, rank, sbody, text_box, tnum, top, usd};
+use crate::live::Command;
+use crate::model::Reply;
 use crate::view::MainView;
 
 #[derive(Default)]
@@ -25,6 +32,16 @@ pub struct State {
     acc: usize,
     /// Demo: "When a limit is hit", an index into `ON_LIMIT`.
     on_limit: usize,
+    /// Live: the goal whose budget is being changed.
+    edit: Option<BudgetEdit>,
+}
+
+/// The open "Change budget" box.
+struct BudgetEdit {
+    goal: Id,
+    input: Entity<InputState>,
+    /// Why what was typed was refused.
+    err: Option<String>,
 }
 
 const ON_LIMIT: [&str; 3] = [
@@ -45,8 +62,8 @@ struct Kp {
 }
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
-    let right = button_sm(BtnKind::Default).child("Export CSV");
     if v.model.demo {
+        let right = button_sm(BtnKind::Default).child("Export CSV");
         return page()
             .child(top(
                 "Usage & budgets",
@@ -58,35 +75,50 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     }
     let Some(s) = &v.model.live else {
         return page()
-            .child(top("Usage & budgets", None, right))
-            .child(empty(
-                "Waiting for melliferd",
-                v.model
-                    .offline
-                    .clone()
-                    .unwrap_or_else(|| "The daemon hasn't answered yet.".into()),
-            ))
+            .child(top("Usage & budgets", None, div()))
+            .child(waiting(v, cx))
             .into_any_element();
     };
+    if v.no_crews() {
+        let chats = v
+            .model
+            .fleet
+            .as_deref()
+            .map(|f| chat_costs(&f.projects))
+            .unwrap_or_default();
+        return page()
+            .child(top("Usage", None, div()))
+            .child(chats_main(s.today_usd, &chats, cx))
+            .into_any_element();
+    }
     let u = live_usage(s);
+    // Nothing to export before the first run.
+    let right = if u.agents.is_empty() {
+        div().into_any_element()
+    } else {
+        button_sm(BtnKind::Default)
+            .id("usage-csv")
+            .cursor_pointer()
+            .child("Export CSV")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| export_csv(this, cx)))
+            .into_any_element()
+    };
     page()
         .child(top(
             "Usage & budgets",
-            Some(format!("{} · {}", s.hostname, month_range()).into()),
+            Some(format!("{} · open goals and the last day", s.hostname).into()),
             right,
         ))
-        .child(sbody().child(live_main(&u, v, cx)).child(live_aside(&u)))
+        .child(
+            sbody()
+                .child(live_main(&u, v, cx))
+                .child(live_aside(&u, v, cx)),
+        )
         .into_any_element()
 }
 
 fn page() -> Div {
     div().flex_1().min_h_0().flex().flex_col()
-}
-
-/// "December 1 to 20" for this month so far.
-fn month_range() -> String {
-    let z = jiff::Zoned::now();
-    format!("{} 1 to {}", z.strftime("%B"), z.day())
 }
 
 // ------------------------------------------------------------- shared parts
@@ -112,7 +144,7 @@ fn kp_tiles(tiles: &[Kp], sel: Option<usize>, cx: &mut Context<MainView>) -> Div
                 .flex_basis(px(0.))
                 .min_w_0()
                 .bg(c(RAI))
-                .rounded(px(14.))
+                .rounded(rd(14.))
                 .border_1()
                 .border_color(if on {
                     c(BORDER_HOLD)
@@ -149,7 +181,7 @@ fn def_or_hint(tiles: &[Kp], sel: Option<usize>, hint: String) -> Div {
             .bg(c(SEG))
             .border_1()
             .border_color(c(LINE))
-            .rounded(px(12.))
+            .rounded(rd(12.))
             .py(px(14.))
             .px(px(16.))
             .flex()
@@ -160,19 +192,21 @@ fn def_or_hint(tiles: &[Kp], sel: Option<usize>, hint: String) -> Div {
                     .flex_wrap()
                     .gap_x(px(4.))
                     .child(text(format!("{}.", k.k), 14., INK).font_weight(FontWeight::SEMIBOLD))
-                    .child(text(k.def.clone(), 14., INK2).line_height(px(22.))),
+                    .child(text(k.def.clone(), 14., INK2).line_height(ts(22.))),
             )
             .child(mono_text(k.formula.clone(), 13.5, INK).mt(px(6.))),
         None => text(hint, 13.5, MUTE),
     }
 }
 
-/// A table cell: fixed `w` (or flexible), right-aligned mono for numbers.
+/// A table cell: fixed `w` (or flexible), right-aligned for numbers.
 fn td(t: impl Into<SharedString>, w: Option<f32>, num: bool, color: u32, monospace: bool) -> Div {
-    let d = if monospace || num {
-        mono_text(t, if num { 13.5 } else { 14. }, color)
+    let d = if num {
+        text(t, 13., color).font_features(tnum())
+    } else if monospace {
+        mono_text(t, 13., color)
     } else {
-        text(t, 14., color)
+        text(t, 13., color)
     };
     let d = d.px(px(12.));
     let d = match w {
@@ -193,26 +227,21 @@ fn th_cell(t: &'static str, w: Option<f32>, num: bool) -> Div {
     let d = text(t, 13., MUTE)
         .font_weight(FontWeight::MEDIUM)
         .px(px(12.))
-        .pb(px(10.))
+        .pb(px(6.))
         .whitespace_nowrap()
         .overflow_hidden()
         .text_ellipsis();
-    let d = if num {
-        d.font_family(mellifer_ui::mono())
-            .text_size(px(13.5))
-            .flex()
-            .justify_end()
-    } else {
-        d
-    };
+    let d = if num { d.flex().justify_end() } else { d };
     match w {
         Some(w) => d.w(px(w)).flex_none(),
         None => d.flex_1().min_w_0(),
     }
 }
 
+/// A table row. Its first cell has no left padding and its last no right
+/// padding, so the table keeps to the page's edges.
 fn tr() -> Div {
-    div().flex().py(px(12.)).border_t_1().border_color(c(LINE))
+    div().flex().py(px(6.)).border_t_1().border_color(c(LINE))
 }
 
 /// A budget row: name, spent / cap, bar and percent line.
@@ -252,13 +281,13 @@ fn budget(name: Div, spent: f64, cap: f64, note_hi: &str) -> Div {
             div()
                 .mt(px(8.))
                 .h(px(8.))
-                .rounded(px(4.))
+                .rounded(rd(4.))
                 .bg(c(HI))
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
-                        .rounded(px(4.))
+                        .rounded(rd(4.))
                         .w(gpui::relative((p.clamp(0, 100) as f32) / 100.))
                         .bg(c(col)),
                 ),
@@ -289,13 +318,13 @@ fn meter(pct: f32) -> Div {
     div()
         .mt(px(6.))
         .h(px(6.))
-        .rounded(px(3.))
-        .bg(c(0x2A2A27))
+        .rounded(rd(3.))
+        .bg(c(0x1F1F1F))
         .overflow_hidden()
         .child(
             div()
                 .h_full()
-                .rounded(px(3.))
+                .rounded(rd(3.))
                 .w(gpui::relative(pct / 100.))
                 .bg(c(if pct > 80. { RED } else { INK2 })),
         )
@@ -368,7 +397,7 @@ fn demo_main(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let mut table = div().flex().flex_col().child(
         div()
             .flex()
-            .child(th_cell("Repository", Some(UW[0]), false))
+            .child(th_cell("Repository", Some(UW[0]), false).pl_0())
             .child(th_cell("Model", Some(UW[1]), false))
             .child(th_cell("Accepted", Some(UW[2]), true))
             .child(th_cell("Abandoned", Some(UW[3]), true))
@@ -377,32 +406,32 @@ fn demo_main(v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
             // clipped at the card's right edge, so it starts on the left.
             .child(
                 th_cell("Failed or repeated attempts", None, false)
+                    .pr_0()
                     .font_family(mellifer_ui::mono())
-                    .text_size(px(13.5)),
+                    .text_size(ts(13.5)),
             ),
     );
     for (repo, model, acc, ab, per, failed) in rows {
         table = table.child(
-            tr().child(td(repo, Some(UW[0]), false, INK2, true))
+            tr().child(td(repo, Some(UW[0]), false, INK2, true).pl_0())
                 .child(td(model, Some(UW[1]), false, INK2, false))
                 .child(td(acc, Some(UW[2]), true, INK2, true))
                 .child(td(ab, Some(UW[3]), true, INK2, true))
                 .child(td(per, Some(UW[4]), true, INK2, true))
-                .child(td(failed, None, true, INK2, true)),
+                .child(td(failed, None, true, INK2, true).pr_0()),
         );
     }
     table = table.child(
         tr().child(
-            text("Total", 14., INK)
+            text("Total", 13., INK)
                 .font_weight(FontWeight::MEDIUM)
-                .px(px(12.))
                 .w(px(UW[0] + UW[1]))
                 .flex_none(),
         )
         .child(td("$3,620", Some(UW[2]), true, INK, true))
         .child(td("$1,192", Some(UW[3]), true, INK, true))
         .child(td("$25.49", Some(UW[4]), true, INK, true))
-        .child(td("74", None, true, INK, true)),
+        .child(td("74", None, true, INK, true).pr_0()),
     );
     rank("usage-rank")
         .child(kp_tiles(&tiles, sel, cx))
@@ -547,9 +576,20 @@ pub(crate) struct CrewUsage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OpenBudget {
+    pub goal: Id,
+    pub crew: String,
     pub label: String,
     pub spent: f64,
     pub budget: f64,
+}
+
+/// What one agent did in the runs the status covers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AgentUse {
+    pub agent: Agent,
+    pub runs: usize,
+    pub running: usize,
+    pub cost: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -559,6 +599,8 @@ pub(crate) struct LiveUsage {
     pub total: f64,
     pub crews: Vec<CrewUsage>,
     pub budgets: Vec<OpenBudget>,
+    /// Agents with at least one run, claude first.
+    pub agents: Vec<AgentUse>,
 }
 
 impl LiveUsage {
@@ -606,6 +648,8 @@ pub(crate) fn live_usage(s: &StatusResult) -> LiveUsage {
             }
             if g.goal.status.is_open() {
                 budgets.push(OpenBudget {
+                    goal: g.goal.id,
+                    crew: cv.crew.name.clone(),
                     label: format!("#{} {}", g.goal.id, g.goal.text),
                     spent,
                     budget: g.goal.budget_usd,
@@ -614,12 +658,194 @@ pub(crate) fn live_usage(s: &StatusResult) -> LiveUsage {
         }
         crews.push(cu);
     }
+    let agents = [Agent::Claude, Agent::Codex]
+        .into_iter()
+        .filter_map(|agent| {
+            let mut a = AgentUse {
+                agent,
+                runs: 0,
+                running: 0,
+                cost: 0.,
+            };
+            for r in s
+                .crews
+                .iter()
+                .flat_map(|cv| &cv.goals)
+                .flat_map(|g| &g.runs)
+                .filter(|r| r.agent == agent)
+            {
+                a.runs += 1;
+                a.running += usize::from(r.status == RunStatus::Running);
+                a.cost += r.cost_usd;
+            }
+            (a.runs > 0).then_some(a)
+        })
+        .collect();
     LiveUsage {
         today: s.today_usd,
         total,
         crews,
         budgets,
+        agents,
     }
+}
+
+/// One CSV field, quoted when it needs to be.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Every run in `status`, one line each.
+fn usage_csv(s: &StatusResult) -> String {
+    let time = |t: Option<i64>| {
+        t.and_then(|t| jiff::Timestamp::from_second(t).ok())
+            .map(|t| t.to_string())
+            .unwrap_or_default()
+    };
+    let mut out = String::from(
+        "crew,goal_id,goal,goal_status,goal_budget_usd,run_id,run,agent,run_status,cost_usd,started,finished\n",
+    );
+    for cv in &s.crews {
+        for g in &cv.goals {
+            for r in &g.runs {
+                let row = [
+                    cv.crew.name.clone(),
+                    g.goal.id.to_string(),
+                    g.goal.text.clone(),
+                    g.goal.status.to_string(),
+                    format!("{:.2}", g.goal.budget_usd),
+                    r.id.to_string(),
+                    r.title.clone(),
+                    r.agent.to_string(),
+                    r.status.to_string(),
+                    format!("{:.4}", r.cost_usd),
+                    time(r.started_at),
+                    time(r.finished_at),
+                ];
+                out.push_str(&row.map(|f| csv_field(&f)).join(","));
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// "Export CSV": ask where to save, write the file, say how it went.
+fn export_csv(v: &mut MainView, cx: &mut Context<MainView>) {
+    let Some(csv) = v.model.live.as_ref().map(|s| usage_csv(s)) else {
+        return;
+    };
+    let dir = mellifer_sys::user_home().unwrap_or_default();
+    let name = format!(
+        "mellifer-usage-{}.csv",
+        jiff::Zoned::now().strftime("%Y-%m-%d")
+    );
+    let picked = cx.prompt_for_new_path(&dir, Some(&name));
+    cx.spawn(async move |this, cx| {
+        let msg = match picked.await {
+            Ok(Ok(Some(path))) => match std::fs::write(&path, csv) {
+                Ok(()) => Ok(format!("Saved {}", mellifer_sys::tilde(&path))),
+                Err(e) => Err(format!("Couldn't save {}: {e}", mellifer_sys::tilde(&path))),
+            },
+            Ok(Err(e)) => Err(format!("Couldn't open the save dialog: {e}")),
+            // Cancelled.
+            Ok(Ok(None)) | Err(_) => return,
+        };
+        let _ = this.update(cx, |this, cx| {
+            match msg {
+                Ok(m) => crate::toast::push(this, m),
+                Err(m) => crate::toast::error(this, m),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn budget_tag(goal: Id) -> String {
+    format!("usage.budget:{goal}")
+}
+
+/// Open the box that changes goal `goal`'s budget, or close it.
+fn edit_budget(
+    v: &mut MainView,
+    goal: Id,
+    now: f64,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
+    if v.pages.usage.edit.as_ref().is_some_and(|e| e.goal == goal) {
+        stop_edit(v, window, cx);
+        return;
+    }
+    v.backend.clear_reply(&budget_tag(goal));
+    v.model.replies.remove(&budget_tag(goal));
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(format!("{now:.2}")));
+    cx.subscribe_in(
+        &input,
+        window,
+        |this, state, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => save_budget(this, window, cx),
+            InputEvent::Focus => {
+                this.inputs.focused = Some(state.entity_id());
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                if this.inputs.focused == Some(state.entity_id()) {
+                    this.inputs.focused = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        },
+    )
+    .detach();
+    input.update(cx, |s, cx| s.focus(window, cx));
+    v.pages.usage.edit = Some(BudgetEdit {
+        goal,
+        input,
+        err: None,
+    });
+    cx.notify();
+}
+
+fn stop_edit(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    v.pages.usage.edit = None;
+    // Gives keyboard focus back to the window.
+    v.close_overlay(window, cx);
+}
+
+fn save_budget(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(e) = v.pages.usage.edit.as_mut() else {
+        return;
+    };
+    let typed = e.input.read(cx).value().to_string();
+    let usd = match crate::forms::parse_budget(&typed) {
+        Ok(Some(usd)) => usd,
+        Ok(None) => {
+            e.err = Some("Type a budget in dollars, like 10.".into());
+            cx.notify();
+            return;
+        }
+        Err(why) => {
+            e.err = Some(why);
+            cx.notify();
+            return;
+        }
+    };
+    let goal = e.goal;
+    let t = budget_tag(goal);
+    v.model.replies.insert(t.clone(), Reply::Pending);
+    v.backend.send(Command::Rpc {
+        tag: t,
+        method: method::GOAL_BUDGET.into(),
+        params: serde_json::to_value(GoalBudgetParams { goal_id: goal, usd }).unwrap_or_default(),
+    });
+    stop_edit(v, window, cx);
 }
 
 fn per_change(spent: f64, n: usize) -> String {
@@ -643,10 +869,10 @@ fn live_tiles(u: &LiveUsage) -> Vec<Kp> {
         Kp {
             k: "Spent today".into(),
             v: usd(u.today),
-            s: "all crews, from midnight".into(),
+            s: "crews and chats, from midnight".into(),
             s_hi: None,
-            def: "What every run cost today, as reported by claude.".into(),
-            formula: format!("sum of run costs since midnight = {}", usd(u.today)),
+            def: "What every run and chat cost today, as claude reports it. Codex reports tokens, not dollars, so it counts as $0.".into(),
+            formula: format!("sum of run and chat costs since midnight = {}", usd(u.today)),
         },
         Kp {
             k: "Spend on abandoned work".into(),
@@ -679,15 +905,150 @@ fn live_tiles(u: &LiveUsage) -> Vec<Kp> {
     ]
 }
 
+/// What one chat has cost since it was started.
+#[derive(Debug, Clone, PartialEq)]
+struct ChatCost {
+    /// Selection key.
+    key: String,
+    title: String,
+    project: String,
+    agent: SessionKind,
+    usd: f64,
+}
+
+impl ChatCost {
+    fn cost(&self) -> String {
+        match self.agent {
+            // Codex counts tokens and never says what they cost.
+            SessionKind::Codex => "not reported".into(),
+            _ => usd(self.usd),
+        }
+    }
+}
+
+/// Every chat, the most expensive first.
+fn chat_costs(projects: &[ProjectView]) -> Vec<ChatCost> {
+    let mut out: Vec<ChatCost> = projects
+        .iter()
+        .flat_map(|p| p.sessions.iter().map(move |s| (p, s)))
+        .filter(|(_, s)| s.kind.is_chat())
+        .map(|(p, s)| ChatCost {
+            key: crate::projects::session_key(s.id, s.kind),
+            title: s.title.clone(),
+            project: p.project.name.clone(),
+            agent: s.kind,
+            usd: s.cost_usd,
+        })
+        .collect();
+    out.sort_by(|a, b| b.usd.total_cmp(&a.usd));
+    out
+}
+
+/// Usage without crews: today's total and what each chat has cost.
+fn chats_main(today: f64, chats: &[ChatCost], cx: &mut Context<MainView>) -> AnyElement {
+    if chats.is_empty() && !any_value([usd(today).as_str()]) {
+        return empty("Nothing spent yet", "What each chat costs shows up here.")
+            .into_any_element();
+    }
+    let mut table = div().flex().flex_col().child(
+        div()
+            .flex()
+            .child(th_cell("Chat", None, false).pl_0())
+            .child(th_cell("Project", Some(CW[0]), false))
+            .child(th_cell("Agent", Some(CW[1]), false))
+            .child(th_cell("Cost", Some(CW[2]), true).pr_0()),
+    );
+    for (ix, ch) in chats.iter().enumerate() {
+        let key = ch.key.clone();
+        let reported = ch.agent != SessionKind::Codex;
+        table = table.child(
+            tr().id(("usage-chat", ix))
+                .relative()
+                .group("tr")
+                .cursor_pointer()
+                .child(super::row_fill())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.go(Page::Session, cx);
+                    this.select(key.clone(), cx);
+                }))
+                .child(one_line(td(ch.title.clone(), None, false, INK2, false)).pl_0())
+                .child(one_line(td(
+                    ch.project.clone(),
+                    Some(CW[0]),
+                    false,
+                    MUTE,
+                    false,
+                )))
+                .child(
+                    div()
+                        .w(px(CW[1]))
+                        .flex_none()
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(crate::view::agent_logo(
+                            match ch.agent {
+                                SessionKind::Codex => mellifer_core::Agent::Codex,
+                                _ => mellifer_core::Agent::Claude,
+                            },
+                            13.,
+                        ))
+                        .child(text(crate::projects::agent_label(ch.agent), 13., MUTE)),
+                )
+                .child(
+                    td(
+                        ch.cost(),
+                        Some(CW[2]),
+                        true,
+                        if reported { INK2 } else { DIM },
+                        false,
+                    )
+                    .pr_0(),
+                ),
+        );
+    }
+    rank("usage-rank")
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    text(usd(today), 28., INK)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(tnum()),
+                )
+                .child(text("Today", 13., MUTE)),
+        )
+        .when(!chats.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .max_w(px(860.))
+                    .child(lab("All time").mb(px(10.)))
+                    .child(table),
+            )
+        })
+        .into_any_element()
+}
+
+/// Project, agent and cost columns of the chats.
+const CW: [f32; 3] = [160., 100., 130.];
+
+fn one_line(d: Div) -> Div {
+    d.whitespace_nowrap().overflow_hidden().text_ellipsis()
+}
+
 /// "By crew" columns.
 const LW: [f32; 2] = [150., 130.];
 
 fn live_main(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let tiles = live_tiles(u);
     let sel = v.pages.usage.kp_sel;
-    let mut body = rank("usage-rank")
-        .child(kp_tiles(&tiles, sel, cx))
-        .child(def_or_hint(
+    let mut body = rank("usage-rank");
+    if any_value(tiles.iter().map(|t| t.v.as_str())) {
+        body = body.child(kp_tiles(&tiles, sel, cx)).child(def_or_hint(
             &tiles,
             sel,
             format!(
@@ -695,47 +1056,44 @@ fn live_main(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl In
                 usd(u.total)
             ),
         ));
-    if u.crews.is_empty() {
-        return body.child(div().py(px(40.)).flex().child(empty(
-            "No crews yet",
-            "Spending shows up here once a crew has worked on a goal.",
-        )));
     }
     let mut table = div().flex().flex_col().child(
         div()
             .flex()
-            .child(th_cell("Crew", Some(LW[0]), false))
+            .child(th_cell("Crew", Some(LW[0]), false).pl_0())
             .child(th_cell("Model", Some(LW[1]), false))
             .child(th_cell("Accepted", None, true))
             .child(th_cell("Abandoned", None, true))
-            .child(th_cell("Per accepted change", None, true)),
+            .child(th_cell("Per change", None, true).pr_0()),
     );
-    for cu in &u.crews {
+    for (ix, cu) in u.crews.iter().enumerate() {
+        let crew = cu.crew.clone();
         table = table.child(
-            tr().child(td(cu.crew.clone(), Some(LW[0]), false, INK2, true))
+            tr().id(("usage-crew", ix))
+                .relative()
+                .group("tr")
+                .cursor_pointer()
+                .child(super::row_fill())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    super::boxes::open_crew(this, &crew, cx);
+                }))
+                .child(td(cu.crew.clone(), Some(LW[0]), false, INK2, true).pl_0())
                 .child(td(cu.model.clone(), Some(LW[1]), false, INK2, false))
                 .child(td(usd(cu.accepted), None, true, INK2, true))
                 .child(td(usd(cu.abandoned), None, true, INK2, true))
-                .child(td(per_change(cu.accepted, cu.done), None, true, INK2, true)),
+                .child(td(per_change(cu.accepted, cu.done), None, true, INK2, true).pr_0()),
         );
     }
     table = table.child(
         tr().child(
-            text("Total", 14., INK)
+            text("Total", 13., INK)
                 .font_weight(FontWeight::MEDIUM)
-                .px(px(12.))
                 .w(px(LW[0] + LW[1]))
                 .flex_none(),
         )
         .child(td(usd(u.accepted()), None, true, INK, true))
         .child(td(usd(u.abandoned()), None, true, INK, true))
-        .child(td(
-            per_change(u.accepted(), u.done()),
-            None,
-            true,
-            INK,
-            true,
-        )),
+        .child(td(per_change(u.accepted(), u.done()), None, true, INK, true).pr_0()),
     );
     body = body.child(
         div()
@@ -747,55 +1105,156 @@ fn live_main(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl In
     body
 }
 
-fn live_aside(u: &LiveUsage) -> impl IntoElement {
-    let blk = div().flex().flex_col().child(lab("Agent accounts")).child(
-        div()
-            .py(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        text("Claude (your sign-in)", 14., INK).font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(pill_tone("In use", Tone::Sage)),
-            )
-            .child(text(
-                "Usage limits are shown inside claude; Mellifer never reads your login.",
-                12.5,
-                MUTE,
-            )),
+fn live_aside(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
+    let mut blk = div().flex().flex_col().child(lab("Agents"));
+    if u.agents.is_empty() {
+        blk = blk.child(text("No runs yet.", 13.5, MUTE).mt(px(8.)));
+    }
+    for a in &u.agents {
+        let runs = format!("{} run{}", a.runs, if a.runs == 1 { "" } else { "s" });
+        let (name, line) = match a.agent {
+            Agent::Claude => ("Claude", format!("{runs} · {}", usd(a.cost))),
+            Agent::Codex => ("Codex", format!("{runs} · reports tokens, not dollars")),
+        };
+        blk = blk.child(
+            div()
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(text(name, 14., INK).font_weight(FontWeight::SEMIBOLD))
+                        .when(a.running > 0, |d| {
+                            d.child(pill_tone(format!("{} running", a.running), Tone::Sage))
+                        }),
+                )
+                .child(text(line, 12.5, MUTE)),
+        );
+    }
+    blk = blk.child(
+        text(
+            "Crews use your own claude and codex sign-ins. Plan limits are shown inside those apps; Mellifer never reads your login.",
+            12.5,
+            MUTE,
+        )
+        .mt(px(8.)),
     );
     let mut aside = ctx("usage-ctx", 320.).child(blk).child(lab("Budgets"));
     if u.budgets.is_empty() {
         aside = aside.child(text("No open goals.", 13.5, MUTE));
+        return aside.child(
+            div().flex().child(
+                button(BtnKind::Default)
+                    .id("usage-new-goal")
+                    .cursor_pointer()
+                    .child("New goal")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        crate::forms::new_goal(this, window, cx);
+                    })),
+            ),
+        );
     }
     for b in &u.budgets {
-        aside = aside.child(budget(
-            text(b.label.clone(), 14., INK)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis(),
-            b.spent,
-            b.budget,
-            " · warned in the crew chat",
-        ));
+        aside = aside.child(live_budget(b, v, cx));
     }
     aside.child(text(
-        "A goal that reaches its budget pauses. Nothing is lost: raise it with /budget in the crew chat.",
+        "A goal that reaches its budget pauses. Nothing is lost: raise the budget here and it carries on.",
         13.5,
         MUTE,
     ))
 }
 
+/// An open goal's budget: click it to open the goal, or change the budget.
+fn live_budget(b: &OpenBudget, v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let (goal, cap) = (b.goal, b.budget);
+    let crew = b.crew.clone();
+    let reply = v.model.replies.get(&budget_tag(goal));
+    let saving = matches!(reply, Some(Reply::Pending));
+    let edit = v.pages.usage.edit.as_ref().filter(|e| e.goal == goal);
+    let mut d = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .id(("usage-goal", goal as usize))
+            .cursor_pointer()
+            .hover(|d| d.opacity(0.8))
+            .child(budget(
+                text(b.label.clone(), 14., INK)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis(),
+                b.spent,
+                cap,
+                " · warned in the crew chat",
+            ))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.go(Page::Goal, cx);
+                this.select(format!("crew:{crew}"), cx);
+            })),
+    );
+    if let Some(e) = edit {
+        d = d
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            stop_edit(this, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(text("$", 14., MUTE))
+                    .child(text_box(v, &e.input).h(px(30.)).flex_1().min_w_0())
+                    .child(
+                        button_sm(BtnKind::Primary)
+                            .id("usage-budget-save")
+                            .cursor_pointer()
+                            .child("Save")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                save_budget(this, window, cx);
+                            })),
+                    )
+                    .child(
+                        button_sm(BtnKind::Ghost)
+                            .id("usage-budget-cancel")
+                            .cursor_pointer()
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                stop_edit(this, window, cx);
+                            })),
+                    ),
+            )
+            .when_some(e.err.clone(), |d, e| d.child(text(e, 13., RED)));
+    } else {
+        d = d.child(
+            div().flex().child(
+                button_sm(BtnKind::Default)
+                    .id(("usage-budget", goal as usize))
+                    .child(if saving { "Saving…" } else { "Change budget" })
+                    .when(!saving, |d| {
+                        d.cursor_pointer().on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                edit_budget(this, goal, cap, window, cx);
+                            },
+                        ))
+                    }),
+            ),
+        );
+    }
+    if let Some(Reply::Err(e)) = reply {
+        d = d.child(text(e.clone(), 13., RED));
+    }
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mellifer_core::{Agent, Crew, Goal, Run, RunKind};
+    use mellifer_core::{Crew, Goal, Run, RunKind};
     use mellifer_protocol::{CrewView, GoalView};
 
     fn run(status: RunStatus, cost: f64) -> Run {
@@ -897,6 +1356,8 @@ mod tests {
         assert_eq!(
             u.budgets,
             vec![OpenBudget {
+                goal: 3,
+                crew: "stats".into(),
                 label: "#3 goal 3".into(),
                 spent: 0.5,
                 budget: 2.
@@ -904,6 +1365,48 @@ mod tests {
         );
         assert_eq!(per_change(c.accepted, c.done), "$0.50");
         assert_eq!(per_change(0., 0), "—");
+        assert_eq!(u.agents.len(), 1);
+        let a = &u.agents[0];
+        assert_eq!((a.agent, a.runs, a.running), (Agent::Claude, 5, 1));
+        assert!((a.cost - 1.5).abs() < 1e-9);
+
+        let csv = usage_csv(&s);
+        assert_eq!(csv.lines().count(), 6);
+        assert_eq!(
+            csv.lines().nth(1),
+            Some("stats,1,goal 1,done,5.00,1,t,claude,succeeded,0.2500,,")
+        );
+    }
+
+    #[test]
+    fn chats_are_listed_by_cost() {
+        let s = |id: i64, kind: &str, cost: f64| {
+            serde_json::json!({"id": id, "project_id": 1, "kind": kind, "title": format!("c{id}"),
+                "state": "idle", "cost_usd": cost, "created_at": 0, "updated_at": 0})
+        };
+        let p: ProjectView = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "shop", "path": "/shop",
+            "sessions": [s(1, "claude", 0.1), s(2, "terminal", 0.), s(3, "codex", 0.), s(4, "claude", 0.46)],
+        }))
+        .unwrap();
+        let got: Vec<_> = chat_costs(&[p])
+            .iter()
+            .map(|c| (c.key.clone(), c.cost()))
+            .collect();
+        let want = [
+            ("chat:4", "$0.46"),
+            ("chat:1", "$0.10"),
+            ("chat:3", "not reported"),
+        ];
+        assert_eq!(got, want.map(|(k, c)| (k.to_string(), c.to_string())));
+    }
+
+    #[test]
+    fn csv_fields_are_quoted_when_needed() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a, b"), "\"a, b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("two\nlines"), "\"two\nlines\"");
     }
 
     #[test]

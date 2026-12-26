@@ -1,6 +1,7 @@
 //! Runner tests against a fake `codex app-server` that replays recorded
 //! conversations from tests/fixtures/codex and checks what the client sends.
 //! No network and no real `codex` needed.
+#![cfg(unix)] // the fake agent is a shell script
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

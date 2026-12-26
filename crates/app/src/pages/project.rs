@@ -7,13 +7,18 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder,
 };
-use mellifer_core::{Agent, RunKind, RunStatus};
-use mellifer_protocol::{CrewView, StatusResult};
-use mellifer_ui::{Dot, c, color::*, dot, mono, mono_text, text};
+use mellifer_core::{Agent, GoalStatus, RunStatus};
+use mellifer_protocol::{CrewView, StatusResult, method};
+use mellifer_ui::{
+    BtnKind, Dot, button, button_sm, c, color::*, cs, dot, mono, mono_text, px, rd, text, ts,
+};
+use serde_json::{Value, json};
 
+use super::goal::latest_runs;
+use super::tasks::{reply_line, rpc_button, waiting};
 use super::{Page, drag_space, usd};
 use crate::view::MainView;
 
@@ -49,6 +54,8 @@ struct Card {
     /// The decision the card is waiting on, and whether it is red.
     need: Option<(String, bool)>,
     meta: String,
+    /// Live: the button on the card: label, method, params.
+    act: Option<(&'static str, &'static str, Value)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +66,8 @@ struct Board {
     projects: Vec<String>,
     stats: Vec<(&'static str, String)>,
     cards: Vec<Card>,
+    /// Live: the crew's repository.
+    repo: Option<std::path::PathBuf>,
 }
 
 fn col_of(st: RunStatus) -> Col {
@@ -87,6 +96,13 @@ pub(crate) fn run_name(r: &mellifer_core::Run) -> String {
         .unwrap_or_else(|| r.title.clone())
 }
 
+/// A lead's result is its plan as JSON: the line to show is the plan's summary.
+fn plan_summary(r: &mellifer_core::Run) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(r.result_text.as_deref()?).ok()?;
+    let s = v.get("summary")?.as_str()?.lines().next()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 /// First line of the run's result, else of its error.
 fn last_line(r: &mellifer_core::Run) -> String {
     let first = |s: &Option<String>| {
@@ -94,7 +110,8 @@ fn last_line(r: &mellifer_core::Run) -> String {
             .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
             .map(str::to_string)
     };
-    first(&r.result_text)
+    plan_summary(r)
+        .or_else(|| first(&r.result_text))
         .or_else(|| first(&r.error))
         .unwrap_or_else(|| match r.status {
             RunStatus::Queued => "queued".into(),
@@ -145,9 +162,21 @@ fn live_board(st: &StatusResult, cv: &CrewView, today_start: i64) -> Board {
             if r.created_at >= today_start {
                 spent_today += r.cost_usd;
             }
-            if !matches!(r.kind, RunKind::Worker | RunKind::Lead) {
-                continue;
-            }
+        }
+        // A retry replaces the attempt before it.
+        for r in latest_runs(&gv.runs) {
+            let act = match (r.status, gv.goal.status) {
+                (RunStatus::Queued | RunStatus::Running, _) => {
+                    Some(("Stop", method::RUN_STOP, json!({"run_id": r.id})))
+                }
+                (RunStatus::Stopped, st) if st.is_open() => {
+                    Some(("Resume", method::RESUME, json!({"goal_id": gv.goal.id})))
+                }
+                (RunStatus::Stopped | RunStatus::Failed, GoalStatus::Failed) => {
+                    Some(("Try again", method::RESUME, json!({"goal_id": gv.goal.id})))
+                }
+                _ => None,
+            };
             cards.push(Card {
                 key: format!("run:{}", r.id),
                 name: run_name(r),
@@ -162,6 +191,7 @@ fn live_board(st: &StatusResult, cv: &CrewView, today_start: i64) -> Board {
                 result: None,
                 need: None,
                 meta: format!("{} · goal #{}", usd(r.cost_usd), gv.goal.id),
+                act,
             });
         }
     }
@@ -175,11 +205,17 @@ fn live_board(st: &StatusResult, cv: &CrewView, today_start: i64) -> Board {
     ];
     Board {
         name: cv.crew.name.clone(),
-        sub: format!("{} · {} sessions", st.hostname, cards.len()),
+        sub: format!(
+            "{} · {} session{}",
+            st.hostname,
+            cards.len(),
+            if cards.len() == 1 { "" } else { "s" }
+        ),
         crumb: format!("{} / {}", st.hostname, cv.crew.name),
         projects: st.crews.iter().map(|c| c.crew.name.clone()).collect(),
         stats,
         cards,
+        repo: Some(cv.crew.repo.clone()),
     }
 }
 
@@ -350,6 +386,7 @@ fn demo_board(selected: Option<&str>, pick: Option<&(String, Option<String>)>) -
             result: Some(d.last.2.into()),
             need: d.need.map(|(t, red)| (t.into(), red)),
             meta: format!("{} checkpoints · ${:.2} · {}", d.turns, d.cost, d.goal),
+            act: None,
         })
         .collect();
     let n = |col| cards.iter().filter(|k| k.col == col).count().to_string();
@@ -371,6 +408,7 @@ fn demo_board(selected: Option<&str>, pick: Option<&(String, Option<String>)>) -
         name: repo,
         projects,
         cards,
+        repo: None,
     }
 }
 
@@ -400,7 +438,7 @@ fn picker(b: &Board, cx: &mut Context<MainView>) -> Div {
         .items_center()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(9.))
+        .rounded(rd(9.))
         .bg(c(SEG))
         .border_1()
         .border_color(c(LINE2));
@@ -412,11 +450,11 @@ fn picker(b: &Board, cx: &mut Context<MainView>) -> Div {
                 .id(("proj-pick", ix))
                 .h(px(28.))
                 .px(px(12.))
-                .rounded(px(6.))
+                .rounded(rd(6.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(HI)))
+                .when(on, |d| d.bg(mellifer_ui::selected()))
                 .child(
                     text(name.clone(), 14., if on { INK } else { MUTE })
                         .font_weight(FontWeight::MEDIUM)
@@ -432,24 +470,49 @@ fn picker(b: &Board, cx: &mut Context<MainView>) -> Div {
     s
 }
 
+/// New goal for the crew on the board.
+fn new_goal(b: &Board, id: &'static str, cx: &mut Context<MainView>) -> Stateful<Div> {
+    let crew = b.name.clone();
+    button(BtnKind::Primary)
+        .id(id)
+        .cursor_pointer()
+        .child("New goal")
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            crate::forms::new_goal_for(this, &crew, window, cx);
+        }))
+}
+
+/// Live: open the crew's repository in the file manager.
+fn open_folder(repo: std::path::PathBuf, cx: &mut Context<MainView>) -> Stateful<Div> {
+    button_sm(BtnKind::Default)
+        .id("proj-folder")
+        .cursor_pointer()
+        .child("Open folder")
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            match mellifer_sys::canonicalize(&repo) {
+                Ok(p) => cx.open_with_system(&p),
+                Err(e) => crate::toast::error(this, format!("{}: {e}", repo.display())),
+            }
+            cx.notify();
+        }))
+}
+
 fn header(b: &Board, cx: &mut Context<MainView>) -> Div {
-    div()
-        .h(px(64.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .px(px(24.))
-        .border_b_1()
-        .border_color(c(LINE))
-        .child(
-            mono_text(b.name.clone(), 19., INK)
-                .font_weight(FontWeight::SEMIBOLD)
-                .whitespace_nowrap(),
-        )
-        .child(mono_text(b.sub.clone(), 13.5, MUTE).whitespace_nowrap())
+    super::top_row()
+        .child(super::h1(b.name.clone()))
+        .child(mono_text(b.sub.clone(), 13., DIM).whitespace_nowrap())
         .child(drag_space())
-        .child(picker(b, cx))
+        // Live with one crew there is nothing to switch to.
+        .when(b.repo.is_none() || b.projects.len() > 1, |d| {
+            d.child(picker(b, cx))
+        })
+        .when_some(b.repo.clone(), |d, repo| {
+            d.child(open_folder(repo, cx))
+                // An empty board has the button in the middle.
+                .when(!b.cards.is_empty(), |d| {
+                    d.child(new_goal(b, "proj-new-goal", cx).h(px(28.)).px(px(10.)))
+                })
+        })
 }
 
 fn stats(b: &Board) -> Div {
@@ -471,15 +534,38 @@ fn stats(b: &Board) -> Div {
         }))
 }
 
-fn card(k: &Card, ix: usize, cx: &mut Context<MainView>) -> AnyElement {
+fn card(v: &MainView, k: &Card, ix: usize, cx: &mut Context<MainView>) -> AnyElement {
+    let tag = format!("proj:{}", k.key);
+    let meta = mono_text(k.meta.clone(), 12.5, DIM);
+    let foot = match &k.act {
+        None => meta.mt(px(10.)),
+        Some((label, m, p)) => div()
+            .mt(px(10.))
+            .flex()
+            .items_center()
+            .child(meta.flex_1().min_w_0())
+            .child(
+                // Clicks on the button don't open the card.
+                div()
+                    .id("proj-act")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        rpc_button(v, label, &tag, m, p.clone(), cx)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .text_size(ts(13.))
+                            .hover(|s| s.border_color(c(BORDER_STRONG))),
+                    ),
+            ),
+    };
     let key = k.key.clone();
     let line = div()
         .mt(px(10.))
         .flex()
         .gap(px(8.))
         .font_family(mono())
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .text_size(cs(13.))
+        .line_height(cs(18.))
         .when_some(k.tool.clone(), |d, t| {
             d.child(div().flex_none().text_color(c(INK)).child(t))
         })
@@ -498,7 +584,7 @@ fn card(k: &Card, ix: usize, cx: &mut Context<MainView>) -> AnyElement {
                 div()
                     .flex_none()
                     .max_w(px(110.))
-                    .text_size(px(12.5))
+                    .text_size(ts(12.5))
                     .text_color(c(DIM))
                     .overflow_hidden()
                     .text_ellipsis()
@@ -511,7 +597,7 @@ fn card(k: &Card, ix: usize, cx: &mut Context<MainView>) -> AnyElement {
         .bg(c(RAI))
         .border_1()
         .border_color(c(LINE))
-        .rounded(px(13.))
+        .rounded(rd(13.))
         .py(px(14.))
         .px(px(16.))
         .cursor_pointer()
@@ -543,19 +629,26 @@ fn card(k: &Card, ix: usize, cx: &mut Context<MainView>) -> AnyElement {
                     .mt(px(10.))
                     .py(px(9.))
                     .px(px(11.))
-                    .rounded(px(9.))
+                    .rounded(rd(9.))
                     .bg(c(if red { REDB } else { AMBB }))
                     .font_weight(FontWeight::MEDIUM),
             )
         })
-        .child(mono_text(k.meta.clone(), 12.5, DIM).mt(px(10.)))
+        .child(foot)
+        .children(reply_line(v, &tag).map(|e| e.mt(px(8.))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             open_session(this, key.clone(), cx);
         }))
         .into_any_element()
 }
 
-fn column(label: &'static str, col: Col, b: &Board, cx: &mut Context<MainView>) -> Div {
+fn column(
+    v: &MainView,
+    label: &'static str,
+    col: Col,
+    b: &Board,
+    cx: &mut Context<MainView>,
+) -> Div {
     let cards: Vec<(usize, &Card)> = b
         .cards
         .iter()
@@ -583,7 +676,7 @@ fn column(label: &'static str, col: Col, b: &Board, cx: &mut Context<MainView>) 
         d = d.child(text("Nothing here.", 13.5, DIM).py(px(6.)).px(px(4.)));
     }
     for (ix, k) in cards {
-        d = d.child(card(k, ix, cx));
+        d = d.child(card(v, k, ix, cx));
     }
     d
 }
@@ -595,10 +688,15 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .flex()
             .flex_col()
             .child(super::top("Project", None, div()))
-            .child(super::empty(
-                "No crews yet",
-                "Add one with mellifer crew add <name> <repo>, then give it a goal.",
-            ))
+            .child(if v.no_crews() {
+                super::empty(
+                    "No crews yet",
+                    "A crew is a repository and the agents that work in it. Set one up, and its sessions show up on this board.",
+                )
+                .child(v.first_crew_button(cx).mt(px(8.)))
+            } else {
+                waiting(v, cx)
+            })
             .into_any_element();
     };
     div()
@@ -607,22 +705,33 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .flex()
         .flex_col()
         .child(header(&b, cx))
-        .child(stats(&b))
-        .child(
+        .when(
+            super::any_value(b.stats.iter().map(|(_, v)| v.as_str())),
+            |d| d.child(stats(&b)),
+        )
+        .child(if b.cards.is_empty() {
+            super::empty(
+                format!("Nothing running in {}", b.name),
+                "Give the crew a goal. Its lead plans it, and every agent working on it gets a card here.",
+            )
+            .child(new_goal(&b, "proj-first-goal", cx).mt(px(8.)))
+            .into_any_element()
+        } else {
             div()
                 .id("proj-board")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .py(px(18.))
-                .px(px(20.))
+                .px(px(24.))
                 .flex()
                 .items_start()
                 .gap(px(14.))
-                .child(column("Needs input", Col::Input, &b, cx))
-                .child(column("Working", Col::Working, &b, cx))
-                .child(column("Done", Col::Done, &b, cx)),
-        )
+                .child(column(v, "Needs input", Col::Input, &b, cx))
+                .child(column(v, "Working", Col::Working, &b, cx))
+                .child(column(v, "Done", Col::Done, &b, cx))
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -633,7 +742,7 @@ pub fn crumb(v: &MainView) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mellifer_core::{Crew, Goal, GoalStatus, Run};
+    use mellifer_core::{Crew, Goal, Run, RunKind};
     use mellifer_protocol::GoalView;
 
     fn run(id: i64, status: RunStatus, kind: RunKind, created_at: i64, cost: f64) -> Run {
@@ -736,6 +845,11 @@ mod tests {
         assert_eq!(w.line, "All tests pass.");
         assert_eq!(w.meta, "$0.25 · goal #7");
         assert_eq!(b.cards[0].name, "task 1");
+        // A working run can be stopped; a failed one in an open goal is the
+        // daemon's to retry.
+        assert_eq!(w.act.as_ref().unwrap().0, "Stop");
+        let f = b.cards.iter().find(|k| k.key == "run:3").unwrap();
+        assert_eq!(f.act, None);
     }
 
     #[test]

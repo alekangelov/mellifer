@@ -2,21 +2,31 @@
 //! the selected one on the right. Reference:
 //! docs/screenshots/prototype-tasks.png (`#v-tasks`, `renderTasks()`).
 //!
-//! Mellifer has no GitHub, Linear or Slack integration yet, so live mode
-//! keeps the header and shows an honest empty state.
+//! Mellifer has no GitHub, Linear or Slack integration, so live mode lists
+//! the crews' own tasks instead: what each lead handed to its workers, plus
+//! the goals still being planned.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText, div,
-    prelude::FluentBuilder, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, div, prelude::FluentBuilder,
 };
-use mellifer_ui::{BtnKind, SANS, Tone, button, c, color::*, mono_text, pill_tone, text};
+use mellifer_core::{Goal, GoalStatus, Id, Run, RunKind, RunStatus};
+use mellifer_protocol::{StatusResult, method};
+use mellifer_ui::{
+    BtnKind, Tone, button, button_sm, c, color::*, mono_text, pill_tone, px, rd, sans, text, ts,
+};
 
-use super::{ctx, empty, lab, rank, sbody, seg, top};
+use serde_json::{Value, json};
+
+use super::{Page, ctx, empty, lab, rank, sbody, seg, top};
+use crate::context::RightClick;
+use crate::live::Command;
+use crate::model::Reply;
 use crate::view::MainView;
 
-/// UI state: the source filter (0 all, 1 GitHub, 2 Linear, 3 Slack) and the
-/// selected issue's id.
+/// UI state: the filter (demo: 0 all, 1 GitHub, 2 Linear, 3 Slack; live: an
+/// index into `LIVE_TABS`) and the selected issue's id.
 #[derive(Default)]
 pub struct State {
     filter: usize,
@@ -25,6 +35,8 @@ pub struct State {
     bot: usize,
     /// Issues handed to a bot this session (demo): (issue id, bot).
     handed: Vec<(&'static str, usize)>,
+    /// Live: the task shown on the right.
+    task: Option<Key>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +63,9 @@ impl Src {
     }
     fn tile_bg(self) -> u32 {
         match self {
-            Src::Gh => 0x1C1C22,
+            Src::Gh => 0x121212,
             Src::Ln => 0x1D1C26,
-            Src::Sl => 0x221C21,
+            Src::Sl => 0x141414,
         }
     }
     /// The seg index that shows this source.
@@ -265,7 +277,7 @@ fn pick_filter(v: &mut MainView, i: usize) {
 
 /// `#tkNew`: opens the Start an agent sheet.
 fn new_agent_button(cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
-    button(BtnKind::Primary)
+    button_sm(BtnKind::Default)
         .id("tasks-new")
         .cursor_pointer()
         .child("New agent")
@@ -275,6 +287,9 @@ fn new_agent_button(cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
 }
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    if !v.model.demo {
+        return live(v, cx);
+    }
     let st = &v.pages.tasks;
     let segc = seg(
         "tasks-seg",
@@ -285,29 +300,6 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         pick_filter,
     );
     let sub = Some(SharedString::from("GitHub, Linear and Slack in one place"));
-
-    if !v.model.demo {
-        return div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(top(
-                "Tasks",
-                sub,
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(segc)
-                    .child(new_agent_button(cx)),
-            ))
-            .child(empty(
-                "No tasks synced",
-                "Connect GitHub, Linear or Slack to see issues here. Not in this build yet.",
-            ))
-            .into_any_element();
-    }
 
     let mut issues = demo();
     for i in issues.iter_mut() {
@@ -381,23 +373,587 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .into_any_element()
 }
 
+// ------------------------------------------------------------------ live
+
+/// A row of the live list: a worker's task, or a goal without tasks yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Key {
+    Goal(Id),
+    Run(Id),
+}
+
+/// Where a live task stands, in the order the list shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LiveSt {
+    Needs,
+    Failed,
+    Working,
+    Queued,
+    Done,
+}
+
+impl LiveSt {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            LiveSt::Needs => "Needs you",
+            LiveSt::Failed => "Failed",
+            LiveSt::Working => "Working",
+            LiveSt::Queued => "Queued",
+            LiveSt::Done => "Done",
+        }
+    }
+    fn tone(self) -> Tone {
+        match self {
+            LiveSt::Needs => Tone::Amb,
+            LiveSt::Failed => Tone::Red,
+            LiveSt::Working | LiveSt::Queued => Tone::Mute,
+            LiveSt::Done => Tone::Sage,
+        }
+    }
+    /// The `LIVE_TABS` index that shows it.
+    fn tab(self) -> usize {
+        match self {
+            LiveSt::Working | LiveSt::Queued => 1,
+            LiveSt::Needs | LiveSt::Failed => 2,
+            LiveSt::Done => 3,
+        }
+    }
+}
+
+const LIVE_TABS: [&str; 4] = ["All", "Working", "Needs you", "Done"];
+
+/// One live task. `run` is the worker's latest attempt, or the lead's run
+/// for a goal that is still being planned.
+pub(super) struct Task<'a> {
+    pub(super) key: Key,
+    pub(super) st: LiveSt,
+    pub(super) goal: &'a Goal,
+    pub(super) crew: &'a str,
+    pub(super) run: Option<&'a Run>,
+}
+
+impl Task<'_> {
+    pub(super) fn title(&self) -> String {
+        match (self.key, self.run) {
+            (Key::Run(_), Some(r)) => first_line(&r.title),
+            _ => first_line(&self.goal.text),
+        }
+    }
+}
+
+fn first_line(t: &str) -> String {
+    t.lines().next().unwrap_or_default().to_string()
+}
+
+/// `t` cut to `max` characters, with an ellipsis when something is missing.
+pub(super) fn clip(t: &str, max: usize) -> String {
+    let t = t.trim();
+    let mut out: String = t.chars().take(max).collect();
+    if out.len() < t.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn run_state(goal: GoalStatus, run: RunStatus) -> LiveSt {
+    match run {
+        RunStatus::Running => LiveSt::Working,
+        RunStatus::Succeeded => LiveSt::Done,
+        RunStatus::Failed => LiveSt::Failed,
+        RunStatus::Stopped => LiveSt::Needs,
+        // Nothing starts it until the goal is resumed.
+        RunStatus::Queued if matches!(goal, GoalStatus::Paused | GoalStatus::Failed) => {
+            LiveSt::Needs
+        }
+        RunStatus::Queued => LiveSt::Queued,
+    }
+}
+
+fn goal_state(goal: GoalStatus, lead: Option<RunStatus>) -> LiveSt {
+    match (goal, lead) {
+        (GoalStatus::Done, _) => LiveSt::Done,
+        (GoalStatus::Failed, _) => LiveSt::Failed,
+        (GoalStatus::Paused, _) => LiveSt::Needs,
+        (_, Some(RunStatus::Succeeded)) => LiveSt::Working,
+        (g, Some(r)) => run_state(g, r),
+        (_, None) => LiveSt::Queued,
+    }
+}
+
+/// Every crew's tasks: what needs you first, then by state, newest first.
+/// A task that was tried again shows its latest attempt only.
+pub(super) fn live_tasks(st: &StatusResult) -> Vec<Task<'_>> {
+    let mut out = Vec::new();
+    for cv in &st.crews {
+        for gv in &cv.goals {
+            let mut latest = mellifer_core::latest_tries(&gv.runs);
+            latest.retain(|r| r.kind == RunKind::Worker);
+            latest.sort_by(|a, b| a.title.cmp(&b.title));
+            if latest.is_empty() {
+                let lead = gv
+                    .runs
+                    .iter()
+                    .filter(|r| r.kind == RunKind::Lead)
+                    .max_by_key(|r| r.id);
+                out.push(Task {
+                    key: Key::Goal(gv.goal.id),
+                    st: goal_state(gv.goal.status, lead.map(|r| r.status)),
+                    goal: &gv.goal,
+                    crew: &cv.crew.name,
+                    run: lead,
+                });
+            }
+            out.extend(latest.into_iter().map(|r| Task {
+                key: Key::Run(r.id),
+                st: run_state(gv.goal.status, r.status),
+                goal: &gv.goal,
+                crew: &cv.crew.name,
+                run: Some(r),
+            }));
+        }
+    }
+    out.sort_by_key(|t| {
+        let id = match t.key {
+            Key::Goal(id) | Key::Run(id) => id,
+        };
+        (t.st, std::cmp::Reverse((t.goal.id, id)))
+    });
+    out
+}
+
+/// "just now", "12 min ago", "3 h ago", "2 d ago".
+fn ago(secs: i64) -> String {
+    match secs {
+        ..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86_400),
+    }
+}
+
+/// Call the daemon; the answer shows up under `tag` ([`reply_line`]).
+pub(super) fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+    v.model.replies.insert(tag.to_string(), Reply::Pending);
+    v.backend.send(Command::Rpc {
+        tag: tag.to_string(),
+        method: method.to_string(),
+        params,
+    });
+}
+
+/// `tag`'s call is still waiting for its answer.
+pub(super) fn pending(v: &MainView, tag: &str) -> bool {
+    matches!(v.model.replies.get(tag), Some(Reply::Pending))
+}
+
+/// What to show next to the control that sent `tag`: that it is on its way,
+/// or why it failed. Success shows in the page itself.
+pub(super) fn reply_line(v: &MainView, tag: &str) -> Option<Div> {
+    match v.model.replies.get(tag)? {
+        Reply::Pending => Some(text("Asking…", 13., MUTE)),
+        Reply::Err(e) => Some(text(e.clone(), 13., RED).line_height(ts(19.))),
+        Reply::Ok(_) => None,
+    }
+}
+
+/// The page before the daemon has answered.
+pub(super) fn waiting(v: &MainView, cx: &mut Context<MainView>) -> Div {
+    empty(
+        "Waiting for Mellifer's background service",
+        v.model
+            .offline
+            .clone()
+            .unwrap_or_else(|| "It hasn't answered yet.".into()),
+    )
+    .child(super::retry_button(cx).mt(px(8.)))
+}
+
+/// The "New goal" button; it opens the sheet on the selected crew.
+pub(super) fn new_goal_button(
+    id: &'static str,
+    kind: BtnKind,
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
+    button(kind)
+        .id(id)
+        .cursor_pointer()
+        .child("New goal")
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            crate::forms::new_goal(this, window, cx);
+        }))
+}
+
+fn live(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let filter = v.pages.tasks.filter.min(LIVE_TABS.len() - 1);
+    let tasks = v.model.live.as_deref().map(live_tasks);
+    let mut right = div().flex().items_center().gap(px(8.));
+    if tasks.as_ref().is_some_and(|t| !t.is_empty()) {
+        right = right
+            .child(seg("tasks-seg", &LIVE_TABS, filter, 26., cx, pick_filter))
+            .child(new_agent_button(cx));
+    }
+    let body = match tasks {
+        None => waiting(v, cx),
+        Some(t) if t.is_empty() => empty(
+            "No tasks yet",
+            "Give a crew a goal. Its lead splits the goal into tasks and they show up here.",
+        )
+        .child(new_goal_button("tasks-goal", BtnKind::Primary, cx).mt(px(8.))),
+        Some(t) => live_list(v, &t, filter, cx),
+    };
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(top(
+            "Tasks",
+            Some("What your crews are working on".into()),
+            right,
+        ))
+        .child(body)
+        .into_any_element()
+}
+
+fn live_list(v: &MainView, tasks: &[Task], filter: usize, cx: &mut Context<MainView>) -> Div {
+    let shown: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| filter == 0 || t.st.tab() == filter)
+        .collect();
+    if shown.is_empty() {
+        return empty(
+            "Nothing here",
+            format!("No task is under \"{}\" right now.", LIVE_TABS[filter]),
+        )
+        .child(
+            button(BtnKind::Default)
+                .id("tasks-all")
+                .mt(px(8.))
+                .cursor_pointer()
+                .child("Show all tasks")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.pages.tasks.filter = 0;
+                    cx.notify();
+                })),
+        );
+    }
+    let sel = shown
+        .iter()
+        .find(|t| Some(t.key) == v.pages.tasks.task)
+        .copied()
+        .unwrap_or(shown[0]);
+    let count = |s: LiveSt| tasks.iter().filter(|t| t.st == s).count();
+    let mut list = rank("tasks-list").gap(px(8.)).child(lab(format!(
+        "{} {} · {} working · {} queued",
+        tasks.len(),
+        if tasks.len() == 1 { "task" } else { "tasks" },
+        count(LiveSt::Working),
+        count(LiveSt::Queued),
+    )));
+    for (ix, t) in shown.iter().enumerate() {
+        let key = t.key;
+        let session = session_key(t);
+        let (skey, title) = (session.clone(), t.title().to_string());
+        list = list.child(
+            live_row(t, key == sel.key)
+                .id(("task-row", ix))
+                .menu(cx, move |v| {
+                    crate::context::session(v, &skey, &title, false)
+                })
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    this.pages.tasks.task = Some(key);
+                    if ev.click_count() >= 2 {
+                        this.go(Page::Session, cx);
+                        this.select(session.clone(), cx);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    sbody()
+        .child(list)
+        .child(ctx("tasks-det", 440.).child(live_detail(sel, v, cx)))
+}
+
+/// The sidebar key that opens a task: its run, or the crew's chat.
+fn session_key(t: &Task) -> String {
+    match t.run {
+        Some(r) => format!("run:{}", r.id),
+        None => format!("crew:{}", t.crew),
+    }
+}
+
+/// The badge of a live task: which agent does it, or a goal.
+fn live_tile(t: &Task) -> Div {
+    match (t.key, t.run) {
+        (Key::Run(_), Some(r)) => tile_box(RAI).child(crate::view::agent_logo(r.agent, 14.)),
+        _ => badge("GO", RAI),
+    }
+}
+
+fn live_row(t: &Task, on: bool) -> Div {
+    let now = jiff::Timestamp::now().as_second();
+    let at = t.run.map_or(t.goal.updated_at, |r| {
+        r.finished_at.or(r.started_at).unwrap_or(r.created_at)
+    });
+    let meta = div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .child(mono_text(format!("goal #{}", t.goal.id), 12.5, DIM))
+        .child(text(
+            format!(" · {} · {}", t.crew, ago(now - at)),
+            12.5,
+            DIM,
+        ));
+    row_frame(on)
+        .child(live_tile(t))
+        .child(row_text(t.title(), meta))
+        .child(pill_tone(t.st.label(), t.st.tone()).flex_none())
+}
+
+fn live_detail(t: &Task, v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let g = t.goal;
+    let is_goal = matches!(t.key, Key::Goal(_));
+    let body = match (is_goal, t.run) {
+        (false, Some(r)) => clip(&r.prompt, 1500),
+        _ => clip(g.plan_summary.as_deref().unwrap_or_default(), 1500),
+    };
+    let head = div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(live_tile(t))
+                .child(mono_text(format!("goal #{} · {}", g.id, t.crew), 13., MUTE))
+                .child(div().flex_1())
+                .child(pill_tone(t.st.label(), t.st.tone())),
+        )
+        .child(
+            text(t.title(), 18., INK)
+                .mt(px(12.))
+                .mb(px(6.))
+                .line_height(ts(24.))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .when(!body.is_empty(), |d| {
+            d.child(text(body, 14., INK2).line_height(ts(22.)))
+        });
+
+    // Why it stopped, in the daemon's words.
+    let trouble = matches!(t.st, LiveSt::Needs | LiveSt::Failed)
+        .then(|| {
+            t.run
+                .and_then(|r| r.error.as_deref())
+                .or(g.note.as_deref())
+                .map(|e| clip(e, 800))
+        })
+        .flatten();
+
+    let mut kv: Vec<(&str, String)> = Vec::new();
+    if !is_goal {
+        kv.push(("Goal", clip(&first_line(&g.text), 120)));
+    }
+    if let Some(d) = &g.done_when {
+        kv.push(("Done when", clip(d, 240)));
+    }
+    if let Some(r) = t.run {
+        // A queued task has no machine yet.
+        if r.started_at.is_some() {
+            let host = v
+                .model
+                .fleet
+                .as_ref()
+                .and_then(|f| f.run_boxes.get(&r.id).cloned())
+                .unwrap_or_else(|| mellifer_sys::THIS_MACHINE.to_string());
+            kv.push(("Runs on", host));
+        }
+        kv.push(("Agent", r.agent.to_string()));
+        kv.push(("Cost", super::usd(r.cost_usd)));
+        if r.attempt > 1 {
+            kv.push(("Attempt", r.attempt.to_string()));
+        }
+    }
+    kv.push((
+        "Goal budget",
+        format!(
+            "{} of {}",
+            super::usd(g.spent_usd),
+            super::usd(g.budget_usd)
+        ),
+    ));
+    let mut facts = div().flex().flex_col();
+    for (k, val) in kv {
+        facts = facts.child(fact(k).child(text(val, 14., INK2).flex_1().min_w_0()));
+    }
+    let branch = t.run.and_then(|r| r.branch.clone());
+    if let Some(b) = branch.or_else(|| g.branch.clone()) {
+        let copy = b.clone();
+        facts = facts.child(
+            fact("Branch")
+                .child(
+                    mono_text(b, 13., INK2)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap(),
+                )
+                .child(
+                    button_sm(BtnKind::Default)
+                        .id("tasks-branch")
+                        .ml(px(8.))
+                        .cursor_pointer()
+                        .child("Copy")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            crate::toast::push(this, "Branch name copied");
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    let result = (!is_goal)
+        .then(|| t.run.and_then(|r| r.result_text.as_deref()))
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| clip(s, 1500));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(22.))
+        .child(head)
+        .children(
+            trouble
+                .map(|e| section("Why it stopped").child(text(e, 14., RED).line_height(ts(21.)))),
+        )
+        .child(live_actions(t, v, cx))
+        .child(section("Details").child(facts))
+        .children(
+            result.map(|s| {
+                section("What it reported").child(text(s, 14., INK2).line_height(ts(22.)))
+            }),
+        )
+}
+
+fn section(title: &'static str) -> Div {
+    div().flex().flex_col().child(lab(title).mb(px(8.)))
+}
+
+fn fact(k: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .py(px(4.5))
+        .child(text(k.to_string(), 14., MUTE).w(px(110.)).flex_none())
+}
+
+/// The goal can be picked up again: it was paused or failed, or this task
+/// was stopped. A finished goal can't.
+fn can_resume(goal: GoalStatus, run: Option<RunStatus>) -> bool {
+    matches!(goal, GoalStatus::Paused | GoalStatus::Failed)
+        || (goal != GoalStatus::Done && run == Some(RunStatus::Stopped))
+}
+
+/// Everything you can do with a live task.
+fn live_actions(t: &Task, v: &MainView, cx: &mut Context<MainView>) -> Div {
+    let g = t.goal;
+    let tag = format!("tasks:goal:{}", g.id);
+    let session = session_key(t);
+    let mut row = div().flex().flex_wrap().gap(px(8.)).child(
+        button(BtnKind::Primary)
+            .id("tasks-open")
+            .cursor_pointer()
+            .child(if t.run.is_some() {
+                "Open session"
+            } else {
+                "Open crew chat"
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.go(Page::Session, cx);
+                this.select(session.clone(), cx);
+            })),
+    );
+    if let Some(r) = t.run.filter(|r| r.status.is_live()) {
+        let p = json!({ "run_id": r.id });
+        row = row.child(rpc_button(v, "Stop", &tag, method::RUN_STOP, p, cx));
+    }
+    let p = json!({ "goal_id": g.id });
+    if can_resume(g.status, t.run.map(|r| r.status)) {
+        row = row.child(rpc_button(v, "Resume goal", &tag, method::RESUME, p, cx));
+    } else if g.status.is_open() {
+        row = row.child(rpc_button(v, "Pause goal", &tag, method::PAUSE, p, cx));
+    }
+    if let Some(u) = g.pr_url.clone().filter(|u| super::is_web_url(u)) {
+        row = row.child(
+            button(BtnKind::Default)
+                .id("tasks-pr")
+                .cursor_pointer()
+                .child("Open pull request")
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    super::open_web_url(&u, cx);
+                })),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(row)
+        .children(reply_line(v, &tag))
+}
+
+/// A button that calls the daemon, dimmed while `tag` is waiting.
+pub(super) fn rpc_button(
+    v: &MainView,
+    label: &'static str,
+    tag: &str,
+    method: &'static str,
+    params: Value,
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
+    let busy = pending(v, tag);
+    let tag = tag.to_string();
+    let b = button(BtnKind::Default).id(label).child(label);
+    if busy {
+        return b.opacity(0.5);
+    }
+    b.cursor_pointer()
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            rpc(this, &tag, method, params.clone());
+            cx.notify();
+        }))
+}
+
 /// `.tile`: 26px source badge.
 fn tile(src: Src) -> Div {
+    badge(src.short(), src.tile_bg())
+}
+
+fn badge(label: &'static str, bg: u32) -> Div {
+    tile_box(bg).child(
+        mono_text(label, 10.5, INK2)
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(ts(12.)),
+    )
+}
+
+fn tile_box(bg: u32) -> Div {
     div()
         .size(px(26.))
         .flex_none()
-        .rounded(px(7.))
+        .rounded(rd(7.))
         .border_1()
         .border_color(c(LINE2))
-        .bg(c(src.tile_bg()))
+        .bg(c(bg))
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            mono_text(src.short(), 10.5, INK2)
-                .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px(12.)),
-        )
 }
 
 /// `.lbl`: small mono label chip.
@@ -405,10 +961,10 @@ fn lbl(t: &'static str) -> Div {
     div()
         .ml(px(6.))
         .px(px(6.))
-        .rounded(px(5.))
+        .rounded(rd(5.))
         .border_1()
         .border_color(c(LINE2))
-        .child(mono_text(t, 11.5, MUTE).line_height(px(16.)))
+        .child(mono_text(t, 11.5, MUTE).line_height(ts(16.)))
 }
 
 /// `.trow`: one issue.
@@ -424,38 +980,46 @@ fn row(i: &Issue, on: bool) -> Div {
             DIM,
         ))
         .children(i.labels.iter().map(|l| lbl(l)));
+    row_frame(on)
+        .child(tile(i.src))
+        .child(row_text(i.title, meta))
+        .child(i.st.pill())
+}
+
+/// The raised, clickable frame of a row; `on` is the selected one.
+fn row_frame(on: bool) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(12.))
         .py(px(12.))
         .px(px(14.))
-        .rounded(px(12.))
+        .rounded(rd(12.))
         .border_1()
         .cursor_pointer()
-        .when(on, |d| d.bg(c(0x1F1F1D)).border_color(c(BORDER_HOLD)))
+        .when(on, |d| d.bg(c(0x121212)).border_color(c(BORDER_HOLD)))
         .when(!on, |d| {
             d.bg(c(RAI))
                 .border_color(gpui::transparent_black())
                 .hover(|s| s.border_color(c(LINE2)))
         })
-        .child(tile(i.src))
+}
+
+/// A row's title over its meta line.
+fn row_text(title: impl Into<SharedString>, meta: Div) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    text(i.title, 14.5, INK)
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis(),
-                )
-                .child(meta),
+            text(title, 14.5, INK)
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis(),
         )
-        .child(i.st.pill())
+        .child(meta)
 }
 
 /// The right-hand detail of the selected issue (`renderTaskDet()`).
@@ -481,11 +1045,11 @@ fn detail(i: &Issue, bot: Option<usize>, v: &MainView, cx: &mut Context<MainView
             text(i.title, 18., INK)
                 .mt(px(12.))
                 .mb(px(6.))
-                .line_height(px(24.))
+                .line_height(ts(24.))
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .when(!i.body.is_empty(), |d| {
-            d.child(text(i.body, 14., INK2).line_height(px(22.)))
+            d.child(text(i.body, 14., INK2).line_height(ts(22.)))
         });
 
     let thread_lab = if i.src == Src::Sl {
@@ -671,9 +1235,9 @@ fn msg(&(who, bold, rest, bot): &Msg) -> Div {
                 )
                 .child(
                     div()
-                        .font_family(SANS)
-                        .text_size(px(14.))
-                        .line_height(px(22.))
+                        .font_family(sans())
+                        .text_size(ts(14.))
+                        .line_height(ts(22.))
                         .text_color(c(INK2))
                         .child(body),
                 ),
@@ -699,5 +1263,97 @@ mod tests {
         let ln = d.iter().filter(|i| i.src.filter() == 2).count();
         let sl = d.iter().filter(|i| i.src.filter() == 3).count();
         assert_eq!((gh, ln, sl), (3, 2, 3));
+    }
+
+    fn status(goal: GoalStatus, runs: &[(Id, &str, &str, &str)]) -> StatusResult {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(id, kind, title, st)| {
+                json!({
+                    "id": id, "crew_id": 1, "goal_id": 3, "kind": kind, "agent": "claude",
+                    "title": title, "prompt": "p", "status": st, "session_id": null,
+                    "worktree": null, "branch": null, "cost_usd": 0.0, "result_text": null,
+                    "denials": [], "error": null, "attempt": 1, "created_at": 0,
+                    "started_at": null, "finished_at": null
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "version": "x", "pid": 1, "hostname": "h", "running": 0, "queued": 0,
+            "needs_you": 0, "today_usd": 0.0, "keeping_awake": false,
+            "crews": [{
+                "crew": {
+                    "id": 1, "name": "web", "repo": "/r", "test_cmd": null,
+                    "checkin_minutes": 240, "max_parallel": 2, "default_budget_usd": 5.0,
+                    "model": null, "created_at": 0
+                },
+                "goals": [{
+                    "goal": {
+                        "id": 3, "crew_id": 1, "text": "Speed up\ncheckout", "done_when": null,
+                        "budget_usd": 5.0, "spent_usd": 0.0, "status": goal.as_str(),
+                        "plan_summary": null, "branch": null, "pr_url": null, "note": null,
+                        "created_at": 0, "updated_at": 0
+                    },
+                    "runs": runs
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_goal_is_one_row_until_it_has_tasks() {
+        let s = status(GoalStatus::Planning, &[(1, "lead", "plan", "running")]);
+        let t = live_tasks(&s);
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].key, t[0].st), (Key::Goal(3), LiveSt::Working));
+        assert_eq!(t[0].title(), "Speed up");
+        assert_eq!(session_key(&t[0]), "run:1");
+        let s = status(GoalStatus::Planning, &[]);
+        assert_eq!(session_key(&live_tasks(&s)[0]), "crew:web");
+    }
+
+    #[test]
+    fn tasks_show_their_latest_attempt_and_what_needs_you_first() {
+        let s = status(
+            GoalStatus::Running,
+            &[
+                (1, "lead", "plan", "succeeded"),
+                (2, "worker", "a", "failed"),
+                (3, "worker", "b", "succeeded"),
+                (4, "worker", "c", "stopped"),
+                (5, "worker", "a", "running"),
+            ],
+        );
+        let got: Vec<_> = live_tasks(&s).iter().map(|t| (t.key, t.st)).collect();
+        assert_eq!(
+            got,
+            [
+                (Key::Run(4), LiveSt::Needs),
+                (Key::Run(5), LiveSt::Working),
+                (Key::Run(3), LiveSt::Done),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_is_offered_only_when_there_is_something_to_resume() {
+        assert!(can_resume(GoalStatus::Paused, Some(RunStatus::Queued)));
+        assert!(can_resume(GoalStatus::Failed, None));
+        assert!(can_resume(GoalStatus::Running, Some(RunStatus::Stopped)));
+        assert!(!can_resume(GoalStatus::Running, Some(RunStatus::Running)));
+        assert!(!can_resume(GoalStatus::Done, Some(RunStatus::Stopped)));
+        assert_eq!(
+            run_state(GoalStatus::Paused, RunStatus::Queued),
+            LiveSt::Needs
+        );
+    }
+
+    #[test]
+    fn short_texts() {
+        assert_eq!(ago(5), "just now");
+        assert_eq!(ago(7300), "2 h ago");
+        assert_eq!(clip(" abc ", 3), "abc");
+        assert_eq!(clip("äbcd", 2), "äb…");
     }
 }

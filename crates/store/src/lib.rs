@@ -4,13 +4,21 @@
 //! `PRAGMA user_version`. `Store` is not `Sync`: the daemon keeps it behind
 //! one mutex and never locks it twice in one call path (LESSONS.md #4).
 
+mod ends;
+mod library;
+mod phone;
+
 use std::path::{Path, PathBuf};
 
 use mellifer_core::{
-    Agent, Author, BoxCheck, BoxHost, CheckIn, Crew, Goal, GoalStatus, Id, Run, RunKind, RunMode,
-    RunStatus,
+    Agent, Author, BoxCheck, BoxHost, CheckIn, Crew, Goal, GoalStatus, Id, Project, Run, RunKind,
+    RunMode, RunStatus, Session, SessionKind, SessionState,
+    session::{ChatMode, ChatOptions},
 };
+pub use phone::{Phone, PhoneAccess};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+
+pub use library::Hit;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -134,7 +142,119 @@ const MIGRATIONS: &[&str] = &[
         text TEXT NOT NULL
     );
     "#,
+    // 5: forward ports that open on a box by themselves (on unless switched off)
+    "ALTER TABLE boxes ADD COLUMN auto_ports INTEGER NOT NULL DEFAULT 1;",
+    // 6: projects (folders on this computer or a box) and the chats and
+    // terminals in them
+    r#"
+    CREATE TABLE projects (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        box_name TEXT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id),
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'idle',
+        agent_session TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX sessions_project ON sessions(project_id);
+    CREATE TABLE session_events (
+        session_id INTEGER NOT NULL REFERENCES sessions(id),
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        json TEXT NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    );
+    "#,
+    // 7: the model, effort and mode a chat runs with
+    r#"
+    ALTER TABLE sessions ADD COLUMN model TEXT;
+    ALTER TABLE sessions ADD COLUMN effort TEXT;
+    ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'edit';
+    "#,
+    // 8: chats recorded before `turn_cost` kept claude's running total as the
+    // cost of every answer. The same sums as there, from the recorded lines.
+    r#"
+    UPDATE session_events SET cost_usd = t.cost FROM (
+        SELECT session_id AS sid, seq AS n,
+               CASE WHEN total < before THEN total ELSE total - before END AS cost
+        FROM (
+            SELECT session_id, seq, total, COALESCE(LAG(total) OVER (
+                PARTITION BY session_id, agent ORDER BY seq), 0) AS before
+            FROM (
+                SELECT session_id, seq,
+                       json_extract(json, '$.total_cost_usd') AS total,
+                       json_extract(json, '$.session_id') AS agent
+                FROM session_events
+                WHERE CASE WHEN json_valid(json)
+                      THEN json_extract(json, '$.type') = 'result' ELSE 0 END
+            )
+            WHERE total IS NOT NULL AND agent IS NOT NULL
+        )
+    ) AS t
+    WHERE session_events.session_id = t.sid AND session_events.seq = t.n;
+    "#,
+    // 9: what a chat on a box is answering, to go on with after a restart
+    r#"
+    ALTER TABLE sessions ADD COLUMN held TEXT;
+    "#,
+    ENDS,
+    // 11: how a goal's merged work is being repaired
+    "ALTER TABLE goals ADD COLUMN repair TEXT;",
+    // 12: search, saved prompts, project settings, schedules
+    library::SCHEMA,
+    phone::TABLES,
+    // 14: what today cost, asked every second, without reading every event
+    "CREATE INDEX session_events_cost ON session_events(at, cost_usd) WHERE cost_usd != 0;",
+    // 15: and what each chat cost
+    "CREATE INDEX session_events_chat_cost ON session_events(session_id, cost_usd) \
+     WHERE cost_usd != 0;",
+    // 16: where phones were paired from
+    phone::BOUND,
+    // 17: the agent finished, but its work is not committed (or fetched) yet
+    "ALTER TABLE runs ADD COLUMN unsaved INTEGER NOT NULL DEFAULT 0;",
+    // 18: what others added to a goal's branch, which is built again and again
+    "ALTER TABLE goals ADD COLUMN own TEXT;",
 ];
+
+const SPENT: &str = "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM runs \
+      WHERE COALESCE(started_at, created_at) >= ?1) + \
+     (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events WHERE at >= ?1 AND cost_usd != 0)";
+
+const SESSIONS: &str = "SELECT id, project_id, kind, title, state, agent_session, error, \
+             (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events WHERE session_id=sessions.id \
+              AND cost_usd != 0), \
+             created_at, updated_at, model, effort, mode FROM sessions ORDER BY id";
+
+/// 10: how each answer in a chat ended, and which end the user has seen. What
+/// was there before counts as seen.
+const ENDS: &str = r#"
+    CREATE TABLE chat_ends (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES sessions(id),
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        how TEXT NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        files TEXT NOT NULL DEFAULT '[]',
+        cost_usd REAL NOT NULL DEFAULT 0,
+        box_name TEXT
+    );
+    CREATE INDEX chat_ends_session ON chat_ends(session_id, id);
+    CREATE INDEX chat_ends_at ON chat_ends(at);
+    INSERT INTO chat_ends (session_id, seq, at, how)
+        SELECT session_id, MAX(seq), MAX(at), 'stopped' FROM session_events GROUP BY session_id;
+    ALTER TABLE sessions ADD COLUMN seen_end INTEGER NOT NULL DEFAULT 0;
+"#;
 
 /// Where a rented box is in its setup (`boxes.provision_state`).
 pub mod provision {
@@ -351,6 +471,8 @@ impl Store {
     fn init(conn: Connection) -> Result<Store> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // The same few questions are asked every second.
+        conn.set_prepared_statement_cache_capacity(64);
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.unchecked_transaction()?;
@@ -412,7 +534,9 @@ impl Store {
     }
 
     pub fn crews(&self) -> Result<Vec<Crew>> {
-        let mut st = self.conn.prepare("SELECT * FROM crews ORDER BY id")?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT * FROM crews ORDER BY id")?;
         let rows = st.query_map([], crew_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -540,7 +664,7 @@ impl Store {
 
     /// Goals, newest first. `crew_id` filters by crew; `open_only` hides done and failed.
     pub fn goals(&self, crew_id: Option<Id>, open_only: bool) -> Result<Vec<Goal>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT * FROM goals WHERE (?1 IS NULL OR crew_id = ?1)
              AND (?2 = 0 OR status IN ('planning','running','paused','merging'))
              ORDER BY id DESC",
@@ -601,6 +725,36 @@ impl Store {
         )
     }
 
+    /// What the daemon keeps about the repair of a goal's merged work (JSON).
+    pub fn goal_repair(&self, id: Id) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT repair FROM goals WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_goal_repair(&self, id: Id, json: Option<&str>) -> Result<()> {
+        self.conn
+            .execute("UPDATE goals SET repair=?2 WHERE id=?1", params![id, json])?;
+        Ok(())
+    }
+
+    /// What the daemon keeps about commits by others on a goal's branch (JSON).
+    pub fn goal_own(&self, id: Id) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT own FROM goals WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_goal_own(&self, id: Id, json: Option<&str>) -> Result<()> {
+        self.conn
+            .execute("UPDATE goals SET own=?2 WHERE id=?1", params![id, json])?;
+        Ok(())
+    }
+
     pub fn set_goal_pr(&self, id: Id, url: &str) -> Result<Goal> {
         self.touch_goal(
             "UPDATE goals SET pr_url=?2, updated_at=?3 WHERE id=?1",
@@ -658,14 +812,14 @@ impl Store {
     pub fn runs_for_goal(&self, goal_id: Id) -> Result<Vec<Run>> {
         let mut st = self
             .conn
-            .prepare("SELECT * FROM runs WHERE goal_id = ?1 ORDER BY id")?;
+            .prepare_cached("SELECT * FROM runs WHERE goal_id = ?1 ORDER BY id")?;
         let rows = st.query_map([goal_id], run_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Runs with one of `statuses` (all if empty), oldest first.
     pub fn runs_with_status(&self, statuses: &[RunStatus]) -> Result<Vec<Run>> {
-        let mut st = self.conn.prepare("SELECT * FROM runs ORDER BY id")?;
+        let mut st = self.conn.prepare_cached("SELECT * FROM runs ORDER BY id")?;
         let rows = st.query_map([], run_row)?;
         let all: Vec<Run> = rows.collect::<rusqlite::Result<_>>()?;
         Ok(all
@@ -678,7 +832,7 @@ impl Store {
     pub fn recent_runs(&self, limit: u32) -> Result<Vec<Run>> {
         let mut st = self
             .conn
-            .prepare("SELECT * FROM runs ORDER BY id DESC LIMIT ?1")?;
+            .prepare_cached("SELECT * FROM runs ORDER BY id DESC LIMIT ?1")?;
         let rows = st.query_map([limit], run_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -738,6 +892,22 @@ impl Store {
         self.run(id)
     }
 
+    /// Has the agent finished this run, with its work still to be committed
+    /// (and fetched)? Then only that is left to do.
+    pub fn run_unsaved(&self, id: Id) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT unsaved FROM runs WHERE id=?1", [id], |r| r.get(0))?)
+    }
+
+    pub fn set_run_unsaved(&self, id: Id, unsaved: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET unsaved=?2 WHERE id=?1",
+            params![id, unsaved],
+        )?;
+        Ok(())
+    }
+
     /// The box a run is placed on (`None` = this Mac).
     pub fn run_box(&self, id: Id) -> Result<Option<String>> {
         Ok(self
@@ -759,7 +929,7 @@ impl Store {
     pub fn run_boxes(&self) -> Result<std::collections::BTreeMap<Id, String>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, box_name FROM runs WHERE box_name IS NOT NULL")?;
+            .prepare_cached("SELECT id, box_name FROM runs WHERE box_name IS NOT NULL")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -777,7 +947,7 @@ impl Store {
     /// Runs that may still be alive on a box with nobody reading them:
     /// `(run id, box, pid)` for runs no longer `running` that still have a pid.
     pub fn remote_orphans(&self) -> Result<Vec<(Id, String, u32)>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT id, box_name, remote_pid FROM runs
              WHERE remote_pid IS NOT NULL AND box_name IS NOT NULL AND status != 'running'",
         )?;
@@ -787,19 +957,289 @@ impl Store {
 
     /// Runs left `running` by a daemon that died become `stopped` (resumable).
     pub fn recover_interrupted(&self) -> Result<usize> {
+        const WHY: &str = "Mellifer’s background service was restarted during this answer";
+        // The files it changed count for the next answer.
+        self.conn.execute(
+            "INSERT INTO chat_ends (session_id, seq, at, how, text) SELECT id, \
+             (SELECT COALESCE(MAX(seq), 0) FROM chat_ends WHERE session_id=sessions.id), \
+             ?1, 'failed', ?2 FROM sessions WHERE state='working' AND held IS NULL",
+            params![now(), WHY],
+        )?;
+        self.conn.execute(
+            "UPDATE sessions SET state='failed', error=?1 WHERE state='working' AND held IS NULL",
+            [WHY],
+        )?;
         Ok(self.conn.execute(
             "UPDATE runs SET status='stopped', error='daemon restarted' WHERE status='running'",
             [],
         )?)
     }
 
-    /// Total run cost for runs started at or after `since`.
-    pub fn spent_since(&self, since: i64) -> Result<f64> {
+    // ---- projects and sessions ----
+
+    /// Add a folder, or return the project that already is that folder.
+    pub fn add_project(&self, name: &str, path: &str, box_name: Option<&str>) -> Result<Project> {
+        if let Some(p) = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.path == path && p.box_name.as_deref() == box_name)
+        {
+            return Ok(p);
+        }
+        self.conn.execute(
+            "INSERT INTO projects (name, path, box_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![name, path, box_name, now()],
+        )?;
+        self.project(self.conn.last_insert_rowid())
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT id, name, path, box_name FROM projects ORDER BY id")?;
+        let rows = st.query_map([], |r| {
+            Ok(Project {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                box_name: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn project(&self, id: Id) -> Result<Project> {
+        self.projects()?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| Error::NotFound(format!("project {id}")))
+    }
+
+    /// Forget a project and its sessions. The folder itself is not touched.
+    pub fn remove_project(&self, id: Id) -> Result<()> {
+        self.project(id)?;
+        for s in self.sessions()?.iter().filter(|s| s.project_id == id) {
+            self.remove_session(s.id)?;
+        }
+        self.conn
+            .execute("DELETE FROM projects WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_session(&self, project_id: Id, kind: SessionKind, title: &str) -> Result<Session> {
+        self.project(project_id)?;
+        self.conn.execute(
+            "INSERT INTO sessions (project_id, kind, title, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![project_id, kind.as_str(), title, now()],
+        )?;
+        self.session(self.conn.last_insert_rowid())
+    }
+
+    /// Every session, oldest first.
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut st = self.conn.prepare_cached(SESSIONS)?;
+        let rows = st.query_map([], |r| {
+            Ok(Session {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                kind: SessionKind::parse(&r.get::<_, String>(2)?).unwrap_or(SessionKind::Claude),
+                title: r.get(3)?,
+                state: SessionState::parse(&r.get::<_, String>(4)?).unwrap_or(SessionState::Idle),
+                agent_session: r.get(5)?,
+                options: ChatOptions {
+                    model: r.get(10)?,
+                    effort: r.get(11)?,
+                    mode: ChatMode::parse(&r.get::<_, String>(12)?).unwrap_or_default(),
+                },
+                error: r.get(6)?,
+                cost_usd: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn session(&self, id: Id) -> Result<Session> {
+        self.sessions()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| Error::NotFound(format!("session {id}")))
+    }
+
+    pub fn set_session_state(
+        &self,
+        id: Id,
+        state: SessionState,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET state=?2, error=?3, updated_at=?4 WHERE id=?1",
+            params![id, state.as_str(), error, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Another folder, so another session of the agent there.
+    pub fn move_session(&self, id: Id, project: Id) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET project_id=?2, agent_session=NULL, updated_at=?3 WHERE id=?1",
+            params![id, project, now()],
+        )?;
+        Ok(())
+    }
+
+    /// What a chat is answering on a box (the daemon's own JSON).
+    pub fn set_held(&self, id: Id, held: Option<&str>) -> Result<()> {
+        self.conn
+            .execute("UPDATE sessions SET held=?2 WHERE id=?1", params![id, held])?;
+        Ok(())
+    }
+
+    pub fn held_by(&self, id: Id) -> Result<Option<String>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT held FROM sessions WHERE id=?1")?;
+        let mut rows = st.query([id])?;
+        Ok(rows.next()?.map(|r| r.get(0)).transpose()?.flatten())
+    }
+
+    pub fn held(&self) -> Result<Vec<(Id, String)>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT id, held FROM sessions WHERE held IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_agent_session(&self, id: Id, agent_session: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET agent_session=?2 WHERE id=?1",
+            params![id, agent_session],
+        )?;
+        Ok(())
+    }
+
+    /// How a chat goes on. Another agent can't continue this one's session,
+    /// so changing `kind` starts a new one.
+    pub fn set_session_options(&self, id: Id, kind: SessionKind, o: &ChatOptions) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET agent_session=CASE WHEN kind=?2 THEN agent_session END, \
+             kind=?2, model=?3, effort=?4, mode=?5 WHERE id=?1",
+            params![id, kind.as_str(), o.model, o.effort, o.mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_session(&self, id: Id, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET title=?2 WHERE id=?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_session(&self, id: Id) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM chat_ends WHERE session_id=?1", [id])?;
+        self.conn
+            .execute("DELETE FROM session_events WHERE session_id=?1", [id])?;
+        let n = self
+            .conn
+            .execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("session {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn append_session_event(&self, id: Id, json: &str, cost_usd: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_events (session_id, seq, at, cost_usd, json) VALUES (?1, \
+             (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id=?1), ?2, ?3, ?4)",
+            params![id, now(), cost_usd, json],
+        )?;
+        self.read_new_text(id, json)
+    }
+
+    /// The last total claude gave for one of its sessions in a chat.
+    pub fn agent_session_total(&self, id: Id, agent_session: &str) -> Result<f64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(json, '$.total_cost_usd') FROM session_events \
+                 WHERE session_id=?1 AND json_extract(json, '$.type')='result' \
+                 AND json_extract(json, '$.session_id')=?2 ORDER BY seq DESC LIMIT 1",
+                params![id, agent_session],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(0.0))
+    }
+
+    /// The last total claude gave for one of its sessions in a crew's run.
+    pub fn run_session_total(&self, run_id: Id, agent_session: &str) -> Result<f64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(json, '$.total_cost_usd') FROM events \
+                 WHERE run_id=?1 AND CASE WHEN json_valid(json) \
+                 THEN json_extract(json, '$.type')='result' ELSE 0 END \
+                 AND json_extract(json, '$.session_id')=?2 ORDER BY seq DESC LIMIT 1",
+                params![run_id, agent_session],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(0.0))
+    }
+
+    /// The last `init` line claude printed in a project's chats: it names the
+    /// commands claude has there.
+    pub fn last_init(&self, project: Id) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT e.json FROM session_events e JOIN sessions s ON s.id=e.session_id \
+                 WHERE s.project_id=?1 AND e.json LIKE '%\"slash_commands\"%' \
+                 AND e.json LIKE '%\"init\"%' ORDER BY e.at DESC, e.seq DESC LIMIT 1",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Events after `after_seq`, oldest first, at most `limit`.
+    pub fn session_events(&self, id: Id, after_seq: i64, limit: u32) -> Result<Vec<StoredEvent>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT seq, at, json FROM session_events WHERE session_id=?1 AND seq>?2 \
+             ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![id, after_seq, limit], |r| {
+            Ok(StoredEvent {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                json: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last event's number in a chat, 0 when it has none.
+    pub fn last_session_seq(&self, id: Id) -> Result<i64> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE COALESCE(started_at, created_at) >= ?1",
-            [since],
+            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id=?1",
+            [id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Total run cost for runs started at or after `since`.
+    pub fn spent_since(&self, since: i64) -> Result<f64> {
+        let mut st = self.conn.prepare_cached(SPENT)?;
+        Ok(st.query_row([since], |r| r.get(0))?)
     }
 
     // ---- boxes ----
@@ -831,7 +1271,9 @@ impl Store {
     }
 
     pub fn boxes(&self) -> Result<Vec<BoxHost>> {
-        let mut st = self.conn.prepare("SELECT * FROM boxes ORDER BY name")?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT * FROM boxes ORDER BY name")?;
         let rows = st.query_map([], box_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -886,7 +1328,7 @@ impl Store {
     pub fn box_rentals(&self) -> Result<std::collections::BTreeMap<String, BoxRental>> {
         let mut st = self
             .conn
-            .prepare("SELECT name, hetzner_id, provision_state FROM boxes")?;
+            .prepare_cached("SELECT name, hetzner_id, provision_state FROM boxes")?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -903,6 +1345,26 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE boxes SET provision_state=?2 WHERE name=?1",
             params![name, state],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("box {name:?}")));
+        }
+        Ok(())
+    }
+
+    /// Boxes whose ports are forwarded by themselves.
+    pub fn auto_port_boxes(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT name FROM boxes WHERE auto_ports != 0")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_auto_ports(&self, name: &str, on: bool) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE boxes SET auto_ports=?2 WHERE name=?1",
+            params![name, on],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("box {name:?}")));
@@ -948,7 +1410,7 @@ impl Store {
     pub fn audit(&self, limit: u32) -> Result<Vec<AuditLine>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, at, text FROM audit ORDER BY id DESC LIMIT ?1")?;
+            .prepare_cached("SELECT id, at, text FROM audit ORDER BY id DESC LIMIT ?1")?;
         let rows = st.query_map([limit], |r| {
             Ok(AuditLine {
                 id: r.get(0)?,
@@ -978,7 +1440,7 @@ impl Store {
 
     /// Events after `after_seq`, oldest first, at most `limit`.
     pub fn events(&self, run_id: Id, after_seq: i64, limit: u32) -> Result<Vec<StoredEvent>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT seq, at, json FROM events WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
         )?;
         let rows = st.query_map(params![run_id, after_seq, limit], |r| {
@@ -1012,7 +1474,7 @@ impl Store {
 
     /// Check-ins of a crew after `after_id`, oldest first, at most `limit` (the latest ones).
     pub fn checkins(&self, crew_id: Id, after_id: Id, limit: u32) -> Result<Vec<CheckIn>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT * FROM (SELECT * FROM checkins WHERE crew_id=?1 AND id>?2 ORDER BY id DESC LIMIT ?3)
              ORDER BY id",
         )?;
@@ -1059,6 +1521,29 @@ mod tests {
     }
 
     #[test]
+    fn old_chat_costs_become_what_each_answer_cost() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.add_project("web", "/src/web", None).unwrap();
+        let c = s.add_session(p.id, SessionKind::Claude, "x").unwrap();
+        let said = |agent: &str, total: f64| {
+            let j =
+                format!(r#"{{"type":"result","session_id":"{agent}","total_cost_usd":{total}}}"#);
+            s.append_session_event(c.id, &j, total).unwrap();
+        };
+        said("a", 0.25);
+        s.append_session_event(c.id, "not json", 0.0).unwrap();
+        said("a", 0.75);
+        said("b", 0.5);
+        said("a", 1.0);
+        assert_eq!(s.session(c.id).unwrap().cost_usd, 2.5);
+        s.conn.execute_batch(MIGRATIONS[7]).unwrap();
+        assert_eq!(s.session(c.id).unwrap().cost_usd, 1.5);
+        // Right ones stay as they are.
+        s.conn.execute_batch(MIGRATIONS[7]).unwrap();
+        assert_eq!(s.session(c.id).unwrap().cost_usd, 1.5);
+    }
+
+    #[test]
     fn crews() {
         let (s, crew) = store_with_crew();
         assert_eq!(crew.test_cmd.as_deref(), Some("cargo test"));
@@ -1072,6 +1557,69 @@ mod tests {
         assert_eq!(s.crew_by_name("web").unwrap().unwrap().id, crew.id);
         assert!(s.crew_by_name("nope").unwrap().is_none());
         assert!(matches!(s.crew(99), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn projects_hold_sessions_and_are_not_doubled() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.add_project("web", "/src/web", None).unwrap();
+        assert_eq!(s.add_project("again", "/src/web", None).unwrap(), p);
+        let there = s.add_project("web", "/src/web", Some("hz1")).unwrap();
+        assert_ne!(there.id, p.id);
+
+        let c = s.add_session(p.id, SessionKind::Codex, "New chat").unwrap();
+        assert_eq!((c.kind, c.state), (SessionKind::Codex, SessionState::Idle));
+        s.append_session_event(c.id, "{}", 0.25).unwrap();
+        s.append_session_event(c.id, "{}", 0.5).unwrap();
+        assert_eq!(s.session(c.id).unwrap().cost_usd, 0.75);
+        assert_eq!(s.spent_since(0).unwrap(), 0.75);
+        // Never by reading the events themselves: they hold whole answers.
+        for (sql, index) in [
+            (SPENT, "COVERING INDEX session_events_cost "),
+            (SESSIONS, "COVERING INDEX session_events_chat_cost "),
+        ] {
+            let mut st = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let bound = vec![0; st.parameter_count()];
+            let plan = st
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(3))
+                .unwrap();
+            let plan: Vec<String> = plan.map(|p| p.unwrap()).collect();
+            assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
+        }
+        assert_eq!(s.session_events(c.id, 1, 9).unwrap().len(), 1);
+        // Options stay with the agent's session; another agent starts anew.
+        assert_eq!(c.options, ChatOptions::default());
+        s.set_agent_session(c.id, "thr").unwrap();
+        let o = ChatOptions {
+            model: Some("m".into()),
+            effort: None,
+            mode: ChatMode::Plan,
+        };
+        s.set_session_options(c.id, SessionKind::Codex, &o).unwrap();
+        let c2 = s.session(c.id).unwrap();
+        assert_eq!(
+            (&c2.options, c2.agent_session.as_deref()),
+            (&o, Some("thr"))
+        );
+        s.set_session_options(c.id, SessionKind::Claude, &o)
+            .unwrap();
+        let c2 = s.session(c.id).unwrap();
+        assert_eq!((c2.kind, c2.agent_session), (SessionKind::Claude, None));
+
+        s.set_session_state(c.id, SessionState::Working, None)
+            .unwrap();
+        s.recover_interrupted().unwrap();
+        let c2 = s.session(c.id).unwrap();
+        assert_eq!(c2.state, SessionState::Failed);
+        assert!(c2.error.unwrap().contains("restarted"));
+
+        s.remove_project(p.id).unwrap();
+        assert!(s.sessions().unwrap().is_empty());
+        assert_eq!(s.projects().unwrap(), vec![there]);
+        assert!(s.add_session(p.id, SessionKind::Claude, "x").is_err());
     }
 
     #[test]
@@ -1289,6 +1837,29 @@ mod tests {
             b.id
         );
         assert_eq!(s.recent_runs(1).unwrap()[0].id, b.id);
+    }
+
+    #[test]
+    fn a_goal_keeps_its_repair_and_a_run_its_session_total() {
+        let (s, crew) = store_with_crew();
+        let g = s.create_goal(crew.id, "x", None, 1.0).unwrap();
+        assert_eq!(s.goal_repair(g.id).unwrap(), None);
+        s.set_goal_repair(g.id, Some("{}")).unwrap();
+        assert_eq!(s.goal_repair(g.id).unwrap().as_deref(), Some("{}"));
+        s.set_goal_repair(g.id, None).unwrap();
+        assert_eq!(s.goal_repair(g.id).unwrap(), None);
+
+        let r = s.insert_run(&worker(&crew, Some(g.id), "a")).unwrap();
+        assert_eq!(s.run_session_total(r.id, "s1").unwrap(), 0.0);
+        for line in [
+            r#"{"type":"result","session_id":"s1","total_cost_usd":0.1}"#,
+            "not json",
+            r#"{"type":"result","session_id":"s1","total_cost_usd":0.3}"#,
+            r#"{"type":"result","session_id":"s2","total_cost_usd":9}"#,
+        ] {
+            s.append_event(r.id, line).unwrap();
+        }
+        assert_eq!(s.run_session_total(r.id, "s1").unwrap(), 0.3);
     }
 
     #[test]

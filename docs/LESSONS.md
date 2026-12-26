@@ -181,9 +181,8 @@ verified and the mistakes to avoid. Re-check versions; they move.
   no screen-recording grant). Wrap it in `Mellifer.app` (`scripts/bundle-app.sh`) with
   `CFBundleIdentifier dev.mellifer.app`. Background clicks: the first click on a non-key GPUI window
   only activates it; send it twice.
-- Fonts: Inter is installed here; JetBrains Mono is not, so `mellifer_ui::mono()` falls back to
-  Menlo. That is the main remaining difference from the prototype in
-  `docs/screenshots/session-view-side-by-side.png`. Bundle or install JetBrains Mono to close it.
+- Fonts: Inter, Inter Display and JetBrains Mono are in `crates/app/assets/fonts` and loaded in
+  `main.rs`. Only the weights listed there exist: another weight silently gets a neighbour's shape.
 - Live mode maps daemon data onto the prototype's shapes: box = this Mac (hostname), project =
   crew, session = run (lead runs carry the chip). Crew row opens the crew chat; plain text there is
   sent as `/goal …`; on a run it is a note. `--demo` shows the prototype's sample screen.
@@ -440,3 +439,389 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   owned by us; (2) two workers starting together raced `git init --bare` on
   the box, so repo setup is serialized per box and repo in the daemon.
 - `box unforward` takes the LOCAL port.
+
+## Windows (2026-12-26, Rust 1.101, Windows 11)
+
+- Everything OS-specific is in `crates/sys`. It is the only crate with `unsafe` (Win32 calls).
+- gpui-macros 0.3 doesn't build on Rust 1.99 (`trim_prefix_suffix` unstable); 1.101 works.
+- **SIGINT = Ctrl-C on the run's own hidden console** (`CREATE_NO_WINDOW`). Not
+  `CREATE_NEW_PROCESS_GROUP`: that makes the child ignore Ctrl-C. Sending it needs a helper
+  process (`melliferd __interrupt <pid>`), because a process has only one console. Tested with
+  `ping -t`; not yet with a real `claude` run.
+- The socket is still `~/.mellifer/d.sock` (AF_UNIX through `uds_windows`). tokio has none on
+  Windows, so the server uses threads there. `Path::exists()` is false for socket files.
+- Children inherit every inheritable handle, so `melliferd` started by the CLI kept the
+  terminal's pipe open. `no_inherited_stdio` clears that first.
+- `fs::canonicalize` returns `\\?\` paths that git rejects: use `mellifer_sys::canonicalize`.
+- git can't replace an index file we still hold open (`commit_all`): close it first.
+- Use System32's ssh, not Git Bash's: only that one talks to the Windows ssh-agent.
+- Ports checked over real ssh to a WSL box: open, dismiss, on/off, tunnel killed and revived,
+  close, manual forward. No agent run on a box from Windows yet.
+- Rust won't pass an argument with line breaks to a `.cmd` or `.bat` ("batch file arguments are
+  invalid"), and our prompts have them. So a claude installed by npm (`claude.cmd`) can't run a
+  crew; the native installer's `claude.exe` can. Fakes for crew tests must be real programs too
+  (`daemon/tests/limits.rs` compiles one with rustc).
+- `daemon/tests/lifecycle.rs` is `cfg(unix)`: a green `cargo test` on Windows says nothing about
+  goals, merge, PR or boxes. WSL can run it (command in AGENTS.md).
+
+## Usage limits (2026-12-26, fakes only)
+
+- claude sends `rate_limit_event {rate_limit_info: {status, resetsAt, rateLimitType, isUsingOverage,
+  unifiedWindows}}`. `resetsAt` is Unix seconds. Our recordings only have `status: "allowed"`;
+  `"rejected"` for a used-up plan is not recorded yet, and the docs page we read doesn't list it.
+- So there are two signals, and either is enough when the run ends with `is_error`: a last
+  `rejected` event without overage, or a result starting "You've hit your … limit" (text from the
+  docs' error page). A spend limit is left out: waiting doesn't bring it back.
+- The run is recorded as `stopped`, not `failed`, so it isn't retried into a dead goal. The goal is
+  paused with the reset time in its note (`limits::note`); the scheduler resumes it from there, also
+  after a daemon restart. Pausing by hand or a spent budget cancels that.
+- The computer is kept awake for a reset at most 6 hours away.
+- To record when it happens for real: the raw events of a run that hits the limit.
+- codex: the turn ends with `codexErrorInfo: "usageLimitExceeded"`, and the reset time comes apart
+  from it in `account/rateLimits/updated`. Without one, or with one more than 8 days away (longer
+  than any window, so garbage or milliseconds), we try again after an hour.
+
+## File editor (2026-12-26, `crates/app/src/editor.rs`)
+
+- gpui-component's `Editor`/`EditorState` does highlighting, find, undo and folding. Each language is a
+  `tree-sitter-*` cargo feature; without it the text is just plain.
+- It keeps `\r` as text but Enter adds `\n`, so CRLF files are edited as `\n` and written back as CRLF.
+- `set_value` clears undo and sends no `Change`; `set_cursor_position` takes the keyboard focus.
+- A click on a button takes the focus from the text: give it back, or the next letters are shortcuts.
+- Agents write in the same files: a save compares with what was read, and links out of the folder are refused.
+
+## Markdown in the chat (2026-12-26, `crates/app/src/markdown.rs`)
+
+- gpui-component's `TextView::markdown` downloads images and opens any link by itself, `file://`
+  too. Agent text is not trusted: images become links, and only https and the session's files open.
+- It parses `<T>` as HTML and drops it, and joins single line breaks. `prepare` fixes both, outside code.
+- Colours set on `Theme` after `Theme::change` reach text views only after `Theme::sync_base`.
+
+## Message box (2026-12-26, `crates/app/src/composer.rs`, claude 2.1.358)
+
+- **After `--resume`, `total_cost_usd` is the total of the whole session**, not of the turn (seen on
+  every resumed chat). Subtract the last total of the same `session_id`: `mellifer_core::turn_cost`.
+- claude takes images and PDFs only as a user message on stdin (`-p --input-format stream-json`,
+  base64 blocks). Long prompts go that way too: a Windows command line has a length limit.
+- codex takes images as `{"type":"image","url":"data:…"}` in `turn/start`. Its models and their
+  efforts come from `model/list`, skills from `skills/list`; claude has no such list.
+- gpui: a `Focus` event doesn't come while the window is inactive. Ask the focus handle in `render`.
+- gpui-component's textarea takes Enter, Tab and the arrows itself: use `capture_action` on a parent.
+- A waiting message is stored only when the agent gets to it, so it can still be taken back.
+- Testing from Git Bash: `/model` as an argument becomes `C:/Program Files/Git/model`. Use PowerShell.
+
+## Menus, palette and Undo (2026-12-26, `crates/app/src/context.rs`, gpui 0.3)
+
+- Key bindings run before `capture_key_down`: a focused text box takes the arrows, Enter and Home first.
+  An open menu and the palette use `App::intercept_keystrokes` (`context::take_keys`), which comes before both.
+- The store uses session ids again (`INTEGER PRIMARY KEY` without `AUTOINCREMENT`): a deleted chat's id can
+  be the next chat's. Compare `created_at` too when you remember a session by its id.
+
+## Keys and the terminal's extras (2026-12-26, `crates/app/src/keys.rs`)
+
+- A new key or palette entry is one `cmd(...)` line in `keys::ALL`. Keys arrive in `context::take_keys`:
+  menu, inbox, palette, terminal search, then `keys::press`. Don't add key handlers to a view.
+- In a terminal, Ctrl with a letter or `\` belongs to the shell. Such a command needs a second key
+  with Shift, as split and close have. In a text box, its own editing keys can't be taken.
+- `PostMessage` can't hold Ctrl down. Try keys with the `bench` feature: `press ctrl-shift-t`,
+  `ctrl-mouse x y [!]`, and `paste text`, which leaves the clipboard alone.
+- ConPTY turns a double underline (`ESC[4:2m`) into `ESC[21m`, which `alacritty_terminal` reads as
+  "not bold". The other kinds and their colours come through.
+- `SAGE` is the user's accent, so with Honey it looks like a warning. Healthy and done are `GOOD`;
+  `pill_tone` with `Tone::Sage` draws that.
+
+## Tabs and split panes (2026-12-26, `crates/app/src/panes.rs`)
+
+- `MainView` holds the state of one session (`model`, `input`, `comp`, `stabs`...). Each other pane
+  keeps its own copy in a `Slot`, and `in_pane` swaps it in while that pane draws or handles
+  something. So code that says `self.model` still means "the session in this pane".
+- A listener runs long after the draw, with the focused pane loaded. If it belongs to a pane, call
+  `focus_pane(pane)` or `in_pane(pane, ..)` first, or it acts on the wrong chat.
+- Every pane has its own `Backend::beside`, so chats stream side by side. One that isn't on screen
+  is paused, not dropped: its draft and unanswered commands stay.
+- Two panes can show the same chat: element ids of its text need the pane in them.
+- Closing a tab never deletes a chat or a terminal in the sidebar.
+- Trying it without touching the user's mouse: post `WM_*` messages to the window. Modifier keys
+  need `AttachThreadInput` and `SetKeyboardState`. **Read a menu's rows from a screenshot before
+  clicking one**: a tab's menu is longer when its pane has more tabs.
+- Tests that use a temp folder named after the process id share it with every other test in the
+  crate. Put the test's own name in it.
+
+## Terminals on boxes (2026-12-26, `crates/app/src/term.rs`)
+
+- A terminal that shows old output again must not answer the questions in it (`ESC[6n`, `ESC[c`):
+  the answers would be typed into the shell. They are dropped until the replay is over.
+- A full-screen program draws itself anew only if the size really changes. Send one column less,
+  wait 120 ms, then the real size: two changes at once look like none.
+- Dropping a pane leaves its shell on the box. Whatever closes a terminal for good calls `Terms::close`.
+
+## The app's own scale (2026-12-26)
+
+- Sizes go through `mellifer_ui::px`, which multiplies by the zoom. Bounds, the mouse and the
+  viewport are already real: use `gpui::px` for those, or the zoom counts twice.
+- `mellifer_ui::text` draws six sizes only. Ask for the nearest; a new size is a design decision.
+- Markdown gets its full height a frame or more after it is first drawn, without any change in the
+  model. Whatever scrolls to the end once ends up short: see `keep_end` in `view.rs`.
+- A font's block characters (U+2580 to U+259F) leave seams between terminal cells. `term.rs` draws
+  them as rectangles on whole device pixels.
+- gpui moves a glyph to its cell only when it is over 1px off, so the terminal's font size is
+  chosen to make one character exactly one cell wide.
+
+## Connecting a box (2026-12-26, OpenSSH 9.5 on Windows)
+
+- Windows' ssh prints "Connection established" even for a refused port. The first line that proves the
+  box answered is `debug1: Remote protocol version`.
+- `ssh -v` through a ControlMaster never ends: the master keeps stderr open. Use `ssh_options_plain`.
+- A key with a passphrase shows as `Server accepts key:` followed by `Permission denied`.
+- `icacls f /inheritance:d /remove X` in one call leaves the inherited entry of X. `/inheritance:r
+  /grant:r "me:F" "*S-1-5-18:F" /remove X` works.
+- To get a host key without `ssh-keyscan`: connect with `StrictHostKeyChecking=accept-new`,
+  `PreferredAuthentications=none` and an empty known_hosts of your own, then compare the fingerprint.
+- An old claude takes `auth status` for a prompt. Look for the words in `claude auth status --help` first.
+
+## Keeping work on boxes alive (2026-12-26, `crates/keep`)
+
+- Windows OpenSSH has no ControlMaster, and a dead connection can look alive for minutes. The link
+  sends its own pings and gives up after 12 s without an answer.
+- ssh on Windows refuses a private key that another account can read, for example one added by
+  codex's sandbox (`CodexSandboxUsers`): "UNPROTECTED PRIVATE KEY FILE". It is not a Mellifer error.
+- What an agent gets on stdin must be the same bytes after a restart: the box knows how many it has.
+  `Held` in `chats.rs` stores the message as it was sent, not the parts it was made from.
+- Making a commit of a folder without touching what the user has staged: copy `.git/index`, point
+  `GIT_INDEX_FILE` at the copy, `add -A`, `write-tree`, `commit-tree`.
+- Filters (`filter.*.clean`) are commands from a config. `carry.rs` turns off those that the
+  repository's own config sets and keeps the user's global ones (git-lfs).
+- A health check that asks `codex login status` calls codex once more: fakes that count calls must
+  answer `login` first.
+
+## Ports of boxes (2026-12-26, `crates/daemon/src/ports.rs`, `proxy.rs`)
+
+- Next.js (server actions) and Rails (forms) take `X-Forwarded-Host` for the host and refuse a
+  request whose `Origin` differs (from their sources, not tried). So the proxy leaves that header
+  out when it rewrites `Origin`.
+- Browsers resolve `*.localhost` by themselves; Windows does not, nor an old curl (7.75). Test with
+  `curl --connect-to ::127.0.0.1:1355 http://shop.localhost:1355/`.
+- ssh's local port accepts even when nothing listens on the box, then hangs up without a word. A
+  connection that ends with no answer is that, not an empty page.
+- `/etc/hosts` on many boxes has `localhost` as 127.0.0.1 only: `-L …:localhost:…` misses a server on ::1.
+- WSL with `networkingMode=mirrored`: a port taken on Windows can't be bound on `::1` in WSL. A
+  forward on the same number can so keep a `::1` server from restarting until the forward closes.
+- For a sleep without sleeping: freeze your own daemon (`NtSuspendProcess`) for 15 seconds.
+
+## Carrying folders and holding commands (from the review, all reproduced)
+
+- `git -c filter.a=b.clean=` splits at the first `=`. Give overrides with `GIT_CONFIG_COUNT` and
+  `GIT_CONFIG_KEY_n`. Newer git also has hooks in the config (`hook.<name>`), which
+  `core.hooksPath` does not turn off.
+- `git add -A` looks into nested repositories with their config, filters too. `ls-files` into
+  `update-index --stdin` doesn't.
+- Asking a repository for a commit it lacks can fetch it, with a command from its config:
+  `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`.
+- `read-tree -u` writes over ignored files without a word in newer git (2.56 does, 2.31 refuses).
+- A file that is ignored by now looks deleted to the other end. The snapshot keeps every file of the
+  last one that is still on disk.
+- Windows doesn't know the executable bit or links. The snapshot starts from the last one, so they
+  survive.
+- Entries put into an index by content have no file times: `update-index --refresh` before
+  `read-tree -m -u`, or git says "not uptodate".
+- Set up the log and the socket before starting the command. After it, a full disk leaves a command
+  nobody can reach.
+- Never write to a command's stdin while holding a lock that a hang-up needs.
+
+## Motion and colours (2026-12-26, gpui 0.3.0, Windows)
+- GPUI 0.3 has no way to add a shader; its pipelines are fixed. Effects are computed per frame in
+  `ui/fx/` and drawn as tinted sprites: `paint_svg` with bytes of our own is one quad from the
+  atlas, may lie between pixels, and a blurred light is a sprite too. A comb with 20 bees is about
+  900 sprites, 0.5 ms a frame (release). `MELLIFER_FX_STATS=1` prints it each second.
+- `HighlightStyle.color` is blended over the text's own colour, so a see-through white stays white.
+  Use an opaque mix.
+- `with_animation` keeps its state while its id is drawn in every frame. Leave a tab and come back,
+  and it plays again; `app/motion.rs` resets what counts as new when the tab changes.
+- What keeps moving is not drawn where it stands. The element leaves its place behind while the
+  (cached) `MainView` paints, and `fx::Layer` over the window draws it and alone asks for frames.
+  Give an effect a timer of its own and the whole window is built again for each frame.
+- So the layer lies over everything in `MainView`. What covers a moving thing calls `fx::cover()`
+  (`float()` does it); while an overlay is open the effects are painted in place and stand still.
+- A chat's status says "ended" a moment before the feed says how. Until then the last state stays,
+  0.9 s at most, or a stopped chat celebrates first.
+- `--demo` doesn't read the settings. To try themes, Reduce motion or strengths, use a home of your
+  own with an `app-settings.json`.
+- A **release** build shows real notifications, also from a test home, and registers its own
+  `notify.png` as Mellifer's picture in the user's registry. Put `"notifications": false` in the
+  test home's `app-settings.json`. The first notification also held the window for about 1 s here.
+- Colours go through `c`, `ca` or `hsla`, never `rgb`: the constants in `color` are roles, and those
+  functions turn them into the user's theme. `raw` is for a terminal's own colours and swatches.
+- A debug build opens a console, so `MainWindowHandle` is the console. Find the window by title.
+
+## Phone pages (2026-12-26, `crates/daemon/src/phone.rs`, Edge only)
+- Live text without scripts: keep the response open and send more HTML. What was sent can't be
+  taken back, so a piece that is replaced is hidden by a later `<style nonce>`. What stays at the
+  bottom of the screen comes first in the page and is placed with CSS `order`.
+- `Referrer-Policy: no-referrer` makes browsers send `Origin: null` with a form. `same-origin` keeps
+  the check of Origin possible.
+- A cookie belongs to the address, not the port: a dev server on the same address gets it too. So
+  ports of boxes must stay on 127.0.0.1, never on the address phones use.
+- `*{box-sizing}` leaves out `::before` and `::after`.
+- 100.64.0.0/10 is not only Tailscale's; phone providers use it too. The adapter has to be named
+  Tailscale, or have an address in `fd7a:115c:a1e0::/48` as well.
+- Not verified: an app on an iPhone's home screen is said to have its own cookies. So the code can
+  be typed too, and pairing once more there should be expected.
+- A port is part of what phones know. A service that comes back and finds it taken must wait, not
+  take the next one: phones would send their cookie to whatever answers on the old one.
+- Tests that listen need ports of their own. Two runs side by side took each other's (401 from the
+  wrong server).
+- Scans that look ahead for an end (`find` for each backtick or bracket) are quadratic on text that
+  has only beginnings: 80 KB took 16 s. Remember that there is none. Read agent text on a blocking
+  thread; dropping its handle is enough to stop waiting for it.
+- The private address of a computer says nothing about which network it is in. The router's address
+  with its hardware address does (`ResolveIpNetEntry2`; `/proc/net/arp`).
+- On Windows a virtual switch also calls itself Ethernet (type 6). `HardwareInterface` in
+  `GetIfEntry2` tells real ones; asking for a router leaves out a hotspot of this computer.
+- Ids of chats are used again after a delete. A form that may be hours old carries `created_at`.
+- Phone size in headless Edge: `Emulation.setDeviceMetricsOverride` on its debugging port, which
+  also clicks and types in a page that has no scripts.
+
+## Repairing merged work (2026-12-26, fakes only)
+
+- The daemon does the merge, not the agent. A conflict is committed as git left it (markers in,
+  `diff3` style), the repair run starts from that commit and only edits files. Then the daemon makes
+  the final commit from the repaired tree, with HEAD and the task branches as parents. So any agent
+  can do it, no task can drop out of the history, and markers are never pushed.
+- A deleted-or-changed conflict has no markers: git's list of unmerged paths is the only trace, so
+  those files are named in the prompt.
+- Markers are searched in the result, but files that had them before (docs about git) don't count.
+- One repair by itself, one more for each Try again. What someone changed in the repair's folder by
+  hand is looked at first, and used without paying for a run if it is good.
+- Don't remove a finished worktree with `git worktree remove`: it runs `git status` inside, and an
+  edit saved between that look and the delete is lost. `worktree::remove_finished` moves the folder
+  aside, looks once more, then deletes. Commit edits with `commit_edits`: an emptied folder
+  committed as it is would delete the task's work.
+- `git add -A` exits 0 when it can't open a folder (no permission, path too long): only a warning
+  says that its files were left out. `commit_all` makes that an error.
+- `git add -A` fails on a repository without commits inside the worktree (an agent ran `git init`).
+  The agent's part is over then: `runs.unsaved` is set before we commit, so that whatever happens
+  only the commit or fetch is repeated.
+- A task is title and prompt (`same_task`), not the title alone: a plan can name two tasks alike.
+- A test that starts a run on Windows can't stop it with Ctrl-C: the helper that sends it is the
+  running binary, and a test binary isn't one. Let the fake end by itself.
+- The goal branch is built again for every retry and repair, so commits by others on it need care
+  (`daemon/src/own.rs`). After bringing them along, remember the copies too: otherwise the next
+  rebuild takes them for ours and drops them. Deleting a branch deletes its reflog, so a ref under
+  `refs/mellifer/` keeps the commits until the goal is done.
+- A goal is marked failed a moment before its merge returns. "Try again" in that moment was turned
+  away by `merging` and lost its extra repair, so `merging` now remembers it.
+- `merging` must be cleared before looking at the goal again: a fast repair run can end before the
+  merge that queued it has returned, and its own call is then turned away.
+
+## Uncommitted work when a goal starts (2026-12-26)
+
+- The lead reads the main checkout, uncommitted edits included, but workers branch from HEAD. So
+  `create_goal` looks first, says so in the chat and lists the paths in the lead's prompt.
+- `git status` is not read-only by default: it rewrites the index to save refreshed stat data.
+  `GIT_OPTIONAL_LOCKS=0` stops that. `--untracked-files=all` is needed too: the user's
+  `status.showUntrackedFiles` applies even to `--porcelain`.
+- `--porcelain=v1 -z` prints a rename as `XY new\0old\0` (new name first, no `->`), and the
+  `R`/`C` can be in either column.
+- The check runs before the store is locked, in `block_in_place` (which panics on a single-threaded
+  runtime, hence the flavor check), with 5 s in total. If git fails or is too slow, the goal starts
+  without the warning.
+- File names are untrusted text: `plan::clean_path` before showing one to a person or a model.
+- git 2.56 starts `git maintenance` in the background after a commit. A test that compares `.git`
+  before and after should set `maintenance.auto=false` (one failed once under load, likely for this).
+
+## Proof sandbox on Linux (2026-12-26, bubblewrap on Arch in WSL)
+
+- A read-only mount doesn't protect sockets: one can still connect to them, and D-Bus, docker or
+  WSL's bridge to Windows would run anything outside. So /run, /tmp and WSL's folders are emptied.
+- `--dev /dev` brings the controlling terminal along as /dev/tty: a test could type into the shell
+  the service was started from. It is covered with an empty file. `--new-session` would do it too,
+  but takes the sandbox out of the process group we stop on a timeout.
+- `/dev/null` can't be opened through a bind mount, and git gives up on a config it can't open.
+  Hide files with a real empty file.
+- `--die-with-parent` goes by the thread that started it, and tokio's threads come and go. Not used.
+
+## Settings (2026-12-26, `crates/app/src/prefs.rs`, Windows)
+- A setting is one `Def` in `prefs.rs`. Its row, "Reset", the search and the file come from that. The
+  file holds only what differs from the default, and keeps keys it doesn't know for a newer app.
+- `ui`'s `px` follows the zoom. `ts`, `cs`, `rd` and `dn` also follow the user's text size, code size,
+  corners and density. Use them, and `sans()`/`mono()`, in new screens.
+- Greys go through a table for each theme (`Palette::new`), and text greys are moved until they
+  have a contrast of 4.5. A new hard-coded colour works in light themes only if it goes through `c`.
+- gpui-component has its own light and dark colours: `Theme::change` must follow the theme, or
+  text boxes and menus stay dark on light.
+- Git for Windows' `GIT_CONFIG_*` hardening doesn't reach WSL by itself: name the variables in
+  `WSLENV`.
+
+## Coming back and notifications (2026-12-26, Windows)
+- `Window::is_window_active` stays true for a window that was hidden, or is behind another program's.
+  Ask `shell::in_front` when it matters whether the user can see it.
+- `cx.observe_keystrokes` on a `Context<T>` hands its closure the `T`. Updating the entity again in
+  there panics on every key press.
+- `set_read_timeout` on one end of a Unix socket doesn't reach its `try_clone` on Windows. So
+  `Client::connect`'s 60 s limit has no effect there; `Client::wait_at_most` sets the end that reads.
+- A freshly stopped app can still hold its single-instance name: one started right after it exits
+  without a word.
+- An app without an installer can notify once `HKCU\Software\Classes\AppUserModelId\<id>` has a
+  `DisplayName`. The click handler lives as long as the `ToastNotification` object: keep it.
+- GPUI's `line_clamp(1)` cuts without "…"; use `truncate`.
+
+## Search, prompts, commands and schedules (2026-12-26, Windows, fakes only)
+
+- `gpui::list` draws its rows while its state is borrowed. Asking the list for its bounds or offset, or
+  scrolling it, from a `canvas` inside a row panics ("RefCell already mutably borrowed"). Scroll
+  before the list is built (`feed.rs`, `jump_first`).
+- A `.cmd` can't take a line break in an argument: Rust refuses with "batch file arguments are invalid".
+  A fake agent for messages with several lines must be an `.exe`, or the text must go on stdin.
+- claude's `--fork-session` only continues from the end, and Codex's `thread/fork` has no documented way
+  to an earlier message. So a branch is a new agent session that gets the conversation as text.
+- `npm run test` also runs `pretest` and `posttest`, and a make target its prerequisites. To see whether
+  a command changed since the user agreed, hash all of `scripts` or the whole makefile, not one line.
+  A new `GNUmakefile`, `compose.yaml`, override file or `.npmrc` changes it as well (`core/src/found.rs`).
+- A schedule is read, changed and written back under `Inner::schedules`, taken before `chats` and the store.
+- Shells don't say when a command ended. The prompt it was typed at coming back is good enough.
+- A test terminal runs the user's own shell profile, which may touch their ssh agent. Set
+  `{"terminal_shell":"cmd"}` in the test home's `app-settings.json` first.
+
+## Files on boxes (2026-12-26, `crates/keep/src/files.rs`, `crates/daemon/src/box_files.rs`)
+
+- A path from a box is opened folder by folder without following links blindly: a check first and an
+  open afterwards leaves an agent time to swap in a link.
+- A save goes to a temporary file and gets its name last. A file with a second name (hard link) is
+  written in place, or the two would part.
+- After a cut, the first save may still finish while the second try looks. If the file holds what was to
+  be written, it is saved, not "changed by somebody else".
+- Windows' ssh has no shared connection, so each look costs one. The box waits up to 20 s for another
+  version before it answers; asking every second would open a connection every second.
+- Input close to 2 MB (OpenSSH's channel window) sometimes stood still for 5 to 50 s in about one of 15
+  runs from Windows to WSL, with plain `ssh.exe` too. 1 MB and less never did. Nothing is lost.
+- `Path::file_name` and `PathBuf` are fine for `box://` names on Windows, `canonicalize` is not: the
+  file isn't here.
+
+## Speed (2026-12-26, Windows, `crates/bench`; numbers in `docs/SPEED.md`)
+
+- **Asking Windows for a font that doesn't exist takes 0.6 s.** `gpui_component::init` does that when the mono
+  font is the default one, to find out whether it is there. So `components` in `main.rs` sets our fonts first.
+- **`panic = "abort"` is not for the service.** tokio catches a panic for one task; with abort a bad run would
+  take every other agent with it. Only `keep` has it.
+- Draw a feed with `gpui::list` (`app/src/feed.rs`), never as children of a scrolling `div`: 5,000 items cost
+  half a second a frame. Keep each `TextViewState`; making one parses the text again.
+- `TextViewState::set_text` parses only the last block when the new text begins with the old one. `prepare` put
+  a line end after the last line, so it never did. A test in `markdown.rs` keeps that so.
+- `cx.notify()` or `request_animation_frame()` in `MainView` rebuilds every pane. Things that only move belong
+  in the layer (`ui/src/fx`). With three or more answers on screen words don't fade in and the feed doesn't glide.
+- Wake the window (`Bell` in `live.rs`), don't poll for news. Publish only what changed, or an idle window draws
+  each second.
+- `SUM` over all events each second is what made the service busy. The two indexes for it hold only the rows
+  with a cost; `EXPLAIN QUERY PLAN` in a test of `store` checks that they are used.
+- A 16 ms timer on Windows fires after up to 31 ms. A terminal was drawn 33 times a second and a typed key came
+  back late, until its reader rang a bell instead (`NEWS` in `app/src/term.rs`). A fairer lock changed nothing.
+- `frames 3` before `term-wait` made every terminal look like 5.7 MB/s: nobody looked for the last line before
+  3 s were over. A result that is the same in every run deserves a look at the clock.
+- After a jump to the end of a list, what is there gets its real height some frames later. `Feed::go_to_end`
+  holds the end for a moment; only for a click, or it would fight the wheel.
+- Compare builds in turns and in both orders, and write down the load. Link-time optimisation looked 40 % faster
+  until it showed that it always had the quieter machine.
+- Six panes made by splitting the last one again and again are 40 px wide at the end, and measure nothing real:
+  every letter is a line. Measure an even grid.
+- An idle window costs about 0.5-1 % of one core because gpui wakes it at every refresh of the screen, on Windows
+  also when it is hidden. That is not ours.

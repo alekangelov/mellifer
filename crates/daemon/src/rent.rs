@@ -467,7 +467,7 @@ pub async fn release(d: &Daemon, p: BoxReleaseParams) -> Result<bool> {
         )));
     }
     delete_server(d, id).await?;
-    boxes::disconnect(d, &host).await;
+    crate::ports::disconnect(d, &host).await;
     d.db(|s| s.remove_box(&name))?;
     audit(
         d,

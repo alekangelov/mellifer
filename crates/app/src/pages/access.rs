@@ -2,16 +2,17 @@
 //!
 //! Demo: the prototype's broker requests and policy file. Live: Mellifer has
 //! no secret broker, but it does sandbox every run, so the page shows the
-//! permission denials runs hit and the sandbox rules this build enforces.
+//! permission denials runs hit (each opens its run) and the sandbox rules this
+//! build enforces.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 use mellifer_protocol::StatusResult;
-use mellifer_ui::{Tone, c, ca, color::*, mono, pill_tone, text};
+use mellifer_ui::{BtnKind, Tone, button, c, ca, color::*, mono, pill_tone, px, rd, text, ts};
 
-use super::{audit::start_of_today, ctx, empty, kpi, kpis, lab, rank, sbody, top};
+use super::{Page, audit::start_of_today, ctx, empty_with, kpi, kpis, lab, rank, sbody, top};
 use crate::view::MainView;
 
 #[derive(Default)]
@@ -180,8 +181,33 @@ const SANDBOX: [&str; 24] = [
     "         .git-credentials",
 ];
 
+/// [`SANDBOX`] on a computer without one (`LOCAL_SANDBOX` is false): the
+/// lead gets no commands; claude's workers and the proof command run with the
+/// user's own access. On boxes workers are sandboxed as usual.
+const NO_SANDBOX: [&str; 18] = [
+    "# lead runs (on this computer)",
+    "tools:   Read Glob Grep",
+    "bash:    none",
+    "writes:  none",
+    "# claude workers on this computer",
+    "access:  your own, no sandbox",
+    "blocked: git push, gh, git",
+    "         checkout/switch/worktree",
+    "# worker runs on boxes",
+    "writes:  its own worktree",
+    "network: proxied, unknown",
+    "         hosts denied",
+    "bash:    sandboxed, no retry",
+    "         outside the sandbox",
+    "blocked: git push, gh, git",
+    "         checkout/switch/worktree",
+    "# proof command",
+    "access:  your own, no sandbox",
+];
+
 #[derive(Debug, Clone, PartialEq)]
 struct Denial {
+    run_id: i64,
     run: String,
     what: String,
     crew: String,
@@ -215,6 +241,7 @@ fn denials(s: &StatusResult) -> Vec<Denial> {
             for r in &g.runs {
                 for d in r.denials.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     v.push(Denial {
+                        run_id: r.id,
                         run: r.title.clone(),
                         what: denial_text(d),
                         crew: cv.crew.name.clone(),
@@ -250,7 +277,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let (sub, main, aside) = if v.model.demo {
         demo_body(v, cx)
     } else {
-        live_body(v)
+        live_body(v, cx)
     };
     div()
         .flex_1()
@@ -267,7 +294,7 @@ fn code_block(lines: Vec<Div>) -> Div {
         .bg(c(KBD))
         .border_1()
         .border_color(c(LINE))
-        .rounded(px(12.))
+        .rounded(rd(12.))
         .py(px(12.))
         .flex()
         .flex_col()
@@ -285,27 +312,32 @@ fn code_line(s: &str, color: u32, lit: bool) -> Div {
         .child(
             text(s.to_string(), 13., color)
                 .font_family(mono())
-                .line_height(px(24.))
+                .line_height(ts(24.))
                 .whitespace_nowrap(),
         )
 }
 
 fn para(t: &str) -> Div {
-    text(t.to_string(), 14., INK2).line_height(px(22.4))
+    text(t.to_string(), 14., INK2).line_height(ts(22.4))
 }
 
 fn head_row(cols: &[(&str, Option<f32>)]) -> Div {
-    div().flex().children(cols.iter().map(|(t, w)| {
-        let d = text(t.to_string(), 13., MUTE)
-            .font_weight(FontWeight::MEDIUM)
-            .px(px(12.))
-            .pb(px(10.))
-            .whitespace_nowrap();
-        match w {
-            Some(w) => d.w(px(*w)).flex_none(),
-            None => d.flex_1().min_w_0(),
-        }
-    }))
+    let last = cols.len() - 1;
+    div()
+        .flex()
+        .children(cols.iter().enumerate().map(|(ix, (t, w))| {
+            let d = text(t.to_string(), 13., MUTE)
+                .font_weight(FontWeight::MEDIUM)
+                .px(px(12.))
+                .when(ix == 0, |d| d.pl_0())
+                .when(ix == last, |d| d.pr_0())
+                .pb(px(10.))
+                .whitespace_nowrap();
+            match w {
+                Some(w) => d.w(px(*w)).flex_none(),
+                None => d.flex_1().min_w_0(),
+            }
+        }))
 }
 
 fn cell(t: impl Into<SharedString>, w: Option<f32>, color: u32) -> Div {
@@ -368,7 +400,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElem
                     }
                     cx.notify();
                 }))
-                .child(cell(r.session, Some(162.), INK2))
+                .child(cell(r.session, Some(162.), INK2).pl_0())
                 .child(cell(format!("{} {}", r.method, r.url), Some(364.), INK))
                 .child(cell(r.secret, Some(113.), INK2))
                 .child(
@@ -376,12 +408,13 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElem
                         .w(px(160.))
                         .flex_none()
                         .p(px(12.))
+                        .pr_0()
                         .flex()
                         .child(pill_tone(r.result, r.tone)),
                 ),
         );
     }
-    let main = rank("acc-body").child(tiles).child(
+    let main = rank("acc-body").children(tiles).child(
         div()
             .flex()
             .flex_col()
@@ -414,7 +447,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElem
     )
 }
 
-fn live_body(v: &MainView) -> (&'static str, AnyElement, AnyElement) {
+fn live_body(v: &MainView, cx: &mut Context<MainView>) -> (&'static str, AnyElement, AnyElement) {
     let live = v.model.live.as_deref();
     let today = start_of_today();
     let (runs_today, all_runs) = live.map(|s| run_counts(s, today)).unwrap_or((0, 0));
@@ -423,23 +456,36 @@ fn live_body(v: &MainView) -> (&'static str, AnyElement, AnyElement) {
     let tiles = kpis(vec![
         kpi("Runs today", runs_today.to_string(), None),
         kpi("Permission denials", list.len().to_string(), None),
-        kpi("Sandboxed runs", all_runs.to_string(), None),
+        kpi("Runs on recent goals", all_runs.to_string(), None),
         kpi("Waiting on you", needs.to_string(), None),
     ]);
     let block = if list.is_empty() {
-        div().flex().min_h(px(300.)).child(empty(
-            "No denials",
-            if live.is_none() {
-                "Can't reach melliferd, so there are no runs to show."
-            } else {
-                "When a run asks for a tool or command its sandbox doesn't allow, it shows up here."
-            },
-        ))
+        let (body, action) = if live.is_none() {
+            (
+                "Can't reach Mellifer's background service, so there are no runs to show.",
+                super::retry_button(cx),
+            )
+        } else {
+            (
+                "When a run asks for a tool or command its sandbox doesn't allow, it shows up here.",
+                button(BtnKind::Default)
+                    .id("acc-goal")
+                    .cursor_pointer()
+                    .child("New goal")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        crate::forms::new_goal(this, window, cx)
+                    })),
+            )
+        };
+        div()
+            .flex()
+            .min_h(px(300.))
+            .child(empty_with("No denials", body, action))
     } else {
         div()
             .flex()
             .flex_col()
-            .child(text("Recent denials", 14., MUTE).mb(px(10.)))
+            .child(text("Recent denials · click one to open its run", 14., MUTE).mb(px(10.)))
             .child(
                 div()
                     .flex()
@@ -449,31 +495,50 @@ fn live_body(v: &MainView) -> (&'static str, AnyElement, AnyElement) {
                         ("Denied", None),
                         ("Crew", Some(140.)),
                     ]))
-                    .children(list.iter().map(|d| {
+                    .children(list.iter().enumerate().map(|(ix, d)| {
+                        let key = format!("run:{}", d.run_id);
                         div()
+                            .id(("acc-denial", ix))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.go(Page::Session, cx);
+                                this.select(key.clone(), cx);
+                            }))
+                            .relative()
+                            .group("tr")
                             .flex()
                             .border_t_1()
                             .border_color(c(LINE))
-                            .child(cell(d.run.clone(), Some(200.), INK2))
+                            .child(super::row_fill())
+                            .child(cell(d.run.clone(), Some(200.), INK2).pl_0())
                             .child(cell(d.what.clone(), None, INK))
-                            .child(cell(d.crew.clone(), Some(140.), MUTE))
+                            .child(cell(d.crew.clone(), Some(140.), MUTE).pr_0())
                     })),
             )
     };
-    let main = rank("acc-body").child(tiles).child(block);
+    let main = rank("acc-body").children(tiles).child(block);
+    let rules: &[&str] = if mellifer_sys::LOCAL_SANDBOX {
+        &SANDBOX
+    } else {
+        &NO_SANDBOX
+    };
     let aside = ctx("acc-pol", 340.)
         .child(lab("Sandbox, in this build"))
         .child(code_block(
-            SANDBOX
+            rules
                 .iter()
                 .map(|l| code_line(l, if l.starts_with('#') { DIM } else { INK2 }, false))
                 .collect(),
         ))
         .child(para(
-            "These rules are built into the daemon and can't be changed yet. Mellifer never holds your Claude or GitHub keys: runs use your own claude and gh sign-ins.",
+            "These rules are built into Mellifer's background service. Mellifer never holds your Claude or GitHub keys: runs use your own claude and gh sign-ins.",
         ));
     (
-        "Agents never get your keys. Runs are sandboxed.",
+        if mellifer_sys::LOCAL_SANDBOX {
+            "Agents never get your keys, and run no commands outside a sandbox."
+        } else {
+            "What each kind of run may do, and what it was denied."
+        },
         main.into_any_element(),
         aside.into_any_element(),
     )
@@ -526,7 +591,7 @@ mod tests {
     #[test]
     fn sandbox_lines_fit_the_aside() {
         // 296px aside minus 28px padding, at about 7.8px per mono char.
-        for l in SANDBOX {
+        for l in SANDBOX.iter().chain(&NO_SANDBOX) {
             assert!(l.chars().count() <= 34, "{l}");
         }
     }

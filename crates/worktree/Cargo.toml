@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+mellifer-sys = { version = "0.1.0", path = "../sys" }
 tempfile = "3"
 thiserror = "2.0.21"
 

@@ -1,5 +1,6 @@
 //! End-to-end daemon tests with a fake `claude`, a fake `gh` and a bare
 //! `origin`. No network and no real agents.
+#![cfg(unix)] // the fakes are shell scripts
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -94,7 +95,7 @@ fn codex_fixture(name: &str) -> PathBuf {
 /// `fixtures` in turn: the first run gets the first, the next run the next.
 fn fake_codex(dir: &Path, fixtures: &[&str]) {
     let mut body = String::from(
-        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 0.0.0 (fake)'; exit 0; }\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 0.0.0 (fake)'; exit 0; }\n[ \"$1\" = login ] && exit 0\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
     );
     for (i, f) in fixtures.iter().enumerate() {
         body.push_str(&format!(
@@ -109,8 +110,13 @@ fn fake_codex(dir: &Path, fixtures: &[&str]) {
 }
 
 /// A fake `ssh` (tests/fixtures/ssh/fake_ssh.sh) whose "box" is
-/// `<dir>/boxhome`, with `<dir>` (the fake claude and codex) on its PATH.
+/// `<dir>/boxhome`, with `<dir>` (the fake claude and codex) on its PATH. The
+/// box has the sandbox's tools whether or not this machine does: a check only
+/// looks whether they are there.
 fn fake_ssh(dir: &Path) -> PathBuf {
+    for tool in ["bwrap", "socat"] {
+        write_exe(&dir.join(tool), "#!/bin/sh\nexit 0\n");
+    }
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ssh/fake_ssh.sh");
     let path = dir.join("ssh");
@@ -186,6 +192,9 @@ fn setup_with(lead_cost: f64, test_cmd: &str, agent: &str) -> Env {
         max_live: 6,
         tick: Duration::from_millis(50),
         keep_awake: false,
+        ssh_mux: true,
+        box_link: None,
+        auto_ports: false,
     };
     let d = Daemon::new(cfg).unwrap();
     call(
@@ -414,7 +423,8 @@ async fn pause_stops_with_sigint_and_resume_continues_session() {
     let w = worker();
     assert_eq!(w.status, RunStatus::Succeeded);
     assert_eq!(w.session_id.as_deref(), Some(session.as_str()));
-    assert!((w.cost_usd - 0.12).abs() < 1e-9);
+    // $0.10 is claude's total for the session, the first part included.
+    assert!((w.cost_usd - 0.1).abs() < 1e-9);
     let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
     let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
     assert!(files.contains(&format!("resumed-{session}.txt")), "{files}");
@@ -872,6 +882,55 @@ async fn codex_worker_runs_app_server_on_a_box() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_that_cannot_be_fetched_stays_on_the_box_and_is_not_done_again() {
+    let e = setup_with(0.2, "", "codex");
+    // One recording: a second start of the agent would fail.
+    fake_codex(&e.dir, &["daemon-worker.jsonl"]);
+    set_plan(&e.dir, &["codex task"]);
+    acall(
+        &e.d,
+        method::BOX_ADD,
+        json!({"name": "cx", "destination": "me@cx.example"}),
+    )
+    .await;
+    call(
+        &e.d,
+        method::CREW_UPDATE,
+        json!({"name": "web", "boxes": ["cx"], "run_mode": "box"}),
+    );
+    // In the way of the worker's branch, so git can't fetch it.
+    sh(&e.repo, "git branch mellifer/2-codex-task/x");
+    let srv = start(&e.d);
+    let g = call(
+        &e.d,
+        method::GOAL_CREATE,
+        json!({"crew": "web", "text": "Codex on a box"}),
+    );
+    let gid = g["id"].as_i64().unwrap();
+    wait_for("goal failed", || {
+        goal_status(&e.d, gid) == GoalStatus::Failed
+    })
+    .await;
+    let note = e.d.db(|s| s.goal(gid)).unwrap().note.unwrap();
+    assert!(
+        note.starts_with("Not fetched from its box: #2 codex task"),
+        "{note}"
+    );
+    assert_eq!(box_worktrees(&e.dir).len(), 1);
+    sh(&e.repo, "git branch -D mellifer/2-codex-task/x");
+    api::chat_send(&e.d, "web", &format!("/resume #{gid}")).unwrap();
+    wait_for("goal done", || goal_status(&e.d, gid) == GoalStatus::Done).await;
+    let runs = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
+    let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
+    assert!(files.contains("codex-did-it.txt"), "{files}");
+    assert!(box_worktrees(&e.dir).is_empty());
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unhealthy_box_takes_no_work_and_names_are_checked() {
     let e = setup(0.01, "");
     set_plan(&e.dir, &["waits"]);
@@ -1274,8 +1333,29 @@ async fn rent_without_a_token_says_how_to_set_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linux_box_without_sandbox_tools_is_not_healthy_for_claude() {
     let e = setup(0.01, "");
-    // The fake box says it is Linux.
+    // The fake box says it is Linux, and has all this machine has but the
+    // sandbox's tools.
     write_exe(&e.dir.join("uname"), "#!/bin/sh\necho Linux\n");
+    let sys = e.dir.join("sys");
+    std::fs::create_dir(&sys).unwrap();
+    for from in ["/usr/bin", "/bin"] {
+        for f in std::fs::read_dir(from).unwrap() {
+            let f = f.unwrap();
+            if f.file_name() != "bwrap" && f.file_name() != "socat" {
+                // Both dirs may be the same one.
+                let _ = std::os::unix::fs::symlink(f.path(), sys.join(f.file_name()));
+            }
+        }
+    }
+    for tool in ["bwrap", "socat"] {
+        std::fs::remove_file(e.dir.join(tool)).unwrap();
+    }
+    let ssh = std::fs::read_to_string(e.dir.join("ssh")).unwrap();
+    let ssh = ssh.replace(
+        "FAKE_SSH_HOME=",
+        &format!("FAKE_SSH_SYS='{}' FAKE_SSH_HOME=", sys.display()),
+    );
+    write_exe(&e.dir.join("ssh"), &ssh);
     let b = acall(
         &e.d,
         method::BOX_ADD,

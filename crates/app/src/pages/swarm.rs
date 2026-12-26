@@ -3,8 +3,10 @@
 //! docs/screenshots/prototype-swarm.png (`#v-swarm`, `swDraw()` and
 //! `renderFinds()` in docs/prototype.html).
 //!
-//! Mellifer has no swarms yet, so live mode says so. The demo plays the
-//! prototype's run: scouts fly out along their lines, the comb lights up
+//! Live, a swarm is one goal's workers: each task is a line out from the
+//! goal, coloured by how its agent is doing, and each row opens its session.
+//! The daemon has no confidence scores, so live shows none. The demo plays
+//! the prototype's run: scouts fly out along their lines, the comb lights up
 //! under them, finders fly back to the goal and dance, and the best lead
 //! takes followers. `State::t` is the run's clock; `MainView`'s timer moves
 //! it only while this page is visible, and "Reduce motion" shows the end.
@@ -12,14 +14,20 @@
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, PathBuilder, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, TextAlign, TextRun, Window, canvas, div, fill, font, point, prelude::FluentBuilder, px,
+    Styled, TextAlign, TextRun, Window, canvas, div, fill, font, point, prelude::FluentBuilder,
     relative,
 };
+use mellifer_core::{RunKind, RunStatus};
+use mellifer_protocol::{CrewView, GoalView, StatusResult};
 use mellifer_ui::{
-    BtnKind, SANS, Tone, button, button_sm, c, ca, color::*, mono, mono_text, pill_tone, text,
+    BtnKind, Tone, button, button_sm, c, ca, color::*, fx, mono, mono_text, pill_tone, px, rd,
+    sans, text, ts, zoom,
 };
 
-use super::{empty, lab, top};
+use super::goal::latest_runs;
+use super::project::open_session;
+use super::tasks::{new_goal_button, waiting};
+use super::{dropdown_owned, empty, lab, top};
 use crate::view::MainView;
 
 #[derive(Default)]
@@ -28,6 +36,8 @@ pub struct State {
     hover: Option<usize>,
     /// Seconds since the swarm started (`swT0`). Replay sets it back to 0.
     t: f32,
+    /// Live: the goal picked in the header, and the sidebar selection then.
+    goal: Option<(i64, Option<String>)>,
 }
 
 /// When every scout has reported and danced; with "Reduce motion" the page
@@ -152,9 +162,23 @@ fn hsl(hex: u32, a: f32) -> Hsla {
 
 /// Where a scout's line ends, relative to the comb's origin.
 fn tip(s: &Scout, w: f32, h: f32) -> (f32, f32) {
-    let a = (s.ang - 90.).to_radians();
-    let l = s.len * w.min(h) * 1.05;
+    tip_at(s.ang, s.len, w, h)
+}
+
+fn tip_at(ang: f32, len: f32, w: f32, h: f32) -> (f32, f32) {
+    let a = (ang - 90.).to_radians();
+    let l = len * w.min(h) * 1.05;
     (w / 2. + l * a.cos(), h / 2. + l * a.sin())
+}
+
+/// How far (x, y) is from the line between the goal at the centre and
+/// (tx, ty).
+fn line_dist(x: f32, y: f32, tx: f32, ty: f32, w: f32, h: f32) -> f32 {
+    let (cx, cy) = (w / 2., h / 2.);
+    let (vx, vy) = (tx - cx, ty - cy);
+    let l2 = (vx * vx + vy * vy).max(1.);
+    let u = (((x - cx) * vx + (y - cy) * vy) / l2).clamp(0., 1.);
+    (x - cx - u * vx).hypot(y - cy - u * vy)
 }
 
 /// How strongly the hex at (x, y) glows: a base plus a share for every
@@ -299,15 +323,16 @@ fn label(
     );
 }
 
-fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut App) {
-    let o = bounds.origin;
-    let (w, h) = (f.w, f.h);
-    let (cx0, cy0) = (w / 2., h / 2.);
+/// The comb, each hexagon as bright as `glow` says.
+fn paint_hexes(
+    window: &mut Window,
+    o: gpui::Point<Pixels>,
+    w: f32,
+    h: f32,
+    glow: impl Fn(f32, f32) -> f32,
+) {
     let r = 18.;
     let (dx, dy) = (r * 3f32.sqrt(), r * 1.5);
-    let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
-
-    // The comb.
     let mut row = -1;
     while (row as f32) * dy < h + r {
         let mut col = -1;
@@ -315,13 +340,22 @@ fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut Ap
             let x = col as f32 * dx + if row % 2 != 0 { dx / 2. } else { 0. };
             let y = row as f32 * dy;
             if let Some(p) = hex_path(x, y, r - 1.5, o, PathBuilder::fill()) {
-                window.paint_path(p, hsl(SAGE, glow(x, y, &f)));
+                window.paint_path(p, hsl(SAGE, glow(x, y)));
             }
             col += 1;
         }
         row += 1;
     }
     round_corners(window, o, w, h, PANEL_R);
+}
+
+fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut App) {
+    let o = bounds.origin;
+    let (w, h) = (f.w, f.h);
+    let (cx0, cy0) = (w / 2., h / 2.);
+    let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+
+    paint_hexes(window, o, w, h, |x, y| glow(x, y, &f));
 
     // Scout lines, labels and scouts.
     for (i, s) in SCOUTS.iter().enumerate() {
@@ -339,13 +373,13 @@ fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut Ap
         b.line_to(at(cx0 + (tx - cx0) * f.prog, cy0 + (ty - cy0) * f.prog));
         if let Ok(p) = b.build() {
             let line = if lit {
-                0xE4F0E6
+                SAGE_HI
             } else if leads {
                 SAGE
             } else if done {
-                0x8A8A85
+                0x888888
             } else {
-                0x55554F
+                0x535353
             };
             window.paint_path(p, hsl(line, alpha));
         }
@@ -361,12 +395,12 @@ fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut Ap
             } else {
                 TextAlign::Left
             };
-            let fg = if lit || leads { INK } else { 0xC4C4BE };
+            let fg = if lit || leads { INK } else { 0xC2C2C2 };
             label(window, cx, s.lab, mono(), hsl(fg, alpha), pos, align);
         }
         let (bx, by) = scout_at(i, &f);
         let ball = if leads {
-            0xE4F0E6
+            SAGE_HI
         } else if done {
             SAGE
         } else {
@@ -404,25 +438,29 @@ fn paint_comb(bounds: Bounds<Pixels>, f: Frame, window: &mut Window, cx: &mut Ap
                 cx0 + (tx - cx0) * k,
                 cy0 + (ty - cy0) * k,
                 3.5,
-                hsl(0xE4F0E6, 0.9),
+                hsl(SAGE_HI, 0.9),
             );
         }
     }
 
-    // The goal.
+    paint_goal(window, o, cx0, cy0, cx);
+}
+
+/// The goal's hexagon in the middle.
+fn paint_goal(window: &mut Window, o: gpui::Point<Pixels>, cx0: f32, cy0: f32, cx: &mut App) {
     if let Some(p) = hex_path(cx0, cy0, 26., o, PathBuilder::fill()) {
-        window.paint_path(p, hsl(0x1B1B1A, 1.));
+        window.paint_path(p, hsl(0x0E0E0E, 1.));
     }
     if let Some(p) = hex_path(cx0, cy0, 26., o, PathBuilder::stroke(px(1.))) {
-        window.paint_path(p, hsl(0x3E5244, 1.));
+        window.paint_path(p, hsl(SAGE_LINE, 1.));
     }
     label(
         window,
         cx,
         "goal",
-        SANS,
+        sans(),
         hsl(INK, 1.),
-        at(cx0, cy0 + 4.),
+        point(o.x + px(cx0), o.y + px(cy0 + 4.)),
         TextAlign::Center,
     );
 }
@@ -517,7 +555,7 @@ fn finding(
                 .font_weight(FontWeight::MEDIUM)
                 .flex_1()
                 .min_w_0()
-                .line_height(px(21.)),
+                .line_height(ts(21.)),
         )
         .child(pill_tone(state, tone).flex_none());
     let body = if is_found {
@@ -527,13 +565,13 @@ fn finding(
                     .mt(px(6.))
                     .mb(px(8.))
                     .ml(px(30.))
-                    .line_height(px(20.)),
+                    .line_height(ts(20.)),
             )
             .child(
                 div()
                     .ml(px(30.))
                     .h(px(6.))
-                    .rounded(px(4.))
+                    .rounded(rd(4.))
                     .bg(c(HI))
                     .overflow_hidden()
                     .child(div().h_full().w(relative(s.conf)).bg(c(if win {
@@ -573,13 +611,13 @@ fn finding(
     div()
         .id(("swarm-find", ix))
         .flex_none()
-        .rounded(px(12.))
+        .rounded(rd(12.))
         .py(px(12.))
         .px(px(14.))
         .bg(c(RAI))
         .border_1()
         .border_color(if win {
-            c(0x3E5244)
+            c(SAGE_LINE)
         } else if lit {
             c(LINE2)
         } else {
@@ -631,15 +669,15 @@ fn demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .flex_1()
             .relative()
             .bg(c(SEG))
-            .rounded(px(14.))
+            .rounded(rd(14.))
             .overflow_hidden()
             .child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
                         let f = Frame::new(
-                            f32::from(b.size.width),
-                            f32::from(b.size.height),
+                            f32::from(b.size.width) / zoom(),
+                            f32::from(b.size.height) / zoom(),
                             t,
                             hover,
                         );
@@ -678,15 +716,15 @@ fn demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     };
     let lead_box = div()
         .flex_none()
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .py(px(16.))
         .px(px(18.))
         .border_1()
         .map(|d| {
             if leader.is_some() {
-                d.border_color(c(0x3E5244)).bg(gpui::linear_gradient(
+                d.border_color(c(SAGE_LINE)).bg(gpui::linear_gradient(
                     180.,
-                    gpui::linear_color_stop(c(0x18211B), 0.),
+                    gpui::linear_color_stop(c(SAGE_DEEP), 0.),
                     gpui::linear_color_stop(c(RAI), 1.),
                 ))
             } else {
@@ -698,7 +736,7 @@ fn demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             text(lead_title, 17., INK)
                 .mt(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px(23.)),
+                .line_height(ts(23.)),
         )
         .when(!lead_meta.is_empty(), |d| {
             d.child(text(lead_meta, 13.5, INK2).mt(px(6.)))
@@ -766,16 +804,428 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     if v.model.demo {
         return demo(v, cx);
     }
+    live(v, cx)
+}
+
+// ------------------------------------------------------------------- live
+
+/// One agent on the live comb.
+#[derive(Debug, Clone, PartialEq)]
+struct Bee {
+    /// Selection key of its session.
+    key: String,
+    title: String,
+    status: RunStatus,
+    /// How it moves while it works.
+    look: Option<crate::moods::Look>,
+    line: String,
+    cost: f64,
+}
+
+/// Every goal that has had an agent on it, open ones first, newest first.
+fn swarms(st: &StatusResult) -> Vec<(&CrewView, &GoalView)> {
+    let mut v: Vec<_> = st
+        .crews
+        .iter()
+        .flat_map(|cv| cv.goals.iter().map(move |g| (cv, g)))
+        .filter(|(_, g)| !g.runs.is_empty())
+        .collect();
+    v.sort_by_key(|(_, g)| std::cmp::Reverse((g.goal.status.is_open(), g.goal.id)));
+    v
+}
+
+/// The goal on the page: the one picked here (until the sidebar moves),
+/// else the selected session's, else the selected crew's first, else the
+/// first of all.
+fn shown(
+    all: &[(&CrewView, &GoalView)],
+    selected: Option<&str>,
+    pick: Option<&(i64, Option<String>)>,
+) -> usize {
+    let find = |f: &dyn Fn(&(&CrewView, &GoalView)) -> bool| all.iter().position(f);
+    let sel = selected.unwrap_or("");
+    pick.filter(|(_, at)| at.as_deref() == selected)
+        .and_then(|(id, _)| find(&|(_, g)| g.goal.id == *id))
+        .or_else(|| {
+            let id: i64 = sel.strip_prefix("run:")?.parse().ok()?;
+            find(&|(_, g)| g.runs.iter().any(|r| r.id == id))
+        })
+        .or_else(|| {
+            let name = sel.strip_prefix("crew:")?;
+            find(&|(cv, _)| cv.crew.name == name)
+        })
+        .unwrap_or(0)
+}
+
+fn bee(m: &crate::model::Model, r: &mellifer_core::Run) -> Bee {
+    let line = [&r.error, &r.result_text]
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+        .next()
+        .unwrap_or("");
+    let key = format!("run:{}", r.id);
+    let work = r.status == RunStatus::Running;
+    Bee {
+        look: work.then(|| m.look(&key, mellifer_ui::Dot::Working)),
+        key,
+        title: r.title.clone(),
+        status: r.status,
+        line: line.to_string(),
+        cost: r.cost_usd,
+    }
+}
+
+fn bee_state(st: RunStatus) -> (&'static str, Tone, u32) {
+    match st {
+        RunStatus::Queued => ("Waiting", Tone::Mute, 0x535353),
+        RunStatus::Running => ("Working", Tone::Mute, 0xC2C2C2),
+        RunStatus::Stopped => ("Stopped", Tone::Amb, 0x888888),
+        RunStatus::Failed => ("Failed", Tone::Red, RED),
+        RunStatus::Succeeded => ("Done", Tone::Sage, GOOD),
+    }
+}
+
+/// Where bee `i` of `n` sits: evenly around the goal, from the upper left.
+fn bee_tip(i: usize, n: usize, w: f32, h: f32) -> (f32, f32) {
+    let ang = -60. + 360. * i as f32 / n.max(1) as f32;
+    // Neighbours at different lengths keep their labels apart.
+    let len = if i.is_multiple_of(2) { 0.4 } else { 0.32 };
+    tip_at(ang, len, w, h)
+}
+
+/// At most `n` characters, with an ellipsis when cut.
+fn short(t: &str, n: usize) -> String {
+    let t = t.lines().next().unwrap_or("");
+    if t.chars().count() <= n {
+        t.to_string()
+    } else {
+        t.chars().take(n - 1).collect::<String>() + "…"
+    }
+}
+
+fn paint_live(
+    bounds: Bounds<Pixels>,
+    bees: &[Bee],
+    hover: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let o = bounds.origin;
+    let (w, h) = (
+        f32::from(bounds.size.width) / zoom(),
+        f32::from(bounds.size.height) / zoom(),
+    );
+    let (cx0, cy0) = (w / 2., h / 2.);
+    let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+    let tips: Vec<(f32, f32)> = (0..bees.len())
+        .map(|i| bee_tip(i, bees.len(), w, h))
+        .collect();
+    paint_hexes(window, o, w, h, |x, y| {
+        let v: f32 = tips
+            .iter()
+            .enumerate()
+            .map(|(i, (tx, ty))| {
+                let k = if hover == Some(i) { 0.22 } else { 0.1 };
+                (1. - line_dist(x, y, *tx, *ty, w, h) / 23.).max(0.) * k
+            })
+            .sum();
+        (0.035 + v).min(0.55)
+    });
+    for (i, (b, (tx, ty))) in bees.iter().zip(&tips).enumerate() {
+        let (tx, ty) = (*tx, *ty);
+        let lit = hover == Some(i);
+        let alpha = if hover.is_some() && !lit { 0.35 } else { 1. };
+        let done = b.status == RunStatus::Succeeded;
+        let color = bee_state(b.status).2;
+        let mut line = PathBuilder::stroke(px(if lit { 3. } else { 1.8 }));
+        if !done && !lit {
+            line = line.dash_array(&[px(3.), px(5.)]);
+        }
+        line.move_to(at(cx0, cy0));
+        line.line_to(at(tx, ty));
+        if let Ok(p) = line.build() {
+            window.paint_path(p, hsl(color, alpha));
+        }
+        match b.look {
+            Some((mood, n)) => {
+                let d = gpui::size(px(16.), px(16.));
+                let spot = Bounds::centered_at(at(tx, ty), d);
+                circle(window, o, tx, ty, 10., c(SEG).into());
+                fx::mark_at(("swarm", &b.key), mood, n, spot, window, cx);
+            }
+            None => circle(window, o, tx, ty, 4.5, hsl(color, alpha)),
+        }
+        let right = tx > w * 0.62;
+        label(
+            window,
+            cx,
+            &short(&b.title, 30),
+            mono(),
+            hsl(if lit { INK } else { 0xC2C2C2 }, alpha),
+            if right {
+                at(tx - 14., ty - 12.)
+            } else {
+                at(tx + 14., ty + 5.)
+            },
+            if right {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            },
+        );
+    }
+    paint_goal(window, o, cx0, cy0, cx);
+    // The agents at work fly between the goal and their task.
+    let out = bees.iter().zip(&tips).filter_map(|(b, (tx, ty))| {
+        let (mood, _) = b.look?;
+        Some((fx::key(&b.key), (tx / w, ty / h), mood))
+    });
+    fx::trips_at("swarm", out.collect(), bounds, window, cx);
+}
+
+fn bee_row(ix: usize, b: &Bee, lit: bool, cx: &mut Context<MainView>) -> AnyElement {
+    let (state, tone, _) = bee_state(b.status);
+    let key = b.key.clone();
     div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(top("Swarm", None, div()))
-        .child(empty(
-            "No swarm running",
-            "Swarms send several scouts at one goal and keep the best lead. Not in this build yet.",
+        .id(("swarm-bee", ix))
+        .flex_none()
+        .rounded(rd(12.))
+        .py(px(12.))
+        .px(px(14.))
+        .bg(c(RAI))
+        .border_1()
+        .border_color(c(if lit { BORDER_STRONG } else { LINE }))
+        .cursor_pointer()
+        .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+            let h = &mut this.pages.swarm.hover;
+            if *on {
+                *h = Some(ix);
+            } else if *h == Some(ix) {
+                *h = None;
+            }
+            cx.notify();
+        }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            open_session(this, key.clone(), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    text(b.title.clone(), 14.5, INK)
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .min_w_0()
+                        .line_height(ts(21.)),
+                )
+                .child(pill_tone(state, tone).flex_none()),
+        )
+        .when(!b.line.is_empty(), |d| {
+            d.child(
+                text(short(&b.line, 160), 13.5, INK2)
+                    .mt(px(6.))
+                    .line_height(ts(20.)),
+            )
+        })
+        .child(mono_text(super::usd(b.cost), 12.5, MUTE).mt(px(6.)))
+        .into_any_element()
+}
+
+fn live(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let page = || div().flex_1().min_h_0().flex().flex_col();
+    let Some(st) = v.model.live.as_deref() else {
+        return page()
+            .child(top("Swarm", None, div()))
+            .child(waiting(v, cx))
+            .into_any_element();
+    };
+    let all = swarms(st);
+    if all.is_empty() {
+        let e = if v.no_crews() {
+            empty(
+                "No crews yet",
+                "A crew is a repository and the agents that work in it. Set one up, give it a goal, and its agents fan out here.",
+            )
+            .child(v.first_crew_button(cx).mt(px(8.)))
+        } else {
+            empty(
+                "No agents out",
+                "Give a crew a goal. Its lead splits the goal into tasks, and every agent working on one gets a line here.",
+            )
+            .child(new_goal_button("swarm-goal", BtnKind::Primary, cx).mt(px(8.)))
+        };
+        return page()
+            .child(top("Swarm", None, div()))
+            .child(e)
+            .into_any_element();
+    }
+    let on = shown(
+        &all,
+        v.model.selected.as_deref(),
+        v.pages.swarm.goal.as_ref(),
+    );
+    let (cv, gv) = all[on];
+    let g = &gv.goal;
+    let runs = latest_runs(&gv.runs);
+    let bees: Vec<Bee> = runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Worker)
+        .map(|r| bee(&v.model, r))
+        .collect();
+    let lead = runs
+        .iter()
+        .rfind(|r| r.kind == RunKind::Lead)
+        .map(|r| bee(&v.model, r));
+    let working = bees
+        .iter()
+        .filter(|b| b.status == RunStatus::Running)
+        .count();
+    let hover = v.pages.swarm.hover.filter(|i| *i < bees.len());
+
+    let picker = (all.len() > 1).then(|| {
+        let ids: Vec<i64> = all.iter().map(|(_, g)| g.goal.id).collect();
+        let names = all
+            .iter()
+            .map(|(cv, g)| {
+                SharedString::from(format!(
+                    "#{} {} · {}",
+                    g.goal.id,
+                    short(&g.goal.text, 26),
+                    short(&cv.crew.name, 14)
+                ))
+            })
+            .collect();
+        dropdown_owned(
+            "swarm-pick",
+            names,
+            on,
+            (340., 36.),
+            v,
+            cx,
+            std::rc::Rc::new(move |this: &mut MainView, i| {
+                let at = this.model.selected.clone();
+                this.pages.swarm.goal = ids.get(i).map(|id| (*id, at));
+                this.pages.swarm.hover = None;
+            }),
+        )
+    });
+    let sub = format!(
+        "{} · {} agent{} · {working} working",
+        cv.crew.name,
+        bees.len(),
+        if bees.len() == 1 { "" } else { "s" },
+    );
+
+    let drawn = bees.clone();
+    let comb = div().flex_1().min_w_0().p(px(16.)).flex().child(
+        div()
+            .flex_1()
+            .relative()
+            .bg(c(SEG))
+            .rounded(rd(14.))
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, w, cx| paint_live(b, &drawn, hover, w, cx),
+                )
+                .size_full(),
+            )
+            .child(
+                text(
+                    if bees.is_empty() {
+                        "The lead is planning. When it has split the goal into tasks, each one gets a line here."
+                    } else {
+                        "Each line is one agent on one task, in its own worktree. Solid lines are done."
+                    },
+                    13.5,
+                    MUTE,
+                )
+                .absolute()
+                .left(px(18.))
+                .right(px(18.))
+                .bottom(px(14.)),
+            ),
+    );
+
+    let mut aside = super::ctx("swarm-bees", 400.).gap(px(14.));
+    if let Some(l) = lead {
+        let (state, tone, _) = bee_state(l.status);
+        let key = l.key.clone();
+        let plan = g
+            .plan_summary
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(l.line);
+        aside = aside.child(
+            div()
+                .id("swarm-plan")
+                .flex_none()
+                .rounded(rd(14.))
+                .py(px(16.))
+                .px(px(18.))
+                .border_1()
+                .border_color(c(LINE))
+                .bg(c(RAI))
+                .cursor_pointer()
+                .hover(|s| s.border_color(c(BORDER_STRONG)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    open_session(this, key.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            text("The lead's plan", 15., INK)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_1(),
+                        )
+                        .child(pill_tone(state, tone).flex_none()),
+                )
+                .when(!plan.is_empty(), |d| {
+                    d.child(text(plan, 13.5, INK2).mt(px(8.)).line_height(ts(20.)))
+                }),
+        );
+    }
+    aside = aside
+        .child(
+            div()
+                .flex()
+                .child(lab("Agents"))
+                .child(div().flex_1())
+                .child(mono_text(
+                    format!(
+                        "{} of {}",
+                        super::usd(g.spent_usd),
+                        super::usd(g.budget_usd)
+                    ),
+                    13.,
+                    MUTE,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(
+                    bees.iter()
+                        .enumerate()
+                        .map(|(i, b)| bee_row(i, b, hover == Some(i), cx)),
+                )
+                .when(bees.is_empty(), |d| d.child(text("None yet", 13.5, DIM))),
+        );
+    page()
+        .child(top(
+            short(&g.text, 60),
+            Some(sub.into()),
+            div().children(picker),
         ))
+        .child(super::sbody().child(comb).child(aside))
         .into_any_element()
 }
 
@@ -800,6 +1250,65 @@ pub fn crumb(v: &MainView) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_goals_follow_the_pick_then_the_sidebar() {
+        let goal = |id: i64, status: &str| {
+            serde_json::json!({
+                "goal": {"id": id, "crew_id": 1, "text": "g", "done_when": null,
+                    "budget_usd": 5.0, "spent_usd": 0.0, "status": status,
+                    "plan_summary": null, "branch": null, "pr_url": null, "note": null,
+                    "created_at": 0, "updated_at": 0},
+                "runs": [{"id": id * 10, "crew_id": 1, "goal_id": id, "kind": "worker",
+                    "agent": "claude", "title": "t", "prompt": "", "status": "running",
+                    "session_id": null, "worktree": null, "branch": null, "cost_usd": 0.0,
+                    "result_text": null, "denials": null, "error": null, "attempt": 1,
+                    "created_at": 0, "started_at": null, "finished_at": null}],
+            })
+        };
+        let crew = |id: i64, name: &str, goals: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "crew": {"id": id, "name": name, "repo": "/r", "test_cmd": null,
+                    "checkin_minutes": 240, "max_parallel": 2, "default_budget_usd": 5.0,
+                    "model": null, "created_at": 0},
+                "goals": goals,
+            })
+        };
+        let st: StatusResult = serde_json::from_value(serde_json::json!({
+            "version": "0", "pid": 1, "hostname": "h", "running": 0, "queued": 0,
+            "needs_you": 0, "today_usd": 0.0, "keeping_awake": false,
+            "crews": [
+                crew(1, "api", vec![goal(3, "done"), goal(1, "running")]),
+                crew(2, "web", vec![goal(2, "running")]),
+            ],
+        }))
+        .unwrap();
+        let all = swarms(&st);
+        let id = |i: usize| all[i].1.goal.id;
+        // Open goals first, newest first.
+        assert_eq!((0..3).map(id).collect::<Vec<_>>(), [2, 1, 3]);
+        assert_eq!(id(shown(&all, None, None)), 2);
+        assert_eq!(id(shown(&all, Some("crew:api"), None)), 1);
+        assert_eq!(id(shown(&all, Some("run:30"), None)), 3);
+        let pick = (1, Some("run:30".to_string()));
+        assert_eq!(id(shown(&all, Some("run:30"), Some(&pick))), 1);
+        assert_eq!(id(shown(&all, Some("crew:web"), Some(&pick))), 2);
+    }
+
+    #[test]
+    fn live_agents_sit_apart_inside_the_comb() {
+        let (w, h) = (600., 500.);
+        let t: Vec<_> = (0..6).map(|i| bee_tip(i, 6, w, h)).collect();
+        for (i, a) in t.iter().enumerate() {
+            assert!(a.0 > 0. && a.0 < w && a.1 > 0. && a.1 < h);
+            assert!(line_dist(a.0, a.1, a.0, a.1, w, h) < 0.01);
+            for b in &t[i + 1..] {
+                assert!((a.0 - b.0).hypot(a.1 - b.1) > 60.);
+            }
+        }
+        assert_eq!(short("abcdef", 4), "abc…");
+        assert_eq!(short("ab\ncd", 4), "ab");
+    }
 
     #[test]
     fn tips_match_the_prototype() {

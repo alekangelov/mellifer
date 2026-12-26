@@ -19,21 +19,30 @@ use gpui::{
     AnchoredPositionMode, AnyElement, AppContext, BoxShadow, ClickEvent, Context, Div, Entity,
     FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred,
-    div, hsla, point, prelude::FluentBuilder, px,
+    div, point, prelude::FluentBuilder,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use mellifer_ui::{SANS, c, color::*, icon, text};
+use mellifer_ui::{c, color::*, icon, px, rd, sans, text, ts};
 
+use crate::context::RightClick;
 use crate::view::MainView;
 
 pub mod access;
+pub mod animations;
 pub mod audit;
 pub mod boxes;
+pub mod connect;
+pub mod crews;
 pub mod goal;
+pub mod phone;
 pub mod project;
+pub mod prompts;
 pub mod review;
+pub mod schedules;
+pub mod search;
 pub mod settings;
 pub mod ship;
+pub mod shortcuts;
 pub mod swarm;
 pub mod tasks;
 pub mod team;
@@ -56,6 +65,11 @@ pub enum Page {
     Access,
     Audit,
     Settings,
+    Search,
+    Prompts,
+    Schedules,
+    /// Every effect side by side, in the demo.
+    Animations,
 }
 
 impl Page {
@@ -68,8 +82,10 @@ impl Page {
     }
 
     /// Rail icons, top to bottom, and the page each one opens.
-    pub const RAIL: [(&'static str, Page); 9] = [
+    pub const RAIL: [(&'static str, Page); 11] = [
         ("sessions", Page::Session),
+        ("search", Page::Search),
+        ("clock", Page::Schedules),
         ("inbox", Page::Tasks),
         ("review", Page::Review),
         ("ship", Page::Ship),
@@ -88,24 +104,12 @@ impl Page {
         ("Swarm", Page::Swarm),
     ];
 
-    /// The `G <key>` shortcut target.
-    pub fn from_go_key(k: &str) -> Option<Page> {
-        Some(match k {
-            "c" => Page::Session,
-            "p" => Page::Project,
-            "o" => Page::Goal,
-            "w" => Page::Swarm,
-            "i" => Page::Tasks,
-            "r" => Page::Review,
-            "s" => Page::Ship,
-            "b" => Page::Boxes,
-            "t" => Page::Team,
-            "u" => Page::Usage,
-            "a" => Page::Access,
-            "l" => Page::Audit,
-            "," => Page::Settings,
-            _ => return None,
-        })
+    /// Shows only what crews do. Without one, these all open [`crews`].
+    pub fn needs_crew(self) -> bool {
+        matches!(
+            self,
+            Page::Tasks | Page::Review | Page::Ship | Page::Team | Page::Access | Page::Audit
+        )
     }
 
     /// A page by its lower-case name ("review", "usage", …).
@@ -124,6 +128,10 @@ impl Page {
             Page::Access,
             Page::Audit,
             Page::Settings,
+            Page::Search,
+            Page::Prompts,
+            Page::Schedules,
+            Page::Animations,
         ];
         all.into_iter()
             .find(|p| format!("{p:?}").eq_ignore_ascii_case(n))
@@ -133,6 +141,7 @@ impl Page {
 /// Per-page UI state, one field per page module.
 #[derive(Default)]
 pub struct States {
+    pub animations: animations::State,
     pub project: project::State,
     pub goal: goal::State,
     pub swarm: swarm::State,
@@ -145,8 +154,12 @@ pub struct States {
     pub access: access::State,
     pub audit: audit::State,
     pub settings: settings::State,
+    pub lib: crate::library::State,
+    pub phone: phone::State,
     /// The dropdown whose menu is open, by its element id.
     pub menu: Option<SharedString>,
+    /// The right-click menu, while `menu` says it is open.
+    pub context: Option<crate::context::Menu>,
 }
 
 /// The pages' text boxes. `InputState` needs a window, so these are made in
@@ -154,6 +167,10 @@ pub struct States {
 pub struct Inputs {
     /// Settings › General › Workspace name (demo).
     pub name: Entity<InputState>,
+    /// Settings › General › Accent.
+    pub accent: Entity<InputState>,
+    /// Settings › Looks: the theme being made.
+    pub theme: settings::ThemeInputs,
     /// Settings nav search; filters the sections.
     pub search: Entity<InputState>,
     /// Team › People invite box (demo).
@@ -162,8 +179,13 @@ pub struct Inputs {
     pub crew: [Entity<InputState>; 3],
     /// Boxes (live): connect, forward and rent forms.
     pub bx: boxes::Inputs,
+    pub lib: crate::library_sheets::Inputs,
     /// The New goal, New crew, New bot and Draft a pull request sheets.
     pub form: crate::forms::Inputs,
+    /// Settings › Agents & models (live): the open crew's model and test
+    /// command.
+    pub crew_model: Entity<InputState>,
+    pub crew_test: Entity<InputState>,
     /// The page text box that has keyboard focus, for its focus border.
     pub focused: Option<gpui::EntityId>,
 }
@@ -173,10 +195,39 @@ impl Inputs {
         let name = if demo { "Acme Labs" } else { "Mellifer" };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let accent = cx.new(|cx| {
+            let now = crate::prefs::ACCENT.text();
+            InputState::new(window, cx)
+                .placeholder("#RRGGBB")
+                .default_value(now)
+        });
+        cx.subscribe_in(&accent, window, |this, state, ev: &InputEvent, _, cx| {
+            let done = matches!(ev, InputEvent::PressEnter { .. });
+            if done || matches!(ev, InputEvent::Change) {
+                let t = state.read(cx).value().to_string();
+                settings::accent_typed(this, &t, done, cx);
+            }
+        })
+        .detach();
         let invite = cx.new(|cx| InputState::new(window, cx).placeholder("name@acme.dev"));
         let crew = ["Platform", "Web", "ML"].map(|t| {
             cx.new(|cx| InputState::new(window, cx).placeholder(format!("Message the {t} crew")))
         });
+        let crew_model =
+            cx.new(|cx| InputState::new(window, cx).placeholder("The agent's default"));
+        let crew_test = cx.new(|cx| InputState::new(window, cx).placeholder("npm test"));
+        for i in [&crew_model, &crew_test] {
+            cx.subscribe_in(i, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    settings::save_crew_text(this, cx);
+                }
+            })
+            .detach();
+        }
+        if !demo {
+            // Saved settings apply once the view exists.
+            cx.defer_in(window, settings::load);
+        }
         cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
                 cx.notify();
@@ -230,13 +281,18 @@ impl Inputs {
             .detach();
         }
         let bx = boxes::Inputs::new(window, cx);
+        let lib = crate::library_sheets::Inputs::new(window, cx);
         let form = crate::forms::Inputs::new(window, cx);
+        let theme = settings::ThemeInputs::new(window, cx);
         // The focus border (`.fi:focus`).
-        for i in [&name, &search, &invite]
+        for i in [&name, &search, &invite, &crew_model, &crew_test]
             .into_iter()
             .chain(crew.iter())
             .chain(bx.all())
+            .chain(lib.all())
             .chain(form.all())
+            .chain(theme.all())
+            .chain([&accent])
         {
             cx.subscribe_in(i, window, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Focus => {
@@ -256,10 +312,15 @@ impl Inputs {
         Inputs {
             name,
             search,
+            accent,
+            theme,
             invite,
             crew,
             bx,
+            lib,
             form,
+            crew_model,
+            crew_test,
             focused: None,
         }
     }
@@ -273,6 +334,10 @@ pub fn invite_from(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) {
+    // There are no accounts to invite to outside the demo.
+    if !v.model.demo {
+        return;
+    }
     let addr = state.read(cx).value().trim().to_string();
     if !addr.contains('@') || addr.starts_with('@') || addr.ends_with('@') {
         state.update(cx, |s, cx| s.focus(window, cx));
@@ -286,6 +351,9 @@ pub fn invite_from(
 
 /// Draw `page` (anything but Session) into the main card.
 pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    if page.needs_crew() && v.no_crews() {
+        return crews::render(v, cx);
+    }
     match page {
         Page::Session => div().into_any_element(),
         Page::Project => project::render(v, cx),
@@ -300,6 +368,10 @@ pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElemen
         Page::Access => access::render(v, cx),
         Page::Audit => audit::render(v, cx),
         Page::Settings => settings::render(v, cx),
+        Page::Search => search::render(v, cx),
+        Page::Prompts => prompts::render(v, cx),
+        Page::Schedules => schedules::render(v, cx),
+        Page::Animations => animations::render(v, cx),
     }
 }
 
@@ -309,12 +381,18 @@ pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElemen
 /// nothing on it moves. `MainView` runs one timer while this is Some, so a
 /// page that is hidden (or has "Reduce motion" on) costs nothing.
 pub fn frame_interval(v: &MainView) -> Option<Duration> {
-    if !v.model.demo || v.overlay_open() {
+    if v.overlay_open() {
         return None;
+    }
+    if !v.model.demo {
+        return (v.page == Page::Boxes)
+            .then(|| boxes::frame_interval(v))
+            .flatten();
     }
     let rm = v.pages.settings.reduce_motion();
     match v.page {
         Page::Swarm => swarm::frame_interval(&v.pages.swarm, rm),
+        Page::Animations => animations::frame_interval(),
         Page::Review => review::frame_interval(&v.pages.review),
         Page::Access => access::frame_interval(&v.pages.access, rm),
         Page::Team => team::frame_interval(&v.pages.team, rm),
@@ -324,9 +402,13 @@ pub fn frame_interval(v: &MainView) -> Option<Duration> {
 
 /// Advance the visible page's animation by `dt` seconds.
 pub fn tick(v: &mut MainView, dt: f32) {
+    if !v.model.demo {
+        return boxes::look(v);
+    }
     let rm = v.pages.settings.reduce_motion();
     match v.page {
         Page::Swarm => swarm::tick(&mut v.pages.swarm, dt),
+        Page::Animations => animations::tick(&mut v.pages.animations, dt),
         Page::Review => {
             review::tick(&mut v.pages.review, dt);
             review::flush(v);
@@ -355,6 +437,39 @@ pub fn ease_out(k: f32) -> f32 {
     1. - (1. - k.clamp(0., 1.)).powi(3)
 }
 
+/// How much of something is done: a ring lit clockwise from the top.
+pub fn progress(size: f32, frac: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window: &mut Window, _| {
+            let mid = bounds.center();
+            let r = size / 2. - 1.;
+            let at = |deg: f32| {
+                let t = (deg - 90.).to_radians();
+                mid + point(px(r * t.cos()), px(r * t.sin()))
+            };
+            let mut arc = |end: f32, color: u32| {
+                let mut p = PathBuilder::stroke(px(2.));
+                p.move_to(at(0.));
+                // In two pieces past half a turn: one arc takes the short way.
+                if end > 180. {
+                    p.arc_to(point(px(r), px(r)), px(0.), false, true, at(180.));
+                }
+                p.arc_to(point(px(r), px(r)), px(0.), false, true, at(end));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, c(color));
+                }
+            };
+            arc(360., LINE2);
+            if frac > 0. {
+                arc(frac.min(1.) * 360., SAGE);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+}
+
 /// `.spin`: a dim ring with a sage quarter, turned `frac` of a full turn.
 pub fn spin(size: f32, frac: f32) -> impl IntoElement {
     canvas(
@@ -372,7 +487,7 @@ pub fn spin(size: f32, frac: f32) -> impl IntoElement {
             ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(180.));
             ring.arc_to(point(px(r), px(r)), px(0.), false, true, at(360.));
             if let Ok(path) = ring.build() {
-                window.paint_path(path, c(0x2E3B31));
+                window.paint_path(path, c(SAGE_RING));
             }
             let rot = frac * 360.;
             let mut arc = PathBuilder::stroke(px(2.));
@@ -393,10 +508,17 @@ pub fn spin(size: f32, frac: f32) -> impl IntoElement {
 /// lightens while it has focus (`.fi:focus`).
 pub fn text_box(v: &MainView, state: &Entity<InputState>) -> Div {
     let focused = v.inputs.focused == Some(state.entity_id());
+    let inner = state.clone();
     div()
+        // The whole box takes the click, not only the line of text in it.
+        .cursor_text()
+        .own_menu()
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            inner.update(cx, |s, cx| s.focus(window, cx));
+        })
         .h(px(36.))
         .px(px(12.))
-        .rounded(px(9.))
+        .rounded(rd(9.))
         .border_1()
         .border_color(c(if focused { BORDER_HOLD } else { LINE2 }))
         .bg(c(SEG))
@@ -407,8 +529,8 @@ pub fn text_box(v: &MainView, state: &Entity<InputState>) -> Div {
                 .appearance(false)
                 .p_0()
                 .h(px(21.))
-                .text_size(px(14.))
-                .font_family(SANS),
+                .text_size(ts(13.))
+                .font_family(sans()),
         )
 }
 
@@ -508,13 +630,15 @@ pub fn dropdown_owned(
             .id("menu-list")
             .mt(px(h + 4.))
             .w(px(w))
+            .max_h(px(380.))
+            .overflow_y_scroll()
             .p(px(4.))
-            .rounded(px(9.))
+            .rounded(rd(9.))
             .border_1()
             .border_color(c(LINE2))
             .bg(c(RAI))
             .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.45),
+                color: mellifer_ui::shade(0.45),
                 offset: point(px(0.), px(12.)),
                 blur_radius: px(32.),
                 spread_radius: px(0.),
@@ -530,16 +654,18 @@ pub fn dropdown_owned(
                 div()
                     .id(("menu-opt", ix))
                     .h(px(32.))
+                    .flex_none()
                     .px(px(10.))
-                    .rounded(px(6.))
+                    .rounded(rd(6.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .when(sel, |d| d.bg(c(HI)))
-                    .when(!sel, |d| d.hover(|s| s.bg(c(HOVER))))
+                    .when(sel, |d| d.bg(mellifer_ui::selected()))
+                    .when(!sel, |d| d.hover(|s| s.bg(mellifer_ui::hover())))
                     .child(text(label, 14., INK).whitespace_nowrap())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         pick(this, ix);
+                        settings::settle(this, cx);
                         this.pages.menu = None;
                         cx.stop_propagation();
                         cx.notify();
@@ -591,31 +717,43 @@ pub fn drag_space() -> Div {
     )
 }
 
-/// `.top`: 64px header with an `h1`, a muted subtitle and right-hand
-/// controls. The space between them drags the window.
+/// The empty header of a page: 48px high.
+pub fn top_row() -> Div {
+    div()
+        .h(px(48.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .px(px(24.))
+}
+
+/// `.top`: a page's header with its title, a dim subtitle and right-hand
+/// controls (small buttons). The space between them drags the window.
 pub fn top(
     title: impl Into<SharedString>,
     sub: Option<SharedString>,
     right: impl IntoElement,
 ) -> Div {
-    div()
-        .h(px(64.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .px(px(24.))
-        .border_b_1()
-        .border_color(c(LINE))
-        .child(h1(title))
-        .when_some(sub, |d, s| d.child(text(s, 14., MUTE).whitespace_nowrap()))
+    top_row()
+        .child(h1(title).min_w_0().overflow_hidden().text_ellipsis())
+        .when_some(sub, |d, s| {
+            d.child(text(s, 13., DIM).flex_none().whitespace_nowrap())
+        })
         .child(drag_space())
-        .child(div().flex().items_center().gap(px(8.)).child(right))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .child(right),
+        )
 }
 
-/// `.top h1`: 20px semibold.
+/// A page's title: 15px semibold.
 pub fn h1(t: impl Into<SharedString>) -> Div {
-    text(t, 20., INK)
+    text(t, 15., INK)
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
 }
@@ -625,7 +763,8 @@ pub fn lab(t: impl Into<SharedString>) -> Div {
     text(t, 13., MUTE).font_weight(FontWeight::MEDIUM)
 }
 
-/// `.rank`: the scrolling page body (padding 26/30/40, gap 18).
+/// `.rank`: the scrolling page body (padding 26/24/40, gap 18). Its sides are
+/// those of [`top_row`], so a page has one left edge.
 pub fn rank(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -634,11 +773,31 @@ pub fn rank(id: &'static str) -> Stateful<Div> {
         .min_h_0()
         .overflow_y_scroll()
         .pt(px(26.))
-        .px(px(30.))
+        .px(px(24.))
         .pb(px(40.))
         .flex()
         .flex_col()
         .gap(px(18.))
+}
+
+/// Digits of one width, so columns of numbers line up.
+pub fn tnum() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// The hover fill of a table row that is `.relative()` and `.group("tr")`. The
+/// text starts at the page's left edge, so the fill goes 8px past it.
+pub fn row_fill() -> Stateful<Div> {
+    div()
+        .id("fill")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(-8.))
+        .right(px(-8.))
+        .rounded(rd(6.))
+        .group_hover("tr", |s| s.bg(mellifer_ui::hover()))
+        .group_active("tr", |s| s.bg(mellifer_ui::pressed()))
 }
 
 /// `.sbody`: a row filling the rest of the card.
@@ -663,14 +822,29 @@ pub fn ctx(id: &'static str, width: f32) -> Stateful<Div> {
         .gap(px(22.))
 }
 
-/// `.kpi`: raised tile with a label, a big number and an optional line.
-pub fn kpi(k: impl Into<SharedString>, v: impl Into<SharedString>, s: Option<SharedString>) -> Div {
+/// A tile of [`kpis`]: a label, a big number and an optional line.
+pub struct Kpi {
+    k: SharedString,
+    v: SharedString,
+    s: Option<SharedString>,
+}
+
+pub fn kpi(k: impl Into<SharedString>, v: impl Into<SharedString>, s: Option<SharedString>) -> Kpi {
+    Kpi {
+        k: k.into(),
+        v: v.into(),
+        s,
+    }
+}
+
+/// `.kpi`: the raised tile.
+fn kpi_tile(Kpi { k, v, s }: Kpi) -> Div {
     div()
         .flex_1()
         .flex_basis(px(0.))
         .min_w_0()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(gpui::transparent_black())
         .py(px(16.))
@@ -686,9 +860,22 @@ pub fn kpi(k: impl Into<SharedString>, v: impl Into<SharedString>, s: Option<Sha
         .when_some(s, |d, s| d.child(text(s, 13., MUTE).mt(px(2.))))
 }
 
-/// `.kpis`: a row of equal tiles, gap 12.
-pub fn kpis(tiles: Vec<Div>) -> Div {
-    div().flex().gap(px(12.)).children(tiles)
+/// `.kpis`: a row of equal tiles, gap 12. Nothing at all while every number
+/// is zero.
+pub fn kpis(tiles: Vec<Kpi>) -> Option<Div> {
+    any_value(tiles.iter().map(|t| t.v.as_ref())).then(|| {
+        div()
+            .flex()
+            .gap(px(12.))
+            .children(tiles.into_iter().map(kpi_tile))
+    })
+}
+
+/// Whether any of these printed numbers ("3", "$0.00", "—") isn't zero.
+pub fn any_value<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    values
+        .into_iter()
+        .any(|v| v.contains(|c| matches!(c, '1'..='9')))
 }
 
 /// `.seg` with plain labels; `on` is highlighted. Clicking item `i` calls
@@ -706,7 +893,7 @@ pub fn seg(
         .items_center()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(9.))
+        .rounded(rd(9.))
         .bg(c(SEG))
         .border_1()
         .border_color(c(LINE2));
@@ -717,11 +904,11 @@ pub fn seg(
                 .id((id, ix))
                 .h(px(h))
                 .px(px(12.))
-                .rounded(px(6.))
+                .rounded(rd(6.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .when(is_on, |d| d.bg(c(HI)))
+                .when(is_on, |d| d.bg(mellifer_ui::selected()))
                 .child(
                     text(*label, 14., if is_on { INK } else { MUTE })
                         .font_weight(FontWeight::MEDIUM),
@@ -751,7 +938,7 @@ pub fn toggle(on: bool) -> Div {
             div()
                 .size(px(16.))
                 .rounded_full()
-                .bg(c(if on { 0x121211 } else { DIM })),
+                .bg(c(if on { 0x000000 } else { DIM })),
         )
 }
 
@@ -762,7 +949,7 @@ pub fn select_box(value: impl Into<SharedString>, w: f32) -> Div {
         .h(px(36.))
         .flex_none()
         .px(px(12.))
-        .rounded(px(8.))
+        .rounded(rd(8.))
         .border_1()
         .border_color(c(LINE2))
         .bg(c(SEG))
@@ -772,28 +959,52 @@ pub fn select_box(value: impl Into<SharedString>, w: f32) -> Div {
         .child(icon("chevron-down", 12., INK2))
 }
 
-/// A centred message for a page with nothing to show yet.
+/// An explaining paragraph: 14px on 22px lines.
+pub fn para(t: impl Into<SharedString>, color: u32) -> Div {
+    text(t, 14., color).text_size(ts(14.)).line_height(ts(22.))
+}
+
+/// A message for a page with nothing to show yet, a bit above the middle.
 pub fn empty(title: impl Into<SharedString>, body: impl Into<SharedString>) -> Div {
     div()
         .flex_1()
         .flex()
         .flex_col()
         .items_center()
-        .justify_center()
         .gap(px(8.))
-        .child(text(title, 17., INK).font_weight(FontWeight::SEMIBOLD))
+        // 38% of the free height above it, the rest below.
+        .child(div().flex_grow(0.38))
         .child(
-            text(body, 14., MUTE)
-                .max_w(px(460.))
-                .text_center()
-                .line_height(px(22.)),
+            text(title, 20., INK)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center(),
         )
+        .child(para(body, MUTE).max_w(px(340.)).text_center())
 }
 
-/// `$1.23`
-pub fn usd(v: f64) -> String {
-    format!("${v:.2}")
+/// [`empty`] with a button under it that does what it says.
+pub(crate) fn empty_with(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    action: impl IntoElement,
+) -> Div {
+    empty(title, body).child(div().mt(px(10.)).child(action))
 }
+
+/// "Try again" for a page that can't reach the daemon: connect again now, and
+/// start the daemon if it isn't running.
+pub(crate) fn retry_button(cx: &mut Context<MainView>) -> Stateful<Div> {
+    mellifer_ui::button(mellifer_ui::BtnKind::Default)
+        .id("page-retry")
+        .cursor_pointer()
+        .child("Try again")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.backend.send(crate::live::Command::Connect);
+            cx.notify();
+        }))
+}
+
+pub use mellifer_core::usd;
 
 /// Local "HH:MM" for a unix timestamp.
 pub fn hhmm(ts: i64) -> String {
@@ -827,6 +1038,34 @@ pub fn open_web_url(u: &str, cx: &mut gpui::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiles_of_zeros_are_left_out() {
+        assert!(!any_value(["0", "$0.00", "0%", "—"]));
+        assert!(any_value(["0", "$0.01"]));
+        assert!(any_value(["10"]));
+        assert!(kpis(vec![kpi("Runs", "0", None), kpi("Spent", usd(-0.0), None)]).is_none());
+    }
+
+    #[test]
+    fn crew_pages_share_one_page_without_crews() {
+        let on_rail: Vec<Page> = Page::RAIL
+            .iter()
+            .map(|(_, p)| *p)
+            .filter(|p| !p.needs_crew())
+            .collect();
+        assert_eq!(
+            on_rail,
+            [
+                Page::Session,
+                Page::Search,
+                Page::Schedules,
+                Page::Boxes,
+                Page::Usage
+            ]
+        );
+        assert!(!Page::Settings.needs_crew());
+    }
 
     #[test]
     fn only_plain_https_links_open() {

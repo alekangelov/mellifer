@@ -1,13 +1,45 @@
-//! Keep the Mac awake while runs are live: hold `caffeinate -s -w <daemon pid>`.
-//! `-s` is honoured only on AC power; `-w` ends it if the daemon dies.
+//! Keep the computer awake while runs are live, on AC power only.
+//!
+//! macOS: hold `caffeinate -s -w <daemon pid>`. `-s` is honoured only on AC
+//! power; `-w` ends it if the daemon dies. Windows: a power request that ends
+//! with the daemon.
 
+#[cfg(windows)]
+#[derive(Default)]
+pub struct KeepAwake {
+    held: Option<mellifer_sys::KeepAwake>,
+}
+
+#[cfg(windows)]
+impl KeepAwake {
+    pub fn is_held(&mut self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Hold or release to match `want`.
+    pub fn set(&mut self, want: bool) {
+        if !want {
+            self.release();
+        } else if self.held.is_none() {
+            self.held = mellifer_sys::KeepAwake::hold();
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+}
+
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 
+#[cfg(not(windows))]
 #[derive(Default)]
 pub struct KeepAwake {
     child: Option<Child>,
 }
 
+#[cfg(not(windows))]
 impl KeepAwake {
     pub fn is_held(&mut self) -> bool {
         match &mut self.child {
@@ -39,22 +71,20 @@ impl KeepAwake {
 
     pub fn release(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(c.id() as i32),
-                nix::sys::signal::Signal::SIGINT,
-            );
+            let _ = mellifer_sys::interrupt(c.id());
             let _ = c.wait();
         }
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for KeepAwake {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
 

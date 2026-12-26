@@ -2,25 +2,30 @@
 //! running daemon through `mellifer-protocol`. A background thread owns the
 //! socket so the UI thread never blocks on it.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Command as Proc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mellifer_core::{RunKind, RunStatus, usd};
+use mellifer_core::ports::is_web;
+use mellifer_core::{Agent, RunKind, RunStatus, SessionKind, SessionState, usd};
 use mellifer_protocol::{
-    BoxHealth, CheckIn, Client, CrewView, EventView, RunEventsParams, StatusInfo, StatusResult,
-    method,
+    CheckIn, Client, CrewInfo, CrewView, EventView, ForwardView, Now, ProjectView, SessionFeed,
+    StatusInfo, StatusResult, USER_MESSAGE, method,
 };
 use mellifer_ui::Dot;
 use serde_json::{Value, json};
 
+use crate::box_files::Follow;
 use crate::model::{
-    BoxRow, FeedItem, FileKind, FileRow, Fleet, FleetBox, Model, ProjectRow, RemoteShell, Reply,
-    SessionRow, SessionView, StatusBar, Tone, Turn, turns_from_feed,
+    BoxRow, FeedItem, FileRow, FilesSrc, Fleet, FleetBox, HOST_KEY, Model, ProjectRow, RemoteShell,
+    Reply, SessionRow, SessionView, StatusBar, Tone, ToolState, Tree, Turn, tree_rows,
+    turns_from_feed,
 };
+use crate::projects::{project_key, session_id, session_key};
 
 /// Box methods a newer daemon has (`box.prices`, `box.rent`, `box.release`).
 /// Named here so this app builds against a protocol crate without them.
@@ -32,6 +37,8 @@ pub mod box_method {
 
 pub enum Command {
     Select(String),
+    /// Demo: add a message to the conversation. Live, the message box sends
+    /// `chat.send` as an [`Command::Rpc`] so it can show the answer.
     Chat(String),
     /// Call `method` on the daemon; the answer lands in `Model::replies`
     /// under `tag`, and the status is refreshed after it.
@@ -42,26 +49,130 @@ pub enum Command {
     },
     /// Refresh the status now.
     Refresh,
+    /// Try the daemon again, starting it if it isn't running.
+    Connect,
 }
+
+/// Answers to the window's commands, by tag. The panes share them: one can be
+/// closed while its command runs.
+type Replies = Arc<Mutex<BTreeMap<String, Reply>>>;
 
 #[derive(Default)]
 struct Shared {
     model: Model,
     dirty: bool,
-    replies: BTreeMap<String, Reply>,
+    bell: Bell,
+    /// What the service said last, for all panes.
+    asked: Arc<Mutex<Asked>>,
+    replies: Replies,
+    /// Errors the window hasn't shown yet.
+    notices: Vec<String>,
+    ports: Arc<Mutex<PortNews>>,
+}
+
+/// Which ports of boxes the user has heard of. The panes share it, so each is
+/// told once: per port and process, not when the connection comes back.
+#[derive(Default)]
+struct PortNews {
+    /// Box, port and process. `None` until the first status: what is open
+    /// then is no news.
+    told: Option<HashSet<(String, u16, Option<u32>)>>,
+    fresh: Vec<ForwardView>,
+}
+
+impl PortNews {
+    fn see<'a>(&mut self, all: impl Iterator<Item = &'a ForwardView>) {
+        let first = self.told.is_none();
+        let told = self.told.get_or_insert_default();
+        for f in all {
+            let key = |pid| (f.box_name.clone(), f.remote_port, pid);
+            let new = !told.contains(&key(None)) && told.insert(key(f.pid));
+            // One the user asked for is no news either.
+            if new && !first && f.auto && is_web(f.remote_port, f.command.as_deref()) {
+                self.fresh.push(f.clone());
+            }
+        }
+    }
+}
+
+/// What the toast says when a port opens.
+pub fn port_news(f: &ForwardView) -> String {
+    let at = f.short_address();
+    match (&f.project, &f.command) {
+        (Some(p), Some(c)) => format!("{p} is up: {c} on {at}"),
+        (Some(one), None) | (None, Some(one)) => format!("{one} is up on {at}"),
+        (None, None) => format!("Port {} of {} is up on {at}", f.remote_port, f.box_name),
+    }
+}
+
+/// Wakes the window when there is something new for it. All panes ring the
+/// same one, so that nothing has to ask at intervals.
+#[derive(Clone)]
+pub struct Bell(async_channel::Sender<()>, async_channel::Receiver<()>);
+
+impl Default for Bell {
+    fn default() -> Bell {
+        let (tx, rx) = async_channel::bounded(1);
+        Bell(tx, rx)
+    }
+}
+
+impl Bell {
+    pub(crate) fn ring(&self) {
+        // Full: it rings already.
+        let _ = self.0.try_send(());
+    }
+
+    /// Until it rings. `None` when nobody can ring it any more.
+    pub async fn wait(&self) -> Option<()> {
+        self.1.recv().await.ok()
+    }
+
+    /// Until it rings or `most` is over.
+    pub async fn wait_or(&self, most: impl Future<Output = ()>) {
+        let mut rung = std::pin::pin!(self.wait());
+        let mut over = std::pin::pin!(most);
+        std::future::poll_fn(|cx| {
+            match rung.as_mut().poll(cx).is_ready() || over.as_mut().poll(cx).is_ready() {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            }
+        })
+        .await;
+    }
+}
+
+/// The questions every pane has are asked once for all of them.
+#[derive(Default)]
+struct Asked {
+    at: Option<Instant>,
+    status: Arc<Value>,
+    crews: Arc<Value>,
 }
 
 impl Shared {
-    fn set_reply(&mut self, tag: &str, r: Reply) {
-        self.replies.insert(tag.to_string(), r);
-        self.model.replies = self.replies.clone();
+    /// The model changed.
+    fn touch(&mut self) {
         self.dirty = true;
+        self.bell.ring();
+    }
+
+    fn set_reply(&mut self, tag: &str, r: Reply) {
+        let mut all = self.replies.lock().unwrap();
+        all.insert(tag.to_string(), r);
+        self.model.replies = all.clone();
+        drop(all);
+        self.touch();
     }
 }
 
 pub struct Backend {
     shared: Arc<Mutex<Shared>>,
     tx: Option<Sender<Command>>,
+    /// No pane shows it: don't ask the daemon anything.
+    paused: Arc<AtomicBool>,
+    /// The list of files is on screen.
+    files: Arc<AtomicBool>,
 }
 
 impl Backend {
@@ -69,33 +180,85 @@ impl Backend {
         Backend {
             shared: Arc::new(Mutex::new(Shared {
                 model: Model::demo(),
-                dirty: false,
-                replies: BTreeMap::new(),
+                ..Shared::default()
             })),
             tx: None,
+            paused: Arc::default(),
+            files: Arc::default(),
         }
     }
 
     /// Connect to melliferd (starting it if needed) from a background thread.
     pub fn live() -> Backend {
-        let shared = Arc::new(Mutex::new(Shared {
+        Backend::start(Shared {
             model: Model {
                 org: "Mellifer".into(),
-                offline: Some("Connecting to melliferd…".into()),
+                offline: Some("Starting Mellifer’s background service…".into()),
                 ..Model::default()
             },
-            dirty: false,
-            replies: BTreeMap::new(),
-        }));
+            ..Shared::default()
+        })
+    }
+
+    /// Another one for a second pane, with its own selection. It starts from
+    /// what this one knows, so the pane doesn't flash "connecting".
+    pub fn beside(&self) -> Backend {
+        let s = self.shared.lock().unwrap();
+        let mut model = s.model.clone();
+        model.selected = None;
+        let shared = Shared {
+            model,
+            replies: s.replies.clone(),
+            ports: s.ports.clone(),
+            bell: s.bell.clone(),
+            asked: s.asked.clone(),
+            ..Shared::default()
+        };
+        if self.tx.is_some() {
+            return Backend::start(shared);
+        }
+        Backend {
+            shared: Arc::new(Mutex::new(shared)),
+            tx: None,
+            paused: Arc::default(),
+            files: Arc::default(),
+        }
+    }
+
+    pub fn set_paused(&self, on: bool) {
+        if self.paused.swap(on, Ordering::Relaxed) && !on {
+            self.send(Command::Refresh);
+            // What came meanwhile wasn't taken.
+            self.bell().ring();
+        }
+    }
+
+    pub fn bell(&self) -> Bell {
+        self.shared.lock().unwrap().bell.clone()
+    }
+
+    /// Whether the user sees the list of files, which is then read often.
+    pub fn show_files(&self, on: bool) {
+        if !self.files.swap(on, Ordering::Relaxed) && on {
+            self.send(Command::Refresh);
+        }
+    }
+
+    fn start(shared: Shared) -> Backend {
+        let shared = Arc::new(Mutex::new(shared));
+        let paused = Arc::<AtomicBool>::default();
+        let files = Arc::<AtomicBool>::default();
         let (tx, rx) = mpsc::channel();
-        let s = shared.clone();
+        let (s, p, f) = (shared.clone(), paused.clone(), files.clone());
         std::thread::Builder::new()
             .name("mellifer-live".into())
-            .spawn(move || Worker::new(s, rx).run())
+            .spawn(move || Worker::new(s, rx, p, f).run())
             .expect("spawn live thread");
         Backend {
             shared,
             tx: Some(tx),
+            paused,
+            files,
         }
     }
 
@@ -111,6 +274,17 @@ impl Backend {
         }
         s.dirty = false;
         Some(s.model.clone())
+    }
+
+    /// Errors since the last call, for toasts.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().unwrap().notices)
+    }
+
+    /// Ports that opened since the last call, for toasts.
+    pub fn take_ports(&self) -> Vec<ForwardView> {
+        let ports = self.shared.lock().unwrap().ports.clone();
+        std::mem::take(&mut ports.lock().unwrap().fresh)
     }
 
     /// Demo: rename the workspace (Settings › General › Workspace name), so
@@ -159,16 +333,18 @@ impl Backend {
             );
         }
         s.model.selected = Some(name.clone());
-        s.dirty = true;
+        s.touch();
         name
     }
 
     /// Forget the answer stored under `tag`.
     pub fn clear_reply(&self, tag: &str) {
         let mut s = self.shared.lock().unwrap();
-        if s.replies.remove(tag).is_some() {
-            s.model.replies = s.replies.clone();
-            s.dirty = true;
+        let gone = s.replies.lock().unwrap().remove(tag).is_some();
+        // Another pane's connection may have cleared it already.
+        if gone || s.model.replies.contains_key(tag) {
+            s.model.replies.remove(tag);
+            s.touch();
         }
     }
 
@@ -193,12 +369,12 @@ impl Backend {
                     Command::Select(k) => s.model.selected = Some(k),
                     Command::Chat(t) => {
                         if let Some(v) = s.model.session.as_mut() {
-                            v.feed.push(FeedItem::User(t));
+                            Arc::make_mut(&mut v.feed).push(FeedItem::User(t.into()));
                         }
                     }
-                    Command::Rpc { .. } | Command::Refresh => {}
+                    Command::Rpc { .. } | Command::Refresh | Command::Connect => {}
                 }
-                s.dirty = true;
+                s.touch();
             }
         }
     }
@@ -214,11 +390,8 @@ impl Backend {
             .name("mellifer-rpc".into())
             .spawn(move || {
                 let r = Client::connect_default()
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut c| {
-                        c.call::<Value, Value>(&method, params)
-                            .map_err(|e| e.to_string())
-                    });
+                    .and_then(|mut c| c.call::<Value, Value>(&method, params))
+                    .map_err(|e| e.plain());
                 let reply = match r {
                     Ok(v) => Reply::Ok(v),
                     Err(e) => Reply::Err(e),
@@ -237,54 +410,131 @@ impl Backend {
 
 // ---------------------------------------------------------------- worker
 
+/// How often a chat is read while its agent writes.
+const STREAM_EVERY: Duration = Duration::from_millis(40);
+
 struct Worker {
     shared: Arc<Mutex<Shared>>,
     rx: Receiver<Command>,
+    paused: Arc<AtomicBool>,
+    /// The list of files is on screen.
+    show_files: Arc<AtomicBool>,
     client: Option<Client>,
+    /// The window doesn't know everything yet.
+    changed: bool,
+    /// The last answers, to see whether anything is new.
+    said: (Arc<Value>, Arc<Value>),
+    /// When the window was last given anything.
+    told: Instant,
+    /// The user did something: what another pane heard before is too old.
+    acted: bool,
     selected: Option<String>,
     status: Option<StatusResult>,
     fleet: Option<Fleet>,
-    events: Vec<EventView>,
-    events_for: Option<i64>,
+    /// What the selected chat or run says.
+    events: Reading,
+    /// The text the selected chat's agent is writing.
+    partial: String,
+    /// Messages waiting for that answer.
+    waiting: Vec<mellifer_protocol::Waiting>,
+    /// What the selected chat's agent does.
+    now: Option<Now>,
+    resumes_at: Option<i64>,
+    /// It is still answering: read it often.
+    streaming: bool,
+    /// The selection key `events` belong to.
+    events_for: Option<String>,
     checkins: Vec<CheckIn>,
     checkins_for: Option<String>,
+    agents: BTreeMap<String, Agent>,
     files: Vec<FileRow>,
-    files_at: Option<(PathBuf, Instant)>,
+    tree: Option<Arc<Tree>>,
+    tree_at: Option<Instant>,
+    /// Reads them when they are on a box.
+    follow: Option<Follow>,
+    /// The last event when the files were read.
+    files_at: i64,
     error: Option<String>,
+    /// Started, or found running: from then on it stays gone until the user
+    /// starts it again. They may have stopped it.
     started_daemon: bool,
+    /// The process that took a call and never answered.
+    stuck: Option<u32>,
 }
 
 impl Worker {
-    fn new(shared: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Worker {
+    fn new(
+        shared: Arc<Mutex<Shared>>,
+        rx: Receiver<Command>,
+        paused: Arc<AtomicBool>,
+        show_files: Arc<AtomicBool>,
+    ) -> Worker {
         Worker {
             shared,
             rx,
+            paused,
+            show_files,
             client: None,
+            changed: true,
+            said: Default::default(),
+            told: Instant::now(),
+            acted: true,
             selected: None,
             status: None,
             fleet: None,
-            events: Vec::new(),
+            events: Reading::default(),
+            partial: String::new(),
+            waiting: Vec::new(),
+            now: None,
+            resumes_at: None,
+            streaming: false,
             events_for: None,
             checkins: Vec::new(),
             checkins_for: None,
+            agents: BTreeMap::new(),
             files: Vec::new(),
-            files_at: None,
+            tree: None,
+            tree_at: None,
+            follow: None,
+            files_at: 0,
             error: None,
             started_daemon: false,
+            stuck: None,
         }
     }
 
     fn run(mut self) {
         loop {
-            if let Err(e) = self.refresh() {
-                self.client = None;
-                self.error = Some(e);
+            while self.paused.load(Ordering::Relaxed) {
+                match self.rx.recv() {
+                    // Selecting, or the refresh when a pane shows it again.
+                    Ok(cmd) if !self.paused.load(Ordering::Relaxed) => self.handle(cmd),
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
             }
-            self.publish();
-            match self.rx.recv_timeout(Duration::from_millis(1000)) {
-                Ok(cmd) => self.handle(cmd),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+            self.update();
+            let next = Instant::now() + Duration::from_millis(1000);
+            loop {
+                let wait = if self.streaming {
+                    STREAM_EVERY
+                } else {
+                    next.saturating_duration_since(Instant::now())
+                };
+                match self.rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        self.handle(cmd);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                if self.streaming {
+                    self.stream();
+                }
+                if !self.streaming || Instant::now() >= next {
+                    break;
+                }
             }
             // Drain anything else queued.
             while let Ok(cmd) = self.rx.try_recv() {
@@ -293,60 +543,156 @@ impl Worker {
         }
     }
 
+    /// The selected chat, while it exists.
+    fn selected_chat(&self) -> Option<i64> {
+        let id = self
+            .selected
+            .as_deref()?
+            .strip_prefix("chat:")?
+            .parse()
+            .ok()?;
+        let projects = &self.fleet.as_ref()?.projects;
+        projects
+            .iter()
+            .any(|p| p.sessions.iter().any(|s| s.id == id))
+            .then_some(id)
+    }
+
+    /// Read what is new in chat `id`. True if anything is.
+    fn read_chat(&mut self, id: i64) -> Result<bool, String> {
+        let mut new = false;
+        loop {
+            let after = self.events.last_seq;
+            let feed: SessionFeed = self.call(
+                method::SESSION_EVENTS,
+                json!({"id": id, "after_seq": after, "limit": 500}),
+            )?;
+            let n = feed.events.len();
+            let now = (feed.working || feed.resumes_at.is_some()).then_some(Now {
+                activity: feed.activity,
+                away: feed.away,
+                moving: feed.moving,
+                resumes_at: feed.resumes_at,
+            });
+            new |= n > 0
+                || feed.partial != self.partial
+                || feed.waiting != self.waiting
+                || now != self.now;
+            self.now = now;
+            self.resumes_at = feed.resumes_at;
+            self.waiting = feed.waiting;
+            self.events.extend(&feed.events);
+            self.partial = feed.partial;
+            self.streaming = feed.working;
+            self.changed |= new;
+            if n < 500 {
+                return Ok(new);
+            }
+        }
+    }
+
+    /// Show the answer as it is written, between two refreshes.
+    fn stream(&mut self) {
+        match self.selected_chat().map(|id| self.read_chat(id)) {
+            Some(Ok(true)) => self.publish(),
+            Some(Ok(false)) => {}
+            // The next refresh says what is wrong.
+            _ => self.streaming = false,
+        }
+    }
+
+    /// Refresh and publish. A new error also goes out as a notice.
+    fn update(&mut self) {
+        if let Err(e) = self.refresh() {
+            self.client = None;
+            // The status bar or the empty window says it, for as long as it is so.
+            self.changed |= self.error.as_ref() != Some(&e);
+            self.error = Some(e);
+        }
+        let read = self.stale_files();
+        if let Some(t) = self.follow.as_ref().and_then(Follow::take) {
+            self.files = tree_rows(&t, &HashMap::new());
+            self.tree = Some(Arc::new(t));
+            self.changed = true;
+        }
+        // Also now and then for its own sake: "5 min ago" grows older.
+        if self.changed || self.told.elapsed() > Duration::from_secs(30) {
+            self.publish();
+        }
+        // git takes a moment, so the session shows up before its files.
+        if let Some(src) = read {
+            let t = crate::changes::load(&src);
+            self.tree_at = Some(Instant::now());
+            if self.tree.as_deref() != Some(&t) {
+                self.files = tree_rows(&t, &HashMap::new());
+                self.tree = Some(Arc::new(t));
+                self.publish();
+            }
+        }
+    }
+
     fn client(&mut self) -> Result<&mut Client, String> {
         if self.client.is_none() {
-            match Client::connect_default() {
-                Ok(c) => self.client = Some(c),
+            match connect() {
+                Ok(c) => {
+                    self.started_daemon = true;
+                    self.client = Some(c);
+                }
                 Err(_) if !self.started_daemon => {
                     self.started_daemon = true;
                     start_daemon()?;
-                    std::thread::sleep(Duration::from_millis(400));
-                    self.client =
-                        Some(Client::connect_default().map_err(|e| format!("melliferd: {e}"))?);
+                    let until = Instant::now() + Duration::from_secs(5);
+                    self.client = Some(loop {
+                        match connect() {
+                            Ok(c) => break c,
+                            Err(e) if Instant::now() > until => return Err(e.plain()),
+                            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                        }
+                    });
                 }
-                Err(e) => return Err(format!("melliferd is not running ({e})")),
+                Err(e) => {
+                    self.stuck = None;
+                    return Err(e.plain());
+                }
             }
         }
         Ok(self.client.as_mut().unwrap())
     }
 
     fn call<R: serde::de::DeserializeOwned>(&mut self, m: &str, p: Value) -> Result<R, String> {
-        self.client()?.call(m, p).map_err(|e| e.to_string())
+        let r = self.client()?.call(m, p);
+        self.stuck = match &r {
+            Err(e) if e.timed_out() => self.status.as_ref().map(|s| s.pid),
+            _ => None,
+        };
+        r.map_err(|e| e.plain())
     }
 
     fn handle(&mut self, cmd: Command) {
+        self.acted = true;
         match cmd {
             Command::Select(k) => {
                 self.selected = Some(k);
-                if let Err(e) = self.refresh() {
-                    self.error = Some(e);
-                }
-                self.publish();
+                // The window waits for an answer, also without anything new.
+                self.changed = true;
+                self.update();
             }
-            Command::Rpc { .. } => {}
-            Command::Refresh => {
-                if let Err(e) = self.refresh() {
-                    self.error = Some(e);
+            // Handled in `Backend::send`.
+            Command::Rpc { .. } | Command::Chat(_) => {}
+            Command::Refresh => self.update(),
+            Command::Connect => {
+                self.started_daemon = false;
+                self.client = None;
+                if let Some(pid) = self.stuck.take()
+                    && let Err(e) = mellifer_sys::end_stuck(pid, "melliferd")
+                {
+                    let said = format!("Couldn’t end the stuck background service: {e}");
+                    self.shared.lock().unwrap().notices.push(said);
                 }
-                self.publish();
-            }
-            Command::Chat(text) => {
-                let Some(crew) = self.selected_crew() else {
-                    self.error = Some("Add a crew first: mellifer crew add <name> <repo>".into());
-                    return;
-                };
-                // With a crew selected, plain text is a goal; on a run it is a note.
-                let text = if self.selected_run().is_none() && !text.starts_with('/') {
-                    format!("/goal {text}")
-                } else {
-                    text
-                };
-                let r: Result<Vec<CheckIn>, _> =
-                    self.call(method::CHAT_SEND, json!({"crew": crew, "text": text}));
-                if let Err(e) = r {
-                    self.error = Some(e);
-                }
-                self.checkins_for = None;
+                // Say it again if it fails again.
+                self.error = None;
+                self.changed = true;
+                self.update();
             }
         }
     }
@@ -374,38 +720,82 @@ impl Worker {
         status.crews.first().map(|c| c.crew.name.clone())
     }
 
+    /// The state of everything, and the crews. Another pane's answer will do
+    /// if it is from the last second.
+    fn ask_state(&mut self) -> Result<(Arc<Value>, Arc<Value>), String> {
+        let asked = self.shared.lock().unwrap().asked.clone();
+        // Held while asking, so that the others wait for this answer.
+        let mut a = asked.lock().unwrap_or_else(|p| p.into_inner());
+        let acted = std::mem::take(&mut self.acted);
+        let old =
+            a.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
+        if old || acted || self.client.is_none() {
+            a.at = None;
+            a.status = Arc::new(self.call(method::STATUS, json!({}))?);
+            a.crews = Arc::new(self.call(method::CREW_LIST, json!({}))?);
+            a.at = Some(Instant::now());
+        }
+        Ok((a.status.clone(), a.crews.clone()))
+    }
+
     fn refresh(&mut self) -> Result<(), String> {
-        let raw: Value = self.call(method::STATUS, json!({}))?;
-        let (status, fleet) = parse_status(raw)?;
-        self.error = None;
-        self.status = Some(status);
-        self.fleet = Some(fleet);
+        let (status, crews) = self.ask_state()?;
+        let raw = status;
+        if self.error.take().is_some() || self.status.is_none() || raw != self.said.0 {
+            let (status, fleet) = parse_status((*raw).clone())?;
+            self.said.0 = raw;
+            let s = self.shared.lock().unwrap();
+            let open = fleet.boxes.iter().flat_map(|b| &b.view.forwards);
+            let mut ports = s.ports.lock().unwrap();
+            ports.see(open);
+            if !ports.fresh.is_empty() {
+                s.bell.ring();
+            }
+            drop(ports);
+            drop(s);
+            self.status = Some(status);
+            self.fleet = Some(fleet);
+            self.changed = true;
+        }
+        if crews != self.said.1 {
+            let raw = crews;
+            let crews: Vec<CrewInfo> =
+                serde_json::from_value((*raw).clone()).map_err(|e| e.to_string())?;
+            self.said.1 = raw;
+            self.agents = crews.into_iter().map(|c| (c.crew.name, c.agent)).collect();
+            self.changed = true;
+        }
         if self.selected.is_none() {
-            self.selected = self
-                .status
-                .as_ref()
-                .and_then(|s| s.crews.first())
-                .map(|c| format!("crew:{}", c.crew.name));
+            let project = self.fleet.as_ref().and_then(|f| f.projects.first());
+            let crew = self.status.as_ref().and_then(|s| s.crews.first());
+            self.selected = project
+                .map(|p| project_key(p.project.id))
+                .or_else(|| crew.map(|c| format!("crew:{}", c.crew.name)));
         }
 
-        if let Some(run) = self.selected_run() {
-            if self.events_for != Some(run) {
-                self.events.clear();
-                self.events_for = Some(run);
-            }
+        // A run's events, or a chat's while it exists.
+        if self.events_for != self.selected {
+            self.events = Reading::default();
+            self.changed = true;
+            self.partial.clear();
+            self.waiting.clear();
+            self.now = None;
+            self.resumes_at = None;
+            self.events_for = self.selected.clone();
+        }
+        self.streaming = false;
+        if let Some(id) = self.selected_chat() {
+            self.read_chat(id)?;
+        } else if let Some(id) = self.selected_run() {
             loop {
-                let after = self.events.last().map(|e| e.seq).unwrap_or(0);
+                let after = self.events.last_seq;
                 let batch: Vec<EventView> = self.call(
                     method::RUN_EVENTS,
-                    serde_json::to_value(RunEventsParams {
-                        run_id: run,
-                        after_seq: after,
-                        limit: 500,
-                    })
-                    .unwrap(),
+                    json!({"run_id": id, "after_seq": after, "limit": 500}),
                 )?;
                 let n = batch.len();
-                self.events.extend(batch);
+                self.events.extend(&batch);
+                self.changed |= n > 0;
                 if n < 500 {
                     break;
                 }
@@ -415,6 +805,7 @@ impl Worker {
         if let Some(crew) = self.selected_crew() {
             if self.checkins_for.as_deref() != Some(crew.as_str()) {
                 self.checkins.clear();
+                self.changed = true;
                 self.checkins_for = Some(crew.clone());
             }
             let after = self.checkins.last().map(|c| c.id).unwrap_or(0);
@@ -422,93 +813,194 @@ impl Worker {
                 method::CHAT_LIST,
                 json!({"crew": crew, "after_id": after, "limit": 200}),
             )?;
+            self.changed |= !more.is_empty();
             self.checkins.extend(more);
         }
 
-        // Files of the selected run's worktree, else the crew's repo.
-        let dir = self.files_dir();
-        let stale = match (&dir, &self.files_at) {
-            (Some(d), Some((p, at))) => p != d || at.elapsed() > Duration::from_secs(5),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if stale && let Some(d) = dir {
-            self.files = worktree_files(&d);
-            self.files_at = Some((d, Instant::now()));
-        } else if self.files_dir().is_none() {
-            self.files.clear();
-            self.files_at = None;
-        }
         Ok(())
     }
 
-    fn files_dir(&self) -> Option<PathBuf> {
+    /// The files to read now: the selected run's worktree, else the crew's
+    /// repo. Drops the tree of the last selection. git reads them, so they are
+    /// read again only every 5 seconds while the user sees them or the agent
+    /// writes something, else once a minute.
+    fn stale_files(&mut self) -> Option<FilesSrc> {
+        let src = self.files_src();
+        if let Some(on_box @ FilesSrc::Box { .. }) = &src {
+            // ssh takes too long to wait for here.
+            if self.follow.as_ref().map(|f| &f.src) != Some(on_box) {
+                self.files.clear();
+                self.tree = None;
+                self.changed = true;
+                let (shown, paused) = (self.show_files.clone(), self.paused.clone());
+                self.follow = Some(Follow::start(on_box.clone(), shown, paused));
+            } else if self.files_at != self.events.last_seq
+                && let Some(f) = &self.follow
+            {
+                f.poke();
+            }
+            self.files_at = self.events.last_seq;
+            return None;
+        }
+        self.follow = None;
+        if self.tree.as_ref().map(|t| &t.src) != src.as_ref() {
+            self.files.clear();
+            self.tree = None;
+            self.changed = true;
+            self.files_at = self.events.last_seq;
+            return src;
+        }
+        let busy = self.show_files.load(Ordering::Relaxed) || self.files_at != self.events.last_seq;
+        let keep = Duration::from_secs(if busy { 5 } else { 60 });
+        let old = self.tree_at.is_none_or(|at| at.elapsed() >= keep);
+        if old {
+            self.files_at = self.events.last_seq;
+        }
+        src.filter(|_| old)
+    }
+
+    fn files_src(&self) -> Option<FilesSrc> {
         let status = self.status.as_ref()?;
+        let folder = |repo: &PathBuf| FilesSrc::Dir {
+            repo: repo.clone(),
+            dir: repo.clone(),
+        };
         if let Some(run) = self.selected_run() {
             for cv in &status.crews {
+                let repo = &cv.crew.repo;
                 for r in cv.goals.iter().flat_map(|g| &g.runs) {
-                    if r.id == run {
-                        return Some(
-                            r.worktree
-                                .clone()
-                                .filter(|p| p.exists())
-                                .unwrap_or_else(|| cv.crew.repo.clone()),
-                        );
+                    if r.id != run {
+                        continue;
                     }
+                    let on_box = self
+                        .fleet
+                        .as_ref()
+                        .is_some_and(|f| f.run_boxes.contains_key(&r.id));
+                    return Some(match (&r.worktree, &r.branch) {
+                        (Some(d), _) if !on_box && d.exists() => FilesSrc::Dir {
+                            repo: repo.clone(),
+                            dir: d.clone(),
+                        },
+                        (_, Some(b)) => FilesSrc::Branch {
+                            repo: repo.clone(),
+                            branch: b.clone(),
+                        },
+                        _ => folder(repo),
+                    });
                 }
             }
+            return None;
         }
-        let crew = self.selected_crew()?;
-        status
-            .crews
-            .iter()
-            .find(|c| c.crew.name == crew)
-            .map(|c| c.crew.repo.clone())
+        if let Some(p) = self.selected.as_deref().and_then(|sel| {
+            self.fleet.as_ref()?.projects.iter().find(|p| {
+                sel == project_key(p.project.id)
+                    || session_id(sel).is_some_and(|id| p.sessions.iter().any(|s| s.id == id))
+            })
+        }) {
+            return Some(match &p.project.box_name {
+                Some(name) => FilesSrc::Box {
+                    project: p.project.id,
+                    name: name.clone(),
+                    dir: p.project.path.clone(),
+                },
+                None => folder(&PathBuf::from(&p.project.path)),
+            });
+        }
+        let name = self.selected.as_deref()?.strip_prefix("crew:")?;
+        let cv = status.crews.iter().find(|c| c.crew.name == name)?;
+        Some(folder(&cv.crew.repo))
     }
 
     fn publish(&mut self) {
-        let model = build_model(
+        self.changed = false;
+        self.told = Instant::now();
+        let mut model = build_model(
             self.status.as_ref().zip(self.fleet.as_ref()),
             self.selected.as_deref(),
-            &self.events,
+            &mut self.events,
+            &self.partial,
             &self.checkins,
-            self.files.clone(),
-            self.files_dir().as_deref(),
+            &self.agents,
             self.error.clone(),
         );
+        model.status.stuck = self.stuck.is_some();
+        if let Some(e) = self.error.as_ref().filter(|_| model.status.down) {
+            model.status.online = e.clone();
+        }
+        if let Some(s) = &mut model.session {
+            s.waiting = self.waiting.clone();
+            s.resumes_at = self.resumes_at;
+            s.now = self.now.clone();
+        }
         let mut s = self.shared.lock().unwrap();
+        let replies = s.replies.lock().unwrap().clone();
         s.model = Model {
-            replies: s.replies.clone(),
+            replies,
+            files: self.files.clone(),
+            files_root: self
+                .tree
+                .as_deref()
+                .map(|t| files_root(&t.src))
+                .unwrap_or_default(),
+            tree: self.tree.clone(),
             ..model
         };
-        s.dirty = true;
+        s.touch();
     }
 }
 
-fn start_daemon() -> Result<(), String> {
-    let bin = std::env::var_os("MELLIFERD")
+/// The name next to "Files": the branch, or the folder.
+pub fn files_root(src: &FilesSrc) -> String {
+    match src {
+        FilesSrc::Branch { branch, .. } => branch.clone(),
+        FilesSrc::Box { name, dir, .. } => {
+            let last = dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(dir);
+            format!("{name}: {last}")
+        }
+        FilesSrc::Dir { dir, .. } => dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// The `melliferd` to run: the one next to the app.
+pub fn daemon_bin() -> PathBuf {
+    std::env::var_os("MELLIFERD")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("melliferd")))
+                .and_then(|p| {
+                    p.parent()
+                        .map(|d| d.join(format!("melliferd{}", std::env::consts::EXE_SUFFIX)))
+                })
                 .filter(|p| p.exists())
         })
-        .unwrap_or_else(|| PathBuf::from("melliferd"));
-    Proc::new(bin)
-        .args(["run", "--detach"])
+        .unwrap_or_else(|| PathBuf::from("melliferd"))
+}
+
+/// For the status, which takes the service no time.
+fn connect() -> Result<Client, mellifer_protocol::ClientError> {
+    let c = Client::connect_default()?;
+    c.wait_at_most(Duration::from_secs(10))?;
+    Ok(c)
+}
+
+fn start_daemon() -> Result<(), String> {
+    mellifer_sys::quiet(Proc::new(daemon_bin()).args(["run", "--detach"]))
         .status()
-        .map_err(|e| format!("could not start melliferd: {e}"))
+        .map_err(|e| format!("Couldn’t start Mellifer’s background service: {e}"))
         .and_then(|s| {
             s.success()
                 .then_some(())
-                .ok_or_else(|| "melliferd failed to start".to_string())
+                .ok_or_else(|| "Mellifer’s background service didn’t start".to_string())
         })
 }
 
 // ---------------------------------------------------------------- model building
 
-fn run_dot(s: RunStatus) -> Dot {
+pub fn run_dot(s: RunStatus) -> Dot {
     match s {
         RunStatus::Queued => Dot::Paused,
         RunStatus::Running => Dot::Working,
@@ -518,7 +1010,15 @@ fn run_dot(s: RunStatus) -> Dot {
     }
 }
 
-fn run_name(r: &mellifer_core::Run) -> String {
+/// "Claude" or "Codex".
+pub fn agent_name(a: Agent) -> &'static str {
+    match a {
+        Agent::Claude => "Claude",
+        Agent::Codex => "Codex",
+    }
+}
+
+pub fn run_name(r: &mellifer_core::Run) -> String {
     match r.kind {
         RunKind::Lead => format!("lead-{}", r.goal_id.unwrap_or(r.id)),
         RunKind::Worker => mellifer_core::slug(&r.title, 28),
@@ -544,8 +1044,8 @@ pub fn parse_status(raw: Value) -> Result<(StatusResult, Fleet), String> {
                 .collect()
         })
         .unwrap_or_default();
-    let info: StatusInfo =
-        serde_json::from_value(raw).map_err(|e| format!("bad status from melliferd: {e}"))?;
+    let info: StatusInfo = serde_json::from_value(raw)
+        .map_err(|e| format!("The background service answered something unexpected: {e}"))?;
     let boxes = info
         .boxes
         .into_iter()
@@ -565,17 +1065,18 @@ pub fn parse_status(raw: Value) -> Result<(StatusResult, Fleet), String> {
             boxes,
             run_boxes: info.run_boxes,
             crew_boxes: info.crew_boxes,
+            projects: info.projects,
+            library: info.library,
+            unread: info.unread,
+            chats_now: info.chats_now,
+            runs_now: info.runs_now,
         },
     ))
 }
 
 /// `N boxes online`: this Mac plus every healthy box.
 pub fn online_text(fleet: &Fleet) -> String {
-    let n = 1 + fleet
-        .boxes
-        .iter()
-        .filter(|b| b.view.health == BoxHealth::Ok && !b.installing())
-        .count();
+    let n = 1 + fleet.boxes.iter().filter(|b| b.usable()).count();
     if n == 1 {
         "1 box online".into()
     } else {
@@ -586,19 +1087,22 @@ pub fn online_text(fleet: &Fleet) -> String {
 pub fn build_model(
     status: Option<(&StatusResult, &Fleet)>,
     selected: Option<&str>,
-    events: &[EventView],
+    events: &mut Reading,
+    writing: &str,
     checkins: &[CheckIn],
-    files: Vec<FileRow>,
-    files_dir: Option<&Path>,
+    agents: &BTreeMap<String, Agent>,
     error: Option<String>,
 ) -> Model {
     let Some((st, fleet_ref)) = status else {
         return Model {
             org: "Mellifer".into(),
-            offline: Some(error.unwrap_or_else(|| "Connecting to melliferd…".into())),
+            trouble: error.clone(),
+            offline: Some(
+                error.unwrap_or_else(|| "Starting Mellifer’s background service…".into()),
+            ),
             status: StatusBar {
-                online: "0 boxes online".into(),
-                right: "melliferd offline".into(),
+                down: true,
+                online: "Mellifer’s background service isn’t running".into(),
                 ..StatusBar::default()
             },
             ..Model::default()
@@ -607,50 +1111,68 @@ pub fn build_model(
 
     let rb = &fleet_ref.run_boxes;
 
-    // This Mac first: every crew (the lead always runs here), with the runs
-    // that are not on a box.
-    let projects = st
-        .crews
-        .iter()
-        .map(|cv| project_row(cv, true, |id| !rb.contains_key(&id)))
-        .collect();
+    // This Mac first: its projects, then every crew (the lead always runs
+    // here), with the runs that are not on a box. A crew that works in a
+    // project's folder is listed in that project.
+    let mut projects = folder_rows(fleet_ref, None);
+    for cv in &st.crews {
+        let row = project_row(cv, true, |id| !rb.contains_key(&id));
+        let home = fleet_ref
+            .projects
+            .iter()
+            .find(|p| p.project.box_name.is_none() && same_folder(&p.project.path, &cv.crew.repo));
+        let home = home.map(|p| p.project.id);
+        match projects.iter_mut().find(|r| home.is_some() && r.id == home) {
+            Some(p) => {
+                p.sessions.push(SessionRow {
+                    key: format!("crew:{}", cv.crew.name),
+                    name: cv.crew.name.clone(),
+                    dot: Dot::Paused,
+                    state: "crew".into(),
+                    chip: true,
+                });
+                p.sessions.extend(row.sessions);
+            }
+            None => projects.push(row),
+        }
+    }
     let mut boxes = vec![BoxRow {
+        key: Some(HOST_KEY.into()),
         name: st.hostname.clone(),
-        meta: "this Mac".into(),
+        meta: mellifer_sys::THIS_MACHINE.into(),
         down: false,
         projects,
     }];
     // Then each box, with the crews that have runs on it.
     for b in &fleet_ref.boxes {
         let name = &b.view.name;
-        let projects = st
-            .crews
-            .iter()
-            .map(|cv| project_row(cv, false, |id| rb.get(&id) == Some(name)))
-            .filter(|p| !p.sessions.is_empty())
-            .collect();
+        let mut projects = folder_rows(fleet_ref, Some(name));
+        projects.extend(
+            st.crews
+                .iter()
+                .map(|cv| project_row(cv, false, |id| rb.get(&id) == Some(name)))
+                .filter(|p| !p.sessions.is_empty()),
+        );
         boxes.push(BoxRow {
+            key: Some(format!("box:{name}")),
             name: name.clone(),
             meta: b.meta(),
-            down: b.view.health != BoxHealth::Ok || b.installing(),
+            down: !b.usable(),
             projects,
         });
     }
 
-    let session = session_view(st, fleet_ref, selected, events, checkins);
+    let session = session_view(st, fleet_ref, selected, events, writing, checkins, agents);
     let forwards: usize = fleet_ref.boxes.iter().map(|b| b.view.forwards.len()).sum();
-    let mut right = format!("melliferd {} · {}", st.version, st.hostname);
-    for b in &fleet_ref.boxes {
-        right.push_str(&format!(" · {} {}", b.view.name, b.meta()));
-    }
+    let mut right: Vec<String> = fleet_ref
+        .boxes
+        .iter()
+        .map(|b| format!("{} {}", b.view.name, b.meta()))
+        .collect();
     if st.keeping_awake {
-        right.push_str(" · keeping awake");
+        right.push("keeping awake".into());
     }
-    let files_root = files_dir
-        .and_then(|d| d.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
+    let right = right.join(" · ");
     Model {
         demo: false,
         live: Some(std::sync::Arc::new(st.clone())),
@@ -663,22 +1185,155 @@ pub fn build_model(
         boxes,
         selected: selected.map(str::to_string),
         session,
-        files,
-        files_root,
+        files: Vec::new(),
+        files_root: String::new(),
+        tree: None,
+        crew_agents: agents.clone(),
+        trouble: error.clone(),
         status: StatusBar {
-            online: online_text(fleet_ref),
-            working: st.running as usize,
+            down: error.is_some(),
+            stuck: false,
+            online: if error.is_some() {
+                "Mellifer’s background service isn’t answering".into()
+            } else {
+                online_text(fleet_ref)
+            },
+            working: st.running as usize
+                + fleet_ref
+                    .projects
+                    .iter()
+                    .flat_map(|p| &p.sessions)
+                    .filter(|s| s.state == SessionState::Working)
+                    .count(),
             need: st.needs_you as usize,
             ports: (forwards > 0).then_some(forwards),
             today: format!("{} today", usd(st.today_usd)),
             right,
         },
         offline: error.or_else(|| {
-            st.crews
-                .is_empty()
-                .then(|| "No crews yet. Add one: mellifer crew add <name> <repo>".into())
+            (st.crews.is_empty() && fleet_ref.projects.is_empty())
+                .then(|| "Open a folder to chat with Claude or Codex in it.".into())
         }),
     }
+}
+
+/// The projects on box `on` (`None`: this computer).
+fn folder_rows(fleet: &Fleet, on: Option<&String>) -> Vec<ProjectRow> {
+    let here = |p: &&ProjectView| p.project.box_name.as_ref() == on;
+    fleet
+        .projects
+        .iter()
+        .filter(here)
+        .map(|p| ProjectRow {
+            key: Some(project_key(p.project.id)),
+            id: Some(p.project.id),
+            name: p.project.name.clone(),
+            count: None,
+            sessions: p
+                .sessions
+                .iter()
+                .map(|s| SessionRow {
+                    key: session_key(s.id, s.kind),
+                    name: s.title.clone(),
+                    dot: chat_dot(s.state),
+                    state: match (s.kind, s.state) {
+                        (SessionKind::Terminal, _) => String::new(),
+                        (_, SessionState::Working) => "working".into(),
+                        (_, SessionState::Failed) => "failed".into(),
+                        (k, SessionState::Idle) => k.as_str().into(),
+                    },
+                    chip: false,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub fn chat_dot(s: SessionState) -> Dot {
+    match s {
+        SessionState::Working => Dot::Working,
+        SessionState::Failed => Dot::Red,
+        SessionState::Idle => Dot::Done,
+    }
+}
+
+fn same_folder(a: &str, b: &std::path::Path) -> bool {
+    let b = b.to_string_lossy();
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+/// A project (ready for a new chat), a chat or a terminal.
+fn folder_view(
+    st: &StatusResult,
+    fleet: &Fleet,
+    sel: &str,
+    events: &mut Reading,
+    writing: &str,
+) -> Option<SessionView> {
+    let id = session_id(sel);
+    let (p, s) = fleet.projects.iter().find_map(|p| {
+        if project_key(p.project.id) == sel {
+            return Some((p, None));
+        }
+        let s = p.sessions.iter().find(|s| Some(s.id) == id)?;
+        Some((p, Some(s)))
+    })?;
+    let path = &p.project.path;
+    let host = p
+        .project
+        .box_name
+        .clone()
+        .unwrap_or_else(|| st.hostname.clone());
+    let remote = p.project.box_name.as_ref().map(|name| RemoteShell {
+        box_name: name.clone(),
+        destination: fleet
+            .find(name)
+            .map(|b| b.view.destination.clone())
+            .unwrap_or_default(),
+        dir: Some(path.clone()),
+    });
+    let mut view = SessionView {
+        title: p.project.name.clone(),
+        place: match &p.project.box_name {
+            Some(b) => format!("{} on {b}", p.project.name),
+            None => p.project.name.clone(),
+        },
+        subtitle: format!("{host} / {path}"),
+        cwd: remote.is_none().then(|| PathBuf::from(path)),
+        host,
+        remote,
+        ..SessionView::default()
+    };
+    let Some(s) = s else { return Some(view) };
+    view.title = s.title.clone();
+    if !s.kind.is_chat() {
+        return Some(view);
+    }
+    view.dot = Some(chat_dot(s.state));
+    if s.cost_usd > 0.0 {
+        view.place.push_str(&format!(" · {}", usd(s.cost_usd)));
+    }
+    let working = s.state == SessionState::Working;
+    if working {
+        view.since = events.asked;
+    }
+    let (feed, turns) = events.shown(&(
+        Vec::new(),
+        vec![path.clone()],
+        !working,
+        s.error.clone(),
+        None,
+    ));
+    view.history = turns.len();
+    view.turns = turns;
+    view.seqs = events.seqs();
+    view.feed = with_writing(feed, writing);
+    view.model_label = crate::projects::agent_label(s.kind).into();
+    Some(view)
 }
 
 /// A crew in the sidebar with the runs `keep` accepts. `count` shows the
@@ -712,6 +1367,7 @@ fn project_row(cv: &CrewView, count: bool, keep: impl Fn(i64) -> bool) -> Projec
         .count();
     ProjectRow {
         key: Some(format!("crew:{}", cv.crew.name)),
+        id: None,
         name: cv.crew.name.clone(),
         count: (count && open > 0).then_some(open),
         sessions,
@@ -722,10 +1378,48 @@ fn session_view(
     st: &StatusResult,
     fleet: &Fleet,
     selected: Option<&str>,
-    events: &[EventView],
+    events: &mut Reading,
+    writing: &str,
     checkins: &[CheckIn],
+    agents: &BTreeMap<String, Agent>,
 ) -> Option<SessionView> {
     let sel = selected?;
+    if sel.starts_with("project:") || session_id(sel).is_some() {
+        return folder_view(st, fleet, sel, events, writing);
+    }
+    if sel == HOST_KEY {
+        return Some(SessionView {
+            place: String::new(),
+            title: st.hostname.clone(),
+            subtitle: format!("{} · {}", st.hostname, mellifer_sys::THIS_MACHINE),
+            cwd: mellifer_sys::user_home(),
+            host: st.hostname.clone(),
+            ..SessionView::default()
+        });
+    }
+    if let Some(name) = sel.strip_prefix("box:") {
+        let b = fleet.find(name)?;
+        return Some(SessionView {
+            place: String::new(),
+            title: name.to_string(),
+            subtitle: format!("{} · {}", b.view.destination, b.meta()),
+            host: name.to_string(),
+            remote: Some(RemoteShell {
+                box_name: name.to_string(),
+                destination: b.view.destination.clone(),
+                dir: None,
+            }),
+            ..SessionView::default()
+        });
+    }
+    let agent_label = |crew: &mellifer_core::Crew| {
+        let agent = agents.get(&crew.name).copied().unwrap_or_default();
+        format!(
+            "{} · {}",
+            agent_name(agent),
+            crew.model.as_deref().unwrap_or("default")
+        )
+    };
     if let Some(name) = sel.strip_prefix("crew:") {
         let cv = st.crews.iter().find(|c| c.crew.name == name)?;
         // The crew chat's checkpoints are its goals, oldest first.
@@ -748,22 +1442,25 @@ fn session_view(
             .collect();
         let feed = checkins
             .iter()
-            .map(|c| match c.author {
-                mellifer_core::Author::You => FeedItem::User(c.text.clone()),
-                mellifer_core::Author::Lead => FeedItem::Prose(c.text.clone()),
-                mellifer_core::Author::Crew => FeedItem::System(c.text.clone()),
+            .map(|c| {
+                let t = c.text.clone().into();
+                match c.author {
+                    mellifer_core::Author::You => FeedItem::User(t),
+                    mellifer_core::Author::Lead => FeedItem::Prose(t),
+                    mellifer_core::Author::Crew => FeedItem::System(t),
+                }
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         return Some(SessionView {
+            place: String::new(),
             title: cv.crew.name.clone(),
             dot: None,
             subtitle: format!("{} / {} · crew chat", st.hostname, cv.crew.repo.display()),
             feed,
+            seqs: Default::default(),
             decision: None,
-            model_label: format!(
-                "Claude · {}",
-                cv.crew.model.clone().unwrap_or_else(|| "default".into())
-            ),
+            model_label: agent_label(&cv.crew),
             worktree: format!("repo · {}", cv.crew.repo.display()),
             history: turns.len(),
             pr_url: None,
@@ -771,9 +1468,13 @@ fn session_view(
             repo: Some(cv.crew.repo.clone()),
             host: st.hostname.clone(),
             asked: String::new(),
-            turns,
+            turns: turns.into(),
             ports: Vec::new(),
             remote: None,
+            waiting: Vec::new(),
+            resumes_at: None,
+            since: None,
+            now: None,
         });
     }
     let id: i64 = sel.strip_prefix("run:")?.parse().ok()?;
@@ -782,36 +1483,30 @@ fn session_view(
             let Some(r) = g.runs.iter().find(|r| r.id == id) else {
                 continue;
             };
-            let mut feed = vec![FeedItem::User(match r.kind {
-                RunKind::Lead => g.goal.text.clone(),
-                RunKind::Worker => r.title.clone(),
-            })];
-            let mut items = feed_from_events(events);
-            if let Some(wt) = &r.worktree {
-                let prefix = format!("{}/", wt.display());
-                for it in &mut items {
-                    if let FeedItem::Tool { target, .. } = it {
-                        *target = target.replace(&prefix, "");
-                    }
-                }
-            }
-            feed.extend(items);
-            if let Some(e) = &r.error {
-                feed.push(FeedItem::System(e.clone()));
-            }
-            let turns = turns_from_feed(&feed);
+            let remote = remote_shell(fleet, r, &cv.crew);
+            let local = r.worktree.as_ref().map(|w| w.display().to_string());
+            let there = remote.as_ref().and_then(|x| x.dir.clone());
             let asked = match r.kind {
                 RunKind::Lead => g.goal.text.clone(),
                 RunKind::Worker => r.title.clone(),
             };
-            let remote = remote_shell(fleet, r, &cv.crew);
+            let (feed, turns) = events.shown(&(
+                vec![asked.clone()],
+                local.into_iter().collect(),
+                r.status != RunStatus::Running,
+                r.error.clone(),
+                there,
+            ));
+            let feed = with_writing(feed, writing);
             let host = remote
                 .as_ref()
                 .map(|x| x.box_name.clone())
                 .unwrap_or_else(|| st.hostname.clone());
             return Some(SessionView {
+                place: String::new(),
                 title: run_name(r),
                 dot: Some(run_dot(r.status)),
+                seqs: Default::default(),
                 subtitle: format!(
                     "{} / {} · goal #{} · {}",
                     host,
@@ -821,14 +1516,7 @@ fn session_view(
                 ),
                 feed,
                 decision: None,
-                model_label: format!(
-                    "Claude · {} · {}",
-                    cv.crew.model.clone().unwrap_or_else(|| "default".into()),
-                    match r.kind {
-                        RunKind::Lead => "lead",
-                        RunKind::Worker => "worker",
-                    }
-                ),
+                model_label: agent_label(&cv.crew),
                 worktree: match &r.branch {
                     Some(b) => format!("worktree · {b}"),
                     None => format!("repo · {}", cv.crew.repo.display()),
@@ -847,6 +1535,10 @@ fn session_view(
                 turns,
                 ports: Vec::new(),
                 remote,
+                waiting: Vec::new(),
+                resumes_at: None,
+                since: r.started_at,
+                now: None,
             });
         }
     }
@@ -875,14 +1567,316 @@ pub fn remote_shell(
     })
 }
 
-/// Turn stored stream-json events into feed items. Tool calls get their
-/// result summary from the matching `tool_result`.
-pub fn feed_from_events(events: &[EventView]) -> Vec<FeedItem> {
-    let mut out = Vec::new();
-    let mut pending: BTreeMap<String, usize> = BTreeMap::new();
-    for ev in events {
+/// `text` with the paths under folder `root` made relative to it. Agents on
+/// Windows write them with either slash.
+/// `None` when there are none.
+fn without_root(text: &str, root: &str) -> Option<String> {
+    let slashes = root.replace('\\', "/");
+    if !text.contains(root) && !text.contains(&slashes) {
+        return None;
+    }
+    let t = text
+        .replace(&format!("{root}/"), "")
+        .replace(&format!("{root}\\"), "")
+        .replace(&format!("{slashes}/"), "");
+    Some(t)
+}
+
+/// [`without_root`] for a run on a box, where only the part of the worktree's
+/// path under the home folder is known.
+fn without_remote_root(text: &str, dir: &str) -> String {
+    let needle = format!("/{dir}/");
+    let mut out = text.to_string();
+    while let Some(at) = out.find(&needle) {
+        let from = out[..at]
+            .rfind([' ', '"', '\'', '=', '('])
+            .map_or(0, |i| i + 1);
+        out.replace_range(from..at + needle.len(), "");
+    }
+    out
+}
+
+/// A turn's diff lines, as in [`Turn::diff`].
+type DiffLines = Vec<(char, String, String)>;
+
+/// Lines of one turn's diff that are kept; nobody reads past this here.
+const DIFF_LINES: usize = 400;
+
+fn cut(mut d: DiffLines) -> DiffLines {
+    if d.len() > DIFF_LINES {
+        let more = d.len() - DIFF_LINES;
+        d.truncate(DIFF_LINES);
+        d.push(('c', String::new(), format!("… {more} more lines")));
+    }
+    d
+}
+
+/// What a claude tool call changes, from its input. An edit doesn't say where
+/// in the file it is, so only a whole written file has line numbers.
+fn claude_diff(name: &str, input: &Value) -> DiffLines {
+    let edit = |e: &Value| {
+        let side = |k: char, key: &str| -> DiffLines {
+            e[key]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .map(|l| (k, String::new(), l.to_string()))
+                .collect()
+        };
+        let mut d = side('m', "old_string");
+        d.extend(side('p', "new_string"));
+        d
+    };
+    cut(match name {
+        "Edit" => edit(input),
+        "MultiEdit" => input["edits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(edit)
+            .collect(),
+        "Write" => input["content"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .enumerate()
+            .map(|(i, l)| ('p', (i + 1).to_string(), l.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The lines of a codex file change's diff.
+fn codex_diff(diff: &str) -> DiffLines {
+    cut(diff
+        .lines()
+        .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+        .map(|l| {
+            let (k, t) = match l.as_bytes().first() {
+                Some(b'+') => ('p', &l[1..]),
+                Some(b'-') => ('m', &l[1..]),
+                Some(b' ') => ('c', &l[1..]),
+                _ => ('c', l),
+            };
+            (k, String::new(), t.to_string())
+        })
+        .collect())
+}
+
+/// "done", "1 line", "12 lines": what a tool call answered.
+fn lines_meta(text: &str) -> String {
+    match text.lines().count() {
+        0 => "done".into(),
+        1 => "1 line".into(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// One finished codex item (`item/completed`) as feed items, with a diff for
+/// each tool call.
+fn tool_state(ok: bool) -> ToolState {
+    if ok { ToolState::Ok } else { ToolState::Failed }
+}
+
+/// The agent has stopped, so nothing is running any more.
+fn stop_tools(feed: &mut [FeedItem]) {
+    for it in feed {
+        if let FeedItem::Tool { state, meta, .. } = it
+            && *state == ToolState::Running
+        {
+            *state = ToolState::Stopped;
+            *meta = "stopped".into();
+        }
+    }
+}
+
+fn codex_item(item: &Value, out: &mut Vec<FeedItem>, diffs: &mut Vec<DiffLines>) {
+    let done = !matches!(item["status"].as_str(), Some("failed" | "declined"));
+    match item["type"].as_str() {
+        Some("agentMessage") => {
+            let t = item["text"].as_str().unwrap_or("").trim();
+            if !t.is_empty() {
+                out.push(FeedItem::Prose(t.to_string().into()));
+            }
+        }
+        Some("commandExecution") => {
+            let cmd = match &item["command"] {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                c => c.as_str().unwrap_or("").to_string(),
+            };
+            let code = item["exitCode"].as_i64();
+            let ok = done && code.unwrap_or(0) == 0;
+            out.push(FeedItem::Tool {
+                state: tool_state(ok),
+                name: "Run".into(),
+                target: cmd.lines().next().unwrap_or("").to_string().into(),
+                meta: match code {
+                    Some(n) if n != 0 => format!("exit {n}").into(),
+                    _ if !ok => "denied or failed".into(),
+                    _ => lines_meta(item["aggregatedOutput"].as_str().unwrap_or("")).into(),
+                },
+            });
+            diffs.push(Vec::new());
+        }
+        Some("fileChange") => {
+            for ch in item["changes"].as_array().into_iter().flatten() {
+                // The kind is a word or, in other versions, `{"type": "add"}`.
+                let kind = ch["kind"].as_str().or(ch["kind"]["type"].as_str());
+                let name = match kind {
+                    Some("add") => "Write",
+                    Some("delete") => "Delete",
+                    _ => "Edit",
+                };
+                out.push(FeedItem::Tool {
+                    state: tool_state(done),
+                    name: name.into(),
+                    target: ch["path"].as_str().unwrap_or("").to_string().into(),
+                    meta: if done { "done" } else { "denied or failed" }.into(),
+                });
+                diffs.push(codex_diff(ch["diff"].as_str().unwrap_or("")));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A run's stored events (claude's stream-json, or codex's app-server
+/// messages) as feed items, and one diff per tool call in the same order. Each
+/// event is read once and not kept: a long chat's are many megabytes.
+#[derive(Default)]
+pub struct Reading {
+    items: Vec<FeedItem>,
+    diffs: Vec<DiffLines>,
+    /// The event of each of `items`.
+    seqs: Vec<i64>,
+    /// Tool calls without a result, by id: where they are in `items`.
+    pending: BTreeMap<String, usize>,
+    /// What each of the agent's sessions cost so far.
+    totals: BTreeMap<String, f64>,
+    pub last_seq: i64,
+    /// When the user last said something.
+    asked: Option<i64>,
+    /// The feed as it was last shown, and for what.
+    shown: Option<Shown>,
+}
+
+/// How a feed is shown: what comes first, the folders whose paths are cut
+/// short, whether the agent has stopped, why it did, and the folder on a box.
+type How = (
+    Vec<String>,
+    Vec<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+type Shown = (How, Arc<Vec<FeedItem>>, Arc<Vec<Turn>>);
+
+impl Reading {
+    fn seqs(&self) -> Arc<Vec<i64>> {
+        Arc::new(self.seqs.clone())
+    }
+
+    fn extend(&mut self, events: &[EventView]) {
+        for e in events {
+            self.push(e);
+            self.last_seq = e.seq;
+            self.seqs.resize(self.items.len(), e.seq);
+            self.shown = None;
+        }
+    }
+
+    /// The feed and the turns for the window. Made again only if an event came
+    /// or `how` changed.
+    fn shown(&mut self, how: &How) -> (Arc<Vec<FeedItem>>, Arc<Vec<Turn>>) {
+        if let Some((h, feed, turns)) = &self.shown
+            && h == how
+        {
+            return (feed.clone(), turns.clone());
+        }
+        let (first, roots, stopped, error, there) = how;
+        let mut items = self.items.clone();
+        for it in &mut items {
+            if let FeedItem::Tool { target, .. } = it {
+                for r in roots {
+                    if let Some(t) = without_root(target, r) {
+                        *target = t.into();
+                    }
+                }
+                if let Some(dir) = there {
+                    *target = without_remote_root(target, dir).into();
+                }
+            }
+        }
+        if *stopped {
+            stop_tools(&mut items);
+        }
+        let first = first.iter().map(|t| FeedItem::User(t.clone().into()));
+        let mut feed: Vec<FeedItem> = first.chain(items).collect();
+        if let Some(e) = error {
+            feed.push(FeedItem::System(e.clone().into()));
+        }
+        let mut turns = turns_from_feed(&feed);
+        // One turn and one diff per tool call, in the same order.
+        for (t, d) in turns.iter_mut().zip(&self.diffs) {
+            t.diff = d.clone();
+        }
+        let (feed, turns) = (Arc::new(feed), Arc::new(turns));
+        self.shown = Some((how.clone(), feed.clone(), turns.clone()));
+        (feed, turns)
+    }
+
+    /// Tool calls get their result summary from the matching `tool_result`.
+    fn push(&mut self, ev: &EventView) {
+        let Reading {
+            items: out,
+            diffs,
+            pending,
+            totals,
+            asked,
+            ..
+        } = self;
         let e = &ev.event;
+        match e["method"].as_str() {
+            Some("item/completed") => {
+                codex_item(&e["params"]["item"], out, diffs);
+                return;
+            }
+            Some("turn/completed") => {
+                let how = e["params"]["turn"]["status"].as_str().unwrap_or("stopped");
+                out.push(match how {
+                    "completed" => ended(None, String::new()),
+                    "interrupted" => ended(Some("aborted_streaming"), String::new()),
+                    _ => ended(Some(how), String::new()),
+                });
+                return;
+            }
+            _ => {}
+        }
         match e["type"].as_str() {
+            Some(USER_MESSAGE) => {
+                *asked = Some(ev.at);
+                let files: Vec<String> = e["attachments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some(p.as_str()?.to_string()))
+                    .collect();
+                if !files.is_empty() {
+                    out.push(FeedItem::Files(files));
+                }
+                let text = e["text"].as_str().unwrap_or("");
+                if !text.is_empty() {
+                    out.push(FeedItem::User(text.to_string().into()));
+                }
+            }
+            Some(mellifer_protocol::MOVED | mellifer_core::said::BRANCHED) => {
+                let text = e["text"].as_str().unwrap_or_default();
+                out.push(FeedItem::System(text.to_string().into()));
+            }
             Some("assistant") => {
                 for b in e
                     .pointer("/message/content")
@@ -893,8 +1887,9 @@ pub fn feed_from_events(events: &[EventView]) -> Vec<FeedItem> {
                     match b["type"].as_str() {
                         Some("text") => {
                             let t = b["text"].as_str().unwrap_or("").trim();
-                            if !t.is_empty() {
-                                out.push(FeedItem::Prose(t.to_string()));
+                            // What a helper says is for the agent that sent it.
+                            if !t.is_empty() && e["parent_tool_use_id"].is_null() {
+                                out.push(FeedItem::Prose(t.to_string().into()));
                             }
                         }
                         Some("tool_use") => {
@@ -904,6 +1899,8 @@ pub fn feed_from_events(events: &[EventView]) -> Vec<FeedItem> {
                                 .or(input["file_path"].as_str())
                                 .or(input["pattern"].as_str())
                                 .or(input["path"].as_str())
+                                // What a helper is sent to do.
+                                .or(input["description"].as_str())
                                 .unwrap_or("");
                             // Keep the whole first line: the view clips it, and the
                             // worktree prefix is stripped later.
@@ -911,11 +1908,12 @@ pub fn feed_from_events(events: &[EventView]) -> Vec<FeedItem> {
                             if let Some(id) = b["id"].as_str() {
                                 pending.insert(id.to_string(), out.len());
                             }
+                            diffs.push(claude_diff(b["name"].as_str().unwrap_or(""), input));
                             out.push(FeedItem::Tool {
-                                ok: true,
-                                name: b["name"].as_str().unwrap_or("?").to_string(),
-                                target,
-                                meta: String::new(),
+                                state: ToolState::Running,
+                                name: b["name"].as_str().unwrap_or("?").to_string().into(),
+                                target: target.into(),
+                                meta: Default::default(),
                             });
                         }
                         _ => {}
@@ -938,40 +1936,82 @@ pub fn feed_from_events(events: &[EventView]) -> Vec<FeedItem> {
                     };
                     let err = b["is_error"].as_bool() == Some(true);
                     let text = tool_result_text(&b["content"]);
-                    if let FeedItem::Tool { ok, meta, .. } = &mut out[ix] {
-                        *ok = !err;
+                    if let FeedItem::Tool { state, meta, .. } = &mut out[ix] {
+                        *state = tool_state(!err);
                         *meta = if err {
                             "denied or failed".into()
                         } else {
-                            match text.lines().count() {
-                                0 => "done".into(),
-                                1 => "1 line".into(),
-                                n => format!("{n} lines"),
-                            }
+                            lines_meta(&text).into()
                         };
                     }
                 }
             }
             Some("result") => {
+                stop_tools(out);
+                pending.clear();
                 let ok = e["is_error"].as_bool() != Some(true);
-                out.push(FeedItem::System(format!(
-                    "{} · {} turns · {}",
-                    if ok {
-                        "finished".to_string()
+                let total = e["total_cost_usd"].as_f64().unwrap_or(0.0);
+                let before = totals
+                    .insert(e["session_id"].as_str().unwrap_or("").to_string(), total)
+                    .unwrap_or(0.0);
+                let said = e["result"].as_str().unwrap_or("").replace('\u{2019}', "'");
+                let limit = said.starts_with("You've hit your ") && said.contains("limit");
+                let why = (!ok).then(|| match e["terminal_reason"].as_str() {
+                    _ if limit => "limit",
+                    r => r.unwrap_or("aborted_streaming"),
+                });
+                let cost = mellifer_core::turn_cost(total, before);
+                out.push(ended(
+                    why,
+                    if cost < 0.005 {
+                        String::new()
                     } else {
-                        e["terminal_reason"]
-                            .as_str()
-                            .unwrap_or("stopped")
-                            .to_string()
+                        usd(cost)
                     },
-                    e["num_turns"].as_u64().unwrap_or(0),
-                    usd(e["total_cost_usd"].as_f64().unwrap_or(0.0))
-                )));
+                ));
             }
             _ => {}
         }
     }
-    out
+}
+
+#[cfg(test)]
+fn read_events(events: &[EventView]) -> (Vec<FeedItem>, Vec<DiffLines>) {
+    let mut r = Reading::default();
+    r.extend(events);
+    (r.items, r.diffs)
+}
+
+/// What is being written reads like a message that has arrived.
+fn with_writing(mut feed: Arc<Vec<FeedItem>>, writing: &str) -> Arc<Vec<FeedItem>> {
+    let t = writing.trim();
+    if !t.is_empty() {
+        Arc::make_mut(&mut feed).push(FeedItem::Prose(t.to_string().into()));
+    }
+    feed
+}
+
+/// The line under an answer. `why` is set when it ended early.
+fn ended(why: Option<&str>, cost: String) -> FeedItem {
+    let stopped = why == Some("aborted_streaming");
+    let said = match why {
+        None => "",
+        Some("aborted_streaming") => "You stopped this answer",
+        Some("max_turns") => "Hit the turn limit",
+        Some("limit") => "Cut off by the usage limit",
+        Some(_) => "Ended early",
+    };
+    let text = match (said, cost.as_str()) {
+        ("", "") => "Finished".into(),
+        (a, "") => a.into(),
+        ("", b) => b.to_string().into(),
+        (a, b) => format!("{a} · {b}").into(),
+    };
+    FeedItem::End {
+        text,
+        stopped,
+        code: why.filter(|_| !stopped).map(|w| w.to_string().into()),
+    }
 }
 
 fn tool_result_text(v: &Value) -> String {
@@ -986,99 +2026,58 @@ fn tool_result_text(v: &Value) -> String {
     }
 }
 
-// ---------------------------------------------------------------- files
-
-/// A compact tree of `dir`: top-level entries, with directories that hold
-/// changed files opened down to those files.
-pub fn worktree_files(dir: &Path) -> Vec<FileRow> {
-    let git = |args: &[&str]| -> String {
-        Proc::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
-    };
-    let tracked: Vec<String> = git(&["ls-files"]).lines().map(str::to_string).collect();
-    let mut changed: BTreeMap<String, char> = BTreeMap::new();
-    for line in git(&["status", "--porcelain", "--untracked-files=all"]).lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let code = &line[..2];
-        let path = line[3..].rsplit(" -> ").next().unwrap_or("").to_string();
-        let mark = if code.contains('?') || code.contains('A') {
-            'A'
-        } else if code.contains('D') {
-            'D'
-        } else {
-            'M'
-        };
-        changed.insert(path, mark);
-    }
-    tree_rows(&tracked, &changed)
-}
-
-pub fn tree_rows(tracked: &[String], changed: &BTreeMap<String, char>) -> Vec<FileRow> {
-    let mut all: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
-    all.extend(changed.keys().map(String::as_str));
-    let mut rows = Vec::new();
-    walk("", 0, &all, changed, &mut rows);
-    rows.truncate(400);
-    rows
-}
-
-fn walk(
-    prefix: &str,
-    depth: usize,
-    all: &BTreeSet<&str>,
-    changed: &BTreeMap<String, char>,
-    rows: &mut Vec<FileRow>,
-) {
-    let mut dirs: BTreeSet<&str> = BTreeSet::new();
-    let mut files: Vec<&str> = Vec::new();
-    for p in all.iter().filter(|p| p.starts_with(prefix)) {
-        let rest = &p[prefix.len()..];
-        match rest.split_once('/') {
-            Some((d, _)) => {
-                dirs.insert(d);
-            }
-            None => files.push(rest),
-        }
-    }
-    for d in dirs {
-        let sub = format!("{prefix}{d}/");
-        let open = changed.keys().any(|c| c.starts_with(&sub));
-        rows.push(FileRow {
-            indent: 8. + 14. * depth as f32,
-            name: d.to_string(),
-            kind: FileKind::Dir { open },
-            marker: None,
-        });
-        if open {
-            walk(&sub, depth + 1, all, changed, rows);
-        }
-    }
-    for f in files {
-        let full = format!("{prefix}{f}");
-        rows.push(FileRow {
-            indent: 20. + 14. * depth as f32,
-            name: f.to_string(),
-            kind: FileKind::File,
-            marker: changed.get(&full).copied(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_port_is_told_once() {
+        let vite = ForwardView {
+            box_name: "hz1".into(),
+            remote_port: 5173,
+            local_port: 5174,
+            auto: true,
+            command: Some("vite".into()),
+            pid: Some(10),
+            project: Some("shop".into()),
+            url: Some("http://shop.localhost:1355/".into()),
+        };
+        assert_eq!(port_news(&vite), "shop is up: vite on shop.localhost:1355");
+        let plain = ForwardView {
+            project: None,
+            url: None,
+            ..vite.clone()
+        };
+        assert_eq!(port_news(&plain), "vite is up on localhost:5174");
+
+        let db = ForwardView {
+            remote_port: 5432,
+            ..vite.clone()
+        };
+        let mine = ForwardView {
+            remote_port: 4000,
+            auto: false,
+            ..vite.clone()
+        };
+        let restarted = ForwardView {
+            pid: Some(11),
+            ..vite.clone()
+        };
+        let mut n = PortNews::default();
+        let mut news = |open: &[&ForwardView]| {
+            n.see(open.iter().copied());
+            std::mem::take(&mut n.fresh)
+        };
+        assert!(news(&[&plain]).is_empty(), "open before the app was");
+        assert!(news(&[&vite]).is_empty(), "the same process");
+        assert!(news(&[]).is_empty(), "the connection drops");
+        assert!(news(&[&vite, &db, &mine]).is_empty(), "and is back");
+        assert_eq!(news(&[&restarted]), std::slice::from_ref(&restarted));
+        assert!(news(&[&restarted]).is_empty());
+    }
+
     fn fixture(name: &str) -> Vec<EventView> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/claude")
             .join(name);
         std::fs::read_to_string(path)
@@ -1097,46 +2096,178 @@ mod tests {
 
     #[test]
     fn fixture_feed_has_tools_prose_and_result() {
-        let feed = feed_from_events(&fixture("fix-bug.jsonl"));
+        let (feed, diffs) = read_events(&fixture("fix-bug.jsonl"));
         assert!(
             feed.iter()
                 .any(|f| matches!(f, FeedItem::Tool { meta, .. } if !meta.is_empty()))
         );
-        assert!(matches!(feed.last(), Some(FeedItem::System(s)) if s.starts_with("finished")));
+        assert!(matches!(
+            feed.last(),
+            Some(FeedItem::End {
+                stopped: false,
+                code: None,
+                ..
+            })
+        ));
+        // One diff slot per tool call.
+        assert_eq!(turns_from_feed(&feed).len(), diffs.len());
+    }
+
+    #[test]
+    fn claude_edits_show_their_lines() {
+        let line = |k, n: &str, t: &str| (k, n.to_string(), t.to_string());
+        let e = json!({"file_path": "a", "old_string": "a", "new_string": "b\nc"});
+        let edit = [line('m', "", "a"), line('p', "", "b"), line('p', "", "c")];
+        assert_eq!(claude_diff("Edit", &e), edit);
+        assert_eq!(claude_diff("MultiEdit", &json!({"edits": [e]})), edit);
+        let w = claude_diff("Write", &json!({"content": "x\ny"}));
+        assert_eq!(w, [line('p', "1", "x"), line('p', "2", "y")]);
+        assert!(claude_diff("Bash", &json!({"command": "ls"})).is_empty());
+        let long = claude_diff("Write", &json!({"content": "x\n".repeat(DIFF_LINES + 3)}));
+        assert_eq!(long.last().unwrap().2, "… 3 more lines");
+    }
+
+    #[test]
+    fn codex_runs_have_a_feed() {
+        let item = |v: Value| json!({"method": "item/completed", "params": {"item": v}});
+        let events: Vec<EventView> = [
+            item(
+                json!({"type": "commandExecution", "command": "cargo test", "exitCode": 101,
+                "status": "failed", "aggregatedOutput": "boom\n"}),
+            ),
+            item(
+                json!({"type": "fileChange", "status": "completed", "changes": [
+                {"path": "a.rs", "kind": "update", "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                {"path": "b.rs", "kind": {"type": "add"}, "diff": "x"}]}),
+            ),
+            item(json!({"type": "agentMessage", "text": "Fixed."})),
+            json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}),
+        ]
+        .into_iter()
+        .map(|event| EventView {
+            seq: 1,
+            at: 0,
+            event,
+        })
+        .collect();
+        let (feed, diffs) = read_events(&events);
+        let turns = turns_from_feed(&feed);
+        let kinds: Vec<_> = turns.iter().map(|t| t.kind.as_str()).collect();
+        assert_eq!(kinds, ["Run", "Edit", "Write"]);
+        assert_eq!(turns[0].meta, "exit 101");
+        assert_eq!(turns[2].said.as_deref(), Some("Fixed."));
+        assert_eq!(diffs.len(), 3);
+        assert_eq!(diffs[1][1], ('m', String::new(), "a".into()));
+        assert!(matches!(feed.last(), Some(FeedItem::End { text, .. }) if text == "Finished"));
+    }
+
+    #[test]
+    fn paths_lose_the_worktree() {
+        let wt = r"C:\m\wt";
+        assert_eq!(without_root(r"C:\m\wt\src\a.rs", wt).unwrap(), r"src\a.rs");
+        assert_eq!(without_root("cat C:/m/wt/a.rs", wt).unwrap(), "cat a.rs");
+        assert_eq!(without_root("/w/t/a.rs", "/w/t").unwrap(), "a.rs");
+        assert_eq!(without_root("ls", wt), None);
+        let dir = ".mellifer/worktrees/1-c/b";
+        let cmd = "cat /home/me/.mellifer/worktrees/1-c/b/a.rs";
+        assert_eq!(without_remote_root(cmd, dir), "cat a.rs");
+        assert_eq!(without_remote_root("ls", dir), "ls");
+    }
+
+    #[test]
+    fn each_answer_shows_its_own_cost() {
+        let result = |total: f64, why: Option<&str>| EventView {
+            seq: 0,
+            at: 0,
+            event: json!({"type": "result", "is_error": why.is_some(), "terminal_reason": why,
+                "session_id": "s", "num_turns": 1, "total_cost_usd": total}),
+        };
+        let (feed, _) = read_events(&[
+            result(0.5, None),
+            result(0.75, None),
+            result(1.0, Some("aborted_streaming")),
+        ]);
+        let lines: Vec<&str> = feed
+            .iter()
+            .map(|f| match f {
+                FeedItem::End { text, .. } => text.as_str(),
+                _ => panic!("not the end of an answer"),
+            })
+            .collect();
+        assert_eq!(lines, ["$0.50", "$0.25", "You stopped this answer · $0.25"]);
+    }
+
+    #[test]
+    fn a_tool_runs_until_its_result_or_the_end_of_the_turn() {
+        let call = |id: &str| {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "ls"}}]}})
+        };
+        let events = |v: Vec<Value>| -> Vec<EventView> {
+            let v = v.into_iter().enumerate();
+            v.map(|(i, event)| EventView {
+                seq: i as i64,
+                at: 100 + i as i64,
+                event,
+            })
+            .collect()
+        };
+        let states = |v: Vec<Value>| -> Vec<ToolState> {
+            let (feed, _) = read_events(&events(v));
+            feed.iter()
+                .filter_map(|f| match f {
+                    FeedItem::Tool { state, .. } => Some(*state),
+                    _ => None,
+                })
+                .collect()
+        };
+        let result = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "x"}]}});
+        let end = json!({"type": "result", "is_error": true, "num_turns": 1});
+        let open = vec![call("a"), call("b"), result];
+        assert_eq!(states(open.clone()), [ToolState::Ok, ToolState::Running]);
+        let ended = [open, vec![end]].concat();
+        assert_eq!(states(ended), [ToolState::Ok, ToolState::Stopped]);
+
+        let said = |t: &str| json!({"type": USER_MESSAGE, "text": t});
+        let e = events(vec![said("one"), call("a"), said("two"), call("b")]);
+        let mut r = Reading::default();
+        assert_eq!(r.asked, None);
+        r.extend(&e);
+        assert_eq!(r.asked, Some(102));
+    }
+
+    #[test]
+    fn a_feed_is_made_once_and_read_in_pieces_as_in_one() {
+        let e = fixture("fix-bug.jsonl");
+        let how: How = (vec!["go".into()], vec![], true, None, None);
+        let mut whole = Reading::default();
+        whole.extend(&e);
+        let mut parts = Reading::default();
+        for one in e.chunks(1) {
+            parts.extend(one);
+            parts.shown(&how);
+        }
+        let (feed, turns) = parts.shown(&how);
+        assert_eq!(feed, whole.shown(&how).0);
+        assert_eq!(turns.len(), whole.shown(&how).1.len());
+        // Nothing new: the same feed again, not a copy.
+        assert!(Arc::ptr_eq(&feed, &parts.shown(&how).0));
+        let new = with_writing(feed.clone(), "more");
+        assert_eq!(new.len(), feed.len() + 1);
+        assert!(Arc::ptr_eq(&feed, &with_writing(feed.clone(), " ")));
     }
 
     #[test]
     fn denied_tool_is_marked() {
-        let feed = feed_from_events(&fixture("denied.jsonl"));
-        assert!(
-            feed.iter()
-                .any(|f| matches!(f, FeedItem::Tool { ok: false, .. }))
-        );
-    }
-
-    #[test]
-    fn tree_opens_changed_dirs() {
-        let tracked: Vec<String> = ["README.md", "src/a.rs", "src/b/c.rs", "docs/x.md"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let changed: BTreeMap<String, char> = [("src/b/c.rs".to_string(), 'M')].into();
-        let rows = tree_rows(&tracked, &changed);
-        let names: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.indent)).collect();
-        assert_eq!(
-            names,
-            vec![
-                ("docs", 8.),
-                ("src", 8.),
-                ("b", 22.),
-                ("c.rs", 48.),
-                ("a.rs", 34.),
-                ("README.md", 20.)
-            ]
-        );
-        assert_eq!(rows[3].marker, Some('M'));
-        assert_eq!(rows[1].kind, FileKind::Dir { open: true });
-        assert_eq!(rows[0].kind, FileKind::Dir { open: false });
+        let (feed, _) = read_events(&fixture("denied.jsonl"));
+        assert!(feed.iter().any(|f| matches!(
+            f,
+            FeedItem::Tool {
+                state: ToolState::Failed,
+                ..
+            }
+        )));
     }
 
     fn status_json() -> Value {
@@ -1227,10 +2358,10 @@ mod tests {
         let m = build_model(
             Some((&st, &fleet)),
             Some("run:2"),
+            &mut Reading::default(),
+            "",
             &[],
-            &[],
-            vec![],
-            None,
+            &BTreeMap::new(),
             None,
         );
         let names: Vec<_> = m.boxes.iter().map(|b| b.name.as_str()).collect();
@@ -1251,7 +2382,7 @@ mod tests {
         assert_eq!(m.status.ports, Some(1));
         assert_eq!(
             m.status.right,
-            "melliferd 0.1.0 · mac · gpu-box 41 ms · cloud installing · old unreachable"
+            "gpu-box 41 ms · cloud installing · old unreachable"
         );
         // The selected run is on gpu-box: its terminal is an ssh shell there.
         let s = m.session.unwrap();
@@ -1264,10 +2395,134 @@ mod tests {
         );
     }
 
+    fn model(v: Value, sel: &str) -> Model {
+        let (st, fleet) = parse_status(v).unwrap();
+        let agents = BTreeMap::from([("stats".to_string(), Agent::Codex)]);
+        build_model(
+            Some((&st, &fleet)),
+            Some(sel),
+            &mut Reading::default(),
+            "",
+            &[],
+            &agents,
+            None,
+        )
+    }
+
+    #[test]
+    fn machines_can_be_selected() {
+        let m = model(status_json(), "box:gpu-box");
+        assert_eq!(m.cur_box().unwrap().unwrap().view.name, "gpu-box");
+        let s = m.session.unwrap();
+        assert_eq!(s.remote.unwrap().destination, "me@gpu");
+        let m = model(status_json(), HOST_KEY);
+        assert!(m.cur_box().unwrap().is_none());
+        assert_eq!(m.session.unwrap().title, "mac");
+        let m = model(status_json(), "box:gone");
+        assert!(m.cur_box().is_none() && m.session.is_none());
+    }
+
+    #[test]
+    fn selection_knows_its_crew_and_agent() {
+        let m = model(status_json(), "run:2");
+        assert_eq!(m.cur_run().unwrap().2.id, 2);
+        assert_eq!(m.cur_crew().unwrap().crew.name, "stats");
+        assert_eq!(m.session.unwrap().model_label, "Codex · default");
+        let m = model(status_json(), "crew:stats");
+        assert!(m.cur_run().is_none());
+        assert_eq!(m.cur_crew().unwrap().crew.name, "stats");
+    }
+
+    #[test]
+    fn needs_are_paused_goals_and_stopped_runs() {
+        assert!(model(status_json(), "crew:stats").need_keys().is_empty());
+        let mut v = status_json();
+        v["crews"][0]["goals"][0]["runs"][1]["status"] = json!("stopped");
+        assert_eq!(model(v, "crew:stats").need_keys(), vec!["run:2"]);
+        // A paused goal with no stopped run opens its crew.
+        let mut v = status_json();
+        v["crews"][0]["goals"][0]["goal"]["status"] = json!("paused");
+        assert_eq!(model(v, "crew:stats").need_keys(), vec!["crew:stats"]);
+    }
+
+    /// An app nobody touches draws nothing, and its panes ask one question
+    /// together (docs/SPEED.md).
+    #[test]
+    fn nothing_new_wakes_nobody() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        let l = mellifer_sys::UnixListener::bind(&sock).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        std::thread::spawn(move || {
+            while let Ok((s, _)) = l.accept() {
+                let n = n.clone();
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let q: Value = serde_json::from_str(&line).unwrap();
+                        let answer = if q["method"] == method::STATUS {
+                            n.fetch_add(1, Ordering::SeqCst);
+                            status_json()
+                        } else {
+                            json!([])
+                        };
+                        let a = json!({"jsonrpc": "2.0", "id": q["id"], "result": answer});
+                        writeln!(w, "{a}").unwrap();
+                    }
+                });
+            }
+        });
+        let pane = |shared: Shared| {
+            let (_, rx) = mpsc::channel();
+            let shared = Arc::new(Mutex::new(shared));
+            let mut w = Worker::new(shared, rx, Arc::default(), Arc::default());
+            w.client = Some(Client::connect(&sock).unwrap());
+            // No git for this: a folder that isn't there.
+            w.selected = Some("crew:none".into());
+            w
+        };
+        let mut one = pane(Shared::default());
+        let shared = one.shared.lock().unwrap();
+        let (bell, all) = (shared.bell.clone(), shared.asked.clone());
+        drop(shared);
+        let mut two = pane(Shared {
+            bell: bell.clone(),
+            asked: all.clone(),
+            ..Shared::default()
+        });
+        let mut rings = || {
+            one.update();
+            two.acted = false;
+            two.update();
+            bell.1.try_recv().is_ok()
+        };
+        assert!(rings(), "the first answer");
+        for _ in 0..3 {
+            let before = asked.load(Ordering::SeqCst);
+            // A second goes by.
+            all.lock().unwrap().at = None;
+            assert!(!rings());
+            assert_eq!(asked.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
     #[test]
     fn offline_model() {
-        let m = build_model(None, None, &[], &[], vec![], None, Some("down".into()));
+        let m = build_model(
+            None,
+            None,
+            &mut Reading::default(),
+            "",
+            &[],
+            &BTreeMap::new(),
+            Some("down".into()),
+        );
         assert_eq!(m.offline.as_deref(), Some("down"));
+        assert_eq!(m.trouble.as_deref(), Some("down"));
+        assert!(m.status.down);
         assert!(m.boxes.is_empty());
     }
 }

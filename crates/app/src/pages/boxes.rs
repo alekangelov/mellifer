@@ -5,30 +5,36 @@
 //! the daemon's boxes (reached over the user's own ssh), with connect, rent,
 //! check, forward, terminal and remove/release.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, point, prelude::FluentBuilder, px,
+    IntoElement, KeyDownEvent, ParentElement, PathBuilder, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder,
 };
 use gpui_component::input::{InputEvent, InputState};
-use mellifer_core::{RunStatus, remote};
-use mellifer_protocol::{BoxHealth, BoxView, StatusResult, method};
+use mellifer_core::ports::is_web;
+use mellifer_core::probe::BoxFacts;
+use mellifer_core::{BoxCheck, Id, RunStatus, remote};
+use mellifer_protocol::{BoxHealth, CrewBoxes, StatusResult, method};
 use mellifer_ui::{
-    BtnKind, Tone, button, button_sm, c, color::*, hsla, mono_text, pill_tone, text,
+    BtnKind, Tone, button, button_sm, c, color::*, hsla, mono_text, pill_tone, px, rd, text, ts,
 };
 use serde_json::{Value, json};
 
-use super::{empty, kpi, kpis, lab, rank, say, text_box, toggle, top};
+use super::tasks::waiting;
+use super::{Page, kpi, kpis, lab, para, rank, say, text_box, toggle, top};
+use crate::context::RightClick;
 use crate::live::{Command, box_method};
-use crate::model::{Fleet, Reply};
+use crate::model::{self, Fleet, Reply};
 use crate::toast;
 use crate::view::MainView;
 
 /// The "this computer" border (`.pcp`).
-const PCP_BORDER: u32 = 0x3A4A3E;
+const PCP_BORDER: u32 = 0x2A2A2A;
 /// `.att` row background.
-const ATT_BG: u32 = 0x151514;
-const SLEEP_DOT: u32 = 0x5A5A55;
+const ATT_BG: u32 = 0x070707;
+const SLEEP_DOT: u32 = 0x585858;
 
 pub struct State {
     /// Demo: which crews run on this Mac (`PCON`).
@@ -45,10 +51,16 @@ pub struct State {
     synced: Option<String>,
     /// Live: the "Connect your own" form is open.
     pub(crate) connect_open: bool,
-    /// Live: why the connect form's input was refused before sending.
+    /// Live: why the typed address was refused.
     pub(crate) connect_err: Option<String>,
+    /// Live: the connection check on screen.
+    pub(super) going: Option<super::connect::Going>,
+    /// Live: how many checks were started.
+    pub(super) checks: u64,
+    /// Live: when the boxes were last asked how busy they are.
+    looked: Option<Instant>,
     /// Live: the "Rent a box" panel is open.
-    rent_open: bool,
+    pub(super) rent_open: bool,
     /// Live: chosen location chip.
     rent_loc: Option<String>,
     /// Live: chosen (server type, location).
@@ -63,6 +75,13 @@ pub struct State {
     fwd_open: Option<String>,
     /// Live: the box waiting for remove/release confirmation.
     confirm_rm: Option<String>,
+    /// Live: the box whose details are open.
+    detail: Option<String>,
+    /// Live: input refused before sending, as (reply tag, why). Kept here
+    /// because `Model::replies` is replaced on every status poll.
+    refused: Option<(String, String)>,
+    /// The page's scroll position, so an opened form is brought into view.
+    scroll: ScrollHandle,
 }
 
 impl Default for State {
@@ -76,6 +95,9 @@ impl Default for State {
             synced: None,
             connect_open: false,
             connect_err: None,
+            going: None,
+            checks: 0,
+            looked: None,
             rent_open: false,
             rent_loc: None,
             rent_pick: None,
@@ -85,6 +107,9 @@ impl Default for State {
             rent_err: None,
             fwd_open: None,
             confirm_rm: None,
+            detail: None,
+            refused: None,
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -112,13 +137,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         Some(s) => render_live(v, &s, cx),
         None => page()
             .child(top("Boxes", None, div()))
-            .child(empty(
-                "Waiting for melliferd",
-                v.model
-                    .offline
-                    .clone()
-                    .unwrap_or_else(|| "The daemon hasn't answered yet.".into()),
-            ))
+            .child(waiting(v, cx))
             .into_any_element(),
     }
 }
@@ -143,16 +162,11 @@ pub(crate) struct LiveBox {
 }
 
 pub(crate) fn live_box(s: &StatusResult) -> LiveBox {
-    let home = std::env::var("HOME").unwrap_or_default();
     let crews = s
         .crews
         .iter()
         .map(|cv| {
-            let repo = cv.crew.repo.display().to_string();
-            let repo = match repo.strip_prefix(&home) {
-                Some(rest) if !home.is_empty() => format!("~{rest}"),
-                _ => repo,
-            };
+            let repo = mellifer_sys::tilde(&cv.crew.repo);
             (format!("{} crew", cv.crew.name), repo)
         })
         .collect();
@@ -165,7 +179,7 @@ pub(crate) fn live_box(s: &StatusResult) -> LiveBox {
         .count();
     LiveBox {
         title: format!("{} · this computer", s.hostname),
-        sub: format!("melliferd {} · local socket ·", s.version),
+        sub: format!("Mellifer's background service {} ·", s.version),
         awake: s.keeping_awake,
         crews,
         running_runs,
@@ -176,8 +190,6 @@ pub(crate) fn live_box(s: &StatusResult) -> LiveBox {
 
 /// The text boxes of the live forms (made in `pages::Inputs::new`).
 pub struct Inputs {
-    /// Connect your own: box name.
-    pub name: Entity<InputState>,
     /// Connect your own: ssh destination.
     pub dest: Entity<InputState>,
     /// Forward a port: `remote[:local]`.
@@ -190,21 +202,16 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn new(window: &mut Window, cx: &mut Context<MainView>) -> Inputs {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("build-box"));
-        let dest = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("user@host, an ssh alias or ssh://host:22")
-        });
+        let dest = cx.new(|cx| InputState::new(window, cx).placeholder("user@host"));
         let port = cx.new(|cx| InputState::new(window, cx).placeholder("3000 or 3000:8080"));
         let rent_name = cx.new(|cx| InputState::new(window, cx).placeholder("cloud-box"));
         let rent_key = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_PUBKEY));
-        for s in [&name, &dest] {
-            cx.subscribe_in(s, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    connect(this, window, cx);
-                }
-            })
-            .detach();
-        }
+        cx.subscribe_in(&dest, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                super::connect::start_typed(this, cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(&port, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev
                 && let Some(b) = this.pages.boxes.fwd_open.clone()
@@ -213,8 +220,15 @@ impl Inputs {
             }
         })
         .detach();
+        for s in [&rent_name, &rent_key] {
+            cx.subscribe_in(s, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    rent_next(this, cx);
+                }
+            })
+            .detach();
+        }
         Inputs {
-            name,
             dest,
             port,
             rent_name,
@@ -223,25 +237,17 @@ impl Inputs {
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Entity<InputState>> {
-        [
-            &self.name,
-            &self.dest,
-            &self.port,
-            &self.rent_name,
-            &self.rent_key,
-        ]
-        .into_iter()
+        [&self.dest, &self.port, &self.rent_name, &self.rent_key].into_iter()
     }
 }
 
 const DEFAULT_PUBKEY: &str = "~/.ssh/id_ed25519.pub";
 
 /// Tags of the answers in `Model::replies`.
-const T_ADD: &str = "box.add";
 const T_PRICES: &str = "box.prices";
 const T_RENT: &str = "box.rent";
 
-fn tag(kind: &str, name: &str) -> String {
+pub(super) fn tag(kind: &str, name: &str) -> String {
     format!("{kind}:{name}")
 }
 
@@ -319,14 +325,14 @@ pub(crate) fn parse_port(s: &str) -> Option<(u16, Option<u16>)> {
 
 /// `~/x` → `$HOME/x`, so the daemon gets an absolute path.
 fn expand_home(p: &str) -> String {
-    match (p.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if !home.is_empty() => format!("{home}/{rest}"),
-        _ => p.to_string(),
-    }
+    mellifer_sys::expand_home(p).to_string_lossy().into_owned()
 }
 
 /// Send a box command; its answer shows up under `tag`.
-fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+pub(super) fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+    if v.pages.boxes.refused.as_ref().is_some_and(|r| r.0 == tag) {
+        v.pages.boxes.refused = None;
+    }
     v.model.replies.insert(tag.to_string(), Reply::Pending);
     v.backend.send(Command::Rpc {
         tag: tag.to_string(),
@@ -335,40 +341,183 @@ fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
     });
 }
 
-fn reply<'a>(v: &'a MainView, tag: &str) -> Option<&'a Reply> {
+pub(super) fn reply<'a>(v: &'a MainView, tag: &str) -> Option<&'a Reply> {
     v.model.replies.get(tag)
+}
+
+pub(super) fn forget(v: &mut MainView, tag: &str) {
+    v.backend.clear_reply(tag);
+    v.model.replies.remove(tag);
+}
+
+/// Why the last action under `tag` failed, or was refused before sending.
+fn failure(v: &MainView, tag: &str) -> Option<String> {
+    if let Some((t, e)) = &v.pages.boxes.refused
+        && t == tag
+    {
+        return Some(e.clone());
+    }
+    match reply(v, tag) {
+        Some(Reply::Err(e)) => Some(e.clone()),
+        _ => None,
+    }
 }
 
 fn pending(v: &MainView, tag: &str) -> bool {
     matches!(reply(v, tag), Some(Reply::Pending))
 }
 
-fn input_value(s: &Entity<InputState>, cx: &App) -> String {
+pub(super) fn input_value(s: &Entity<InputState>, cx: &App) -> String {
     s.read(cx).value().trim().to_string()
 }
 
-/// "Connect your own": check the name and destination here, then `box.add`.
-fn connect(v: &mut MainView, _window: &mut Window, cx: &mut Context<MainView>) {
-    let name = input_value(&v.inputs.bx.name, cx);
-    let dest = input_value(&v.inputs.bx.dest, cx);
+/// Open the "Connect your own" form at the top of the page. The cursor is in
+/// the address box, for a machine that isn't in the list.
+pub(crate) fn open_connect(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    super::connect::ask_hosts(v);
     let st = &mut v.pages.boxes;
+    st.going = None;
     st.connect_err = None;
-    if let Err(e) = remote::validate_box_name(&name) {
-        st.connect_err = Some(e.to_string());
-    } else if let Err(e) = remote::validate_destination(&dest) {
-        st.connect_err = Some(e.to_string());
+    st.connect_open = true;
+    st.rent_open = false;
+    st.scroll.set_offset(point(px(0.), px(0.)));
+    v.inputs.bx.dest.update(cx, |s, cx| {
+        s.set_value("", window, cx);
+        s.focus(window, cx);
+    });
+    cx.notify();
+}
+
+/// Close the connect and rent forms and give the window its shortcuts back.
+pub(super) fn close_forms(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let st = &mut v.pages.boxes;
+    st.connect_open = false;
+    st.rent_open = false;
+    // A check that still runs adds the box when it is done.
+    st.going.take_if(|g| !g.in_card);
+    v.close_overlay(window, cx);
+}
+
+/// Open the "Rent a box" panel at the top of the page and load prices.
+fn open_rent(v: &mut MainView, cx: &mut Context<MainView>) {
+    let st = &mut v.pages.boxes;
+    st.rent_open = true;
+    st.connect_open = false;
+    st.rent_confirm = false;
+    st.rent_err = None;
+    st.scroll.set_offset(point(px(0.), px(0.)));
+    if !matches!(reply(v, T_PRICES), Some(Reply::Ok(_) | Reply::Pending)) {
+        rpc(v, T_PRICES, box_method::PRICES, json!({}));
     }
-    if v.pages.boxes.connect_err.is_some() {
-        cx.notify();
-        return;
+    cx.notify();
+}
+
+/// "Continue" in the rent panel: check the choices, then ask to confirm.
+fn rent_next(v: &mut MainView, cx: &mut Context<MainView>) {
+    let name = input_value(&v.inputs.bx.rent_name, cx);
+    let key = input_value(&v.inputs.bx.rent_key, cx);
+    // An old failure belongs to the last try.
+    if matches!(reply(v, T_RENT), Some(Reply::Err(_))) {
+        forget(v, T_RENT);
     }
+    let st = &mut v.pages.boxes;
+    st.rent_err = None;
+    if st.rent_pick.is_none() {
+        st.rent_err = Some("Pick a server type first.".into());
+    } else if let Err(e) = remote::validate_box_name(&name) {
+        st.rent_err = Some(e.to_string());
+    } else if key.is_empty() {
+        st.rent_err = Some("Give the public key the box should accept.".into());
+    } else {
+        st.rent_name = Some(name);
+        st.rent_key = key;
+        st.rent_confirm = true;
+    }
+    cx.notify();
+}
+
+/// Show crew `name`'s chat.
+pub(super) fn open_crew(v: &mut MainView, name: &str, cx: &mut Context<MainView>) {
+    v.go(Page::Session, cx);
+    v.select(format!("crew:{name}"), cx);
+}
+
+// Where a crew's workers run, as `crew.update` takes it.
+
+/// Whether the crew's workers may run on this computer.
+fn runs_here(cb: &CrewBoxes) -> bool {
+    cb.run_mode != remote::RunMode::Box || cb.boxes.is_empty()
+}
+
+/// Whether the crew places workers on box `name`.
+fn uses_box(cb: &CrewBoxes, name: &str) -> bool {
+    cb.run_mode != remote::RunMode::Local && cb.boxes.iter().any(|b| b == name)
+}
+
+/// The crew's switch in "Crews that run here". Turning it off needs a box to
+/// send the work to: the crew's own, else every one in `healthy`.
+fn flip_here(cb: &CrewBoxes, healthy: &[String]) -> Option<CrewBoxes> {
+    let (run_mode, boxes) = if !runs_here(cb) {
+        (remote::RunMode::Overflow, cb.boxes.clone())
+    } else if !cb.boxes.is_empty() {
+        (remote::RunMode::Box, cb.boxes.clone())
+    } else if !healthy.is_empty() {
+        (remote::RunMode::Box, healthy.to_vec())
+    } else {
+        return None;
+    };
+    Some(CrewBoxes { boxes, run_mode })
+}
+
+/// Let the crew use box `name`, or stop it. Without boxes it runs here only.
+fn flip_box(cb: &CrewBoxes, name: &str) -> CrewBoxes {
+    if uses_box(cb, name) {
+        let boxes: Vec<String> = cb.boxes.iter().filter(|b| *b != name).cloned().collect();
+        let run_mode = if boxes.is_empty() {
+            remote::RunMode::Local
+        } else {
+            cb.run_mode
+        };
+        return CrewBoxes { boxes, run_mode };
+    }
+    // A crew that is local only starts with just this box.
+    let (mut boxes, run_mode) = match cb.run_mode {
+        remote::RunMode::Local => (Vec::new(), remote::RunMode::Overflow),
+        m => (cb.boxes.clone(), m),
+    };
+    boxes.push(name.to_string());
+    CrewBoxes { boxes, run_mode }
+}
+
+/// "First this PC, then gpu-box".
+fn placement(cb: &CrewBoxes) -> String {
+    let here = mellifer_sys::THIS_MACHINE;
+    match cb.run_mode {
+        _ if cb.boxes.is_empty() => format!("Only on {here}"),
+        remote::RunMode::Local => format!("Only on {here}"),
+        remote::RunMode::Overflow => format!("First {here}, then {}", cb.boxes.join(", ")),
+        remote::RunMode::Box => format!("Only on {}", cb.boxes.join(", ")),
+    }
+}
+
+fn place_crew(v: &mut MainView, crew: &str, to: &CrewBoxes) {
     rpc(
         v,
-        T_ADD,
-        method::BOX_ADD,
-        json!({"name": name, "destination": dest}),
+        &tag("crew", crew),
+        method::CREW_UPDATE,
+        json!({"name": crew, "boxes": to.boxes, "run_mode": to.run_mode}),
     );
-    cx.notify();
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+fn ago(at: i64, now: i64) -> String {
+    match (now - at).max(0) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s if s < 172_800 => "1 day ago".into(),
+        s => format!("{} days ago", s / 86_400),
+    }
 }
 
 fn forward(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<MainView>) {
@@ -389,10 +538,8 @@ fn forward(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<M
             v.pages.boxes.fwd_open = None;
         }
         None => {
-            v.model.replies.insert(
-                t,
-                Reply::Err(format!("{raw:?} is not a port: use 3000 or 3000:8080")),
-            );
+            v.pages.boxes.refused =
+                Some((t, format!("{raw:?} is not a port: use 3000 or 3000:8080")));
         }
     }
     cx.notify();
@@ -400,6 +547,7 @@ fn forward(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<M
 
 fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> AnyElement {
     let st = &v.pages.boxes;
+    let here = mellifer_sys::THIS_MACHINE;
     let b = live_box(s);
     let fleet = v.model.fleet.clone().unwrap_or_default();
     let n_rented = fleet.boxes.iter().filter(|b| b.rented()).count();
@@ -413,38 +561,41 @@ fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> An
         .count();
     let on_boxes = b.running_runs - on_mac.min(b.running_runs);
 
+    // An open form has the white button.
+    let form_open = st.connect_open || st.rent_open || st.fwd_open.is_some();
     let right = div()
         .flex()
         .gap(px(8.))
         .child(
-            button(BtnKind::Default)
-                .id("bx-connect")
-                .cursor_pointer()
-                .child("Connect your own")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let st = &mut this.pages.boxes;
-                    st.connect_open = !st.connect_open;
-                    st.rent_open = false;
-                    if st.connect_open {
-                        this.inputs.bx.name.update(cx, |s, cx| s.focus(window, cx));
-                    }
-                    cx.notify();
-                })),
+            button_sm(if form_open {
+                BtnKind::Default
+            } else {
+                BtnKind::Primary
+            })
+            .id("bx-connect")
+            .cursor_pointer()
+            .when(st.connect_open, |d| d.border_color(c(BORDER_HOLD)))
+            .child("Connect your own")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                if this.pages.boxes.connect_open {
+                    close_forms(this, window, cx);
+                } else {
+                    open_connect(this, window, cx);
+                }
+            })),
         )
         .child(
-            button(BtnKind::Primary)
+            button_sm(BtnKind::Default)
                 .id("bx-rent")
+                .when(st.rent_open, |d| d.border_color(c(BORDER_HOLD)))
                 .cursor_pointer()
                 .child("Rent a box")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let st = &mut this.pages.boxes;
-                    st.rent_open = !st.rent_open;
-                    st.connect_open = false;
-                    st.rent_confirm = false;
-                    if st.rent_open && !matches!(reply(this, T_PRICES), Some(Reply::Ok(_))) {
-                        rpc(this, T_PRICES, box_method::PRICES, json!({}));
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if this.pages.boxes.rent_open {
+                        close_forms(this, window, cx);
+                    } else {
+                        open_rent(this, cx);
                     }
-                    cx.notify();
                 })),
         );
 
@@ -454,36 +605,102 @@ fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> An
         .flex()
         .flex_col()
         .child(lab("Crews that run here"));
-    if b.crews.is_empty() {
-        crews = crews
-            .child(text("No crews yet. Add one with mellifer crew add.", 13., MUTE).mt(px(8.)));
-    }
-    for ((name, repo), cv) in b.crews.iter().zip(&s.crews) {
-        let placing = fleet
+    let healthy: Vec<String> = fleet
+        .boxes
+        .iter()
+        .filter(|b| b.view.health == BoxHealth::Ok && !b.installing())
+        .map(|b| b.view.name.clone())
+        .collect();
+    for (ix, ((title, repo), cv)) in b.crews.iter().zip(&s.crews).enumerate() {
+        let crew = cv.crew.name.clone();
+        let cb = fleet
             .crew_boxes
             .get(&cv.crew.id)
-            .filter(|cb| cb.run_mode != remote::RunMode::Local && !cb.boxes.is_empty())
-            .map(|cb| format!(" · workers {} → {}", cb.run_mode, cb.boxes.join(", ")))
+            .cloned()
             .unwrap_or_default();
-        crews = crews.child(prm(name.clone(), format!("{repo}{placing}"), toggle(true)));
+        let t = tag("crew", &crew);
+        let busy = pending(v, &t);
+        let next = flip_here(&cb, &healthy);
+        let crew2 = crew.clone();
+        // With no other box to run on there is nothing to switch.
+        let ctl = if fleet.boxes.is_empty() && runs_here(&cb) {
+            pill_tone("runs here", Tone::Mute).into_any_element()
+        } else {
+            div()
+                .id(("bx-here", ix))
+                .cursor_pointer()
+                .when(busy, |d| d.opacity(0.5))
+                .child(toggle(runs_here(&cb)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let t = tag("crew", &crew2);
+                    if pending(this, &t) {
+                        return;
+                    }
+                    match &next {
+                        Some(to) => place_crew(this, &crew2, to),
+                        None => {
+                            this.pages.boxes.refused = Some((
+                                t,
+                                "No healthy box to run on instead. Check or connect one first."
+                                    .into(),
+                            ));
+                        }
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        crews = crews
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(11.))
+                    .border_b_1()
+                    .border_color(c(LINE))
+                    .child(
+                        div()
+                            .id(("bx-crew", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .cursor_pointer()
+                            .hover(|d| d.opacity(0.8))
+                            .child(text(title.clone(), 14., INK))
+                            .child(text(format!("{} · {repo}", placement(&cb)), 12.5, MUTE))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                open_crew(this, &crew, cx);
+                            })),
+                    )
+                    .child(ctl),
+            )
+            .when_some(failure(v, &t), |d, e| d.child(err_text(e).mt(px(6.))));
     }
 
+    // The daemon always does this and has no setting for it, so it is shown
+    // as a fact rather than as a choice.
     let sleeps = div()
         .w(px(400.))
         .flex_none()
         .flex()
         .flex_col()
-        .child(lab("When this Mac sleeps"))
-        .child(radio_row(
-            RULES[0].0,
-            "Like caffeinate, while on AC power. A closed lid still sleeps without an external display.",
-            true,
+        .child(lab(format!("When {here} sleeps")))
+        .child(prm(
+            "Kept awake while a crew has work",
+            "Only when plugged in. Closing the lid can still put it to sleep.",
+            if b.awake {
+                pill_tone("on now", Tone::Sage)
+            } else {
+                pill_tone("off now", Tone::Mute)
+            },
         ));
 
     let panel = div()
         .flex_none()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(c(PCP_BORDER))
         .py(px(16.))
@@ -504,27 +721,39 @@ fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> An
                             .gap(px(4.))
                             .child(text(b.sub.clone(), 13., MUTE))
                             .child(if b.awake {
-                                text("awake", 13., SAGE)
+                                text("awake", 13., GOOD)
                             } else {
-                                text("asleep allowed", 13., DIM)
+                                text("this PC may sleep", 13., DIM)
                             }),
                     ),
                 ),
         )
-        .child(div().flex().gap(px(22.)).child(crews).child(sleeps));
+        // Without crews this computer has nothing to place or stay awake for.
+        .when(!b.crews.is_empty(), |d| {
+            d.child(div().flex().gap(px(22.)).child(crews).child(sleeps))
+        });
 
-    let mut body = rank("boxes-rank");
+    let mut body = rank("boxes-rank").track_scroll(&st.scroll);
     if st.connect_open {
-        body = body.child(connect_panel(v, cx));
+        body = body.child(super::connect::connect_panel(v, cx));
     }
     if st.rent_open {
         body = body.child(rent_panel(v, cx));
     }
-    body = body.child(panel).child(kpis(vec![
+    body = body.child(panel);
+    if fleet.boxes.is_empty() {
+        // Both buttons are in the header.
+        body = body.child(para("Add a machine you can ssh into, or rent one.", MUTE));
+        return page()
+            .child(top("Boxes", None, right))
+            .child(body)
+            .into_any_element();
+    }
+    body = body.children(kpis(vec![
         kpi(
             "Running now",
             b.running_runs.to_string(),
-            Some(format!("{on_mac} on this Mac · {on_boxes} on boxes").into()),
+            Some(format!("{on_mac} on {here} · {on_boxes} on boxes").into()),
         ),
         kpi(
             "Agents running",
@@ -540,46 +769,41 @@ fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> An
             "Your own boxes",
             (n_own + 1).to_string(),
             Some(if n_own == 0 {
-                "this Mac".into()
+                here.into()
             } else {
-                format!("this Mac + {n_own} over ssh").into()
+                format!("{here} + {n_own} over ssh").into()
             }),
         ),
     ]));
-    if fleet.boxes.is_empty() {
-        body = body.child(div().py(px(40.)).flex().child(empty(
-            "No boxes yet",
-            "Connect a machine you can ssh into, or rent one on your own Hetzner account. Until then every crew runs on this Mac.",
-        )));
-    } else {
-        body = body.child(live_table(v, &fleet, cx));
-    }
+    body = body.child(live_table(v, s, &fleet, cx));
     body = body.child(text(
-        "Boxes are reached with your own ssh: no open ports on this Mac and nothing extra on the box. Code moves with git over ssh; merges, proof and pull requests stay on this Mac. Sign in to claude or codex on a box yourself, once.",
+        format!("Mellifer reaches your boxes with your own ssh. What a box serves opens on {here} only, never to your network. You sign in to Claude and Codex on a box yourself; Mellifer never sees those sign-ins."),
         13.5,
         MUTE,
     ));
 
-    let total = fleet.boxes.len() + 1;
-    let sub = if fleet.boxes.is_empty() {
-        "1 box · this Mac".to_string()
-    } else {
-        format!("{total} boxes · this Mac + {} over ssh", fleet.boxes.len())
-    };
+    let n = fleet.boxes.len();
+    let sub = format!("{} boxes · {here} + {n} over ssh", n + 1);
     page()
         .child(top("Boxes", Some(sub.into()), right))
         .child(body)
         .into_any_element()
 }
 
+/// `box.prices` failed because there is no Hetzner API token.
+fn needs_token(e: &str) -> bool {
+    e.contains("HCLOUD_TOKEN")
+}
+
 /// The panel card used by the live forms.
-fn form_card() -> Div {
+pub(super) fn form_card() -> Div {
     div()
         .flex_none()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
-        .border_color(c(LINE))
+        // Brighter than the cards around it: this is what you just opened.
+        .border_color(c(BORDER_HOLD))
         .py(px(16.))
         .px(px(18.))
         .flex()
@@ -587,131 +811,48 @@ fn form_card() -> Div {
         .gap(px(10.))
 }
 
-fn err_text(e: impl Into<SharedString>) -> Div {
-    text(e, 13., RED).line_height(px(19.))
+/// "Close" at the right of an open form's title.
+pub(super) fn close_button(id: &'static str, cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
+    button_sm(BtnKind::Ghost)
+        .id(id)
+        .cursor_pointer()
+        .hover(|d| d.bg(mellifer_ui::hover()))
+        .child("Close")
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| close_forms(this, window, cx)))
 }
 
-/// One line about a check: tools and versions, or why it failed.
-fn check_line(view: &BoxView) -> (String, bool) {
-    match &view.check {
-        None => ("Not checked yet.".into(), false),
-        Some(c) if !c.reachable => (
-            c.error
-                .clone()
-                .unwrap_or_else(|| "ssh could not reach it.".into()),
-            false,
-        ),
-        Some(c) => {
-            let v = |n: &str, x: &Option<String>| match x {
-                Some(x) => format!("{n} {}", short_version(x)),
-                None => format!("no {n}"),
-            };
-            let mut s = format!(
-                "{} · {} · {}",
-                v("git", &c.git),
-                v("claude", &c.claude),
-                v("codex", &c.codex)
-            );
-            if let Some(ms) = c.latency_ms {
-                s.push_str(&format!(" · {ms} ms"));
-            }
-            if let Some(e) = &c.error {
-                s.push_str(&format!(" · {e}"));
-            }
-            (s, c.healthy())
+/// Escape closes the form it was typed in.
+pub(super) fn on_escape(d: Div, cx: &mut Context<MainView>) -> Div {
+    d.on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+        if ev.keystroke.key == "escape" {
+            close_forms(this, window, cx);
+            cx.stop_propagation();
         }
-    }
+    }))
 }
 
-/// "Connect your own": name + ssh destination → `box.add`, then the check.
-/// Also used by Settings › Boxes.
-pub(crate) fn connect_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
-    let st = &v.pages.boxes;
-    let busy = pending(v, T_ADD);
-    let mut card = form_card()
-        .child(h4("Connect your own box"))
-        .child(text(
-            "Any machine this Mac can reach with ssh: a Linux server, a desktop under the desk, another Mac. Mellifer runs your own ssh with your config and agent, and never reads your keys.",
-            13.,
-            MUTE,
-        ).line_height(px(19.)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(text_box(v, &v.inputs.bx.name).w(px(180.)).flex_none())
-                .child(text_box(v, &v.inputs.bx.dest).flex_1().min_w_0())
-                .child(
-                    button(BtnKind::Primary)
-                        .id("bx-add-go")
-                        .cursor_pointer()
-                        .child(if busy { "Checking…" } else { "Connect" })
-                        .when(!busy, |b| {
-                            b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                connect(this, window, cx)
-                            }))
-                        }),
-                ),
-        )
-        .child(text(
-            "Name: lowercase letters, digits and -. Destination: what you'd type after ssh. The check runs ssh, git --version and claude --version on the box.",
-            12.5,
-            DIM,
-        ));
-    if let Some(e) = &st.connect_err {
-        card = card.child(err_text(e.clone()));
-    }
-    match reply(v, T_ADD) {
-        Some(Reply::Err(e)) => card = card.child(err_text(e.clone())),
-        Some(Reply::Ok(val)) => {
-            if let Ok(view) = serde_json::from_value::<BoxView>(val.clone()) {
-                let (line, ok) = check_line(&view);
-                card = card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(pill_tone(
-                            if ok { "healthy" } else { "failing" },
-                            if ok { Tone::Sage } else { Tone::Red },
-                        ))
-                        .child(mono_text(view.name.clone(), 13., INK))
-                        .child(text(line, 13., if ok { MUTE } else { RED })),
-                );
-                if view.check.as_ref().is_some_and(|c| c.claude.is_none()) {
-                    card = card.child(text(
-                        format!(
-                            "Install claude on the box and sign in there once: ssh {} then run claude.",
-                            view.destination
-                        ),
-                        12.5,
-                        DIM,
-                    ));
-                }
-            }
-        }
-        _ => {}
-    }
-    card
+pub(super) fn err_text(e: impl Into<SharedString>) -> Div {
+    text(e, 13., RED).line_height(ts(19.))
 }
 
 /// "Rent a box": prices → pick → confirm the exact monthly price → `box.rent`.
 fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
     let st = &v.pages.boxes;
-    let mut card = form_card().child(
+    let mut card = on_escape(form_card(), cx).child(
         div()
             .flex()
             .items_center()
+            .gap(px(12.))
             .child(h4("Rent a box on your Hetzner account"))
             .child(
                 text(
-                    "melliferd uses your own HCLOUD_TOKEN. You can release it here any time.",
+                    "Billed by Hetzner to you. You can release it here any time.",
                     12.5,
                     MUTE,
                 )
                 .ml_auto(),
-            ),
+            )
+            .child(close_button("bx-rent-x", cx)),
     );
 
     // After renting: follow the new box in the status.
@@ -726,8 +867,12 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
             }
             Reply::Ok(_) => {
                 let fleet = v.model.fleet.clone().unwrap_or_default();
-                let state = fleet
-                    .find(&name)
+                let found = fleet.find(&name);
+                // It can take a terminal once it has an address.
+                let dest = found
+                    .filter(|b| !b.installing() && !b.view.destination.is_empty())
+                    .map(|b| b.view.destination.clone());
+                let state = found
                     .map(|b| match b.provision.as_deref() {
                         Some("renting") => "renting the server…".to_string(),
                         Some("installing") => {
@@ -740,7 +885,7 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
                         },
                         Some(o) => o.to_string(),
                     })
-                    .unwrap_or_else(|| "waiting for melliferd…".into());
+                    .unwrap_or_else(|| "waiting for Mellifer's background service…".into());
                 return card
                     .child(
                         div()
@@ -756,14 +901,31 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
                         DIM,
                     ))
                     .child(
-                        div().flex().child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .when_some(dest, |d, dest| {
+                                d.child(
+                                    button_sm(BtnKind::Primary)
+                                        .id("bx-rent-term")
+                                        .cursor_pointer()
+                                        .child("Open a terminal")
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                crate::tabs::open_box_terminal(
+                                                    this, &name, &dest, cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            })
+                            .child(
                             button_sm(BtnKind::Default)
                                 .id("bx-rent-done")
                                 .cursor_pointer()
                                 .child("Done")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.backend.clear_reply(T_RENT);
-                                    this.model.replies.remove(T_RENT);
+                                    forget(this, T_RENT);
                                     let st = &mut this.pages.boxes;
                                     st.rent_open = false;
                                     st.rent_confirm = false;
@@ -781,17 +943,51 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
             return card.child(text("Loading prices from Hetzner…", 13.5, MUTE));
         }
         Some(Reply::Err(e)) => {
-            return card.child(err_text(e.clone())).child(
-                div().flex().child(
-                    button_sm(BtnKind::Default)
-                        .id("bx-prices-retry")
-                        .cursor_pointer()
-                        .child("Try again")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            rpc(this, T_PRICES, box_method::PRICES, json!({}));
-                            cx.notify();
-                        })),
-                ),
+            let no_token = needs_token(e);
+            let why = if no_token {
+                text(
+                    "Renting needs an API token from your own Hetzner project. In the Hetzner console open Security › API tokens and create one with Read & Write. Save it as a file named hcloud-token (no .txt) in the Mellifer folder, then try again.",
+                    13.5,
+                    INK2,
+                )
+                .line_height(ts(20.))
+            } else {
+                err_text(e.clone())
+            };
+            return card.child(why).child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .when(no_token, |d| {
+                        d.child(
+                            button_sm(BtnKind::Default)
+                                .id("bx-hz-console")
+                                .cursor_pointer()
+                                .child("Open Hetzner console")
+                                .on_click(|_: &ClickEvent, _, cx| {
+                                    cx.open_url("https://console.hetzner.cloud/")
+                                }),
+                        )
+                        .child(
+                            button_sm(BtnKind::Default)
+                                .id("bx-hz-folder")
+                                .cursor_pointer()
+                                .child("Open the Mellifer folder")
+                                .on_click(|_: &ClickEvent, _, cx| {
+                                    cx.open_with_system(&mellifer_protocol::home_dir())
+                                }),
+                        )
+                    })
+                    .child(
+                        button_sm(BtnKind::Default)
+                            .id("bx-prices-retry")
+                            .cursor_pointer()
+                            .child("Try again")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                rpc(this, T_PRICES, box_method::PRICES, json!({}));
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         Some(Reply::Ok(val)) => parse_offers(val),
@@ -903,10 +1099,10 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 .id(("bx-loc", ix))
                 .h(px(28.))
                 .px(px(10.))
-                .rounded(px(7.))
+                .rounded(rd(7.))
                 .border_1()
                 .border_color(c(if on { BORDER_STRONG } else { LINE2 }))
-                .when(on, |d| d.bg(c(HI)))
+                .when(on, |d| d.bg(mellifer_ui::selected()))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -934,10 +1130,10 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
                 .gap(px(14.))
                 .px(px(10.))
                 .py(px(9.))
-                .rounded(px(8.))
+                .rounded(rd(8.))
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(HI)))
-                .when(!on, |d| d.hover(|s| s.bg(c(HOVER))))
+                .when(on, |d| d.bg(mellifer_ui::selected()))
+                .when(!on, |d| d.hover(|s| s.bg(mellifer_ui::hover())))
                 .child(radio(on))
                 .child(
                     mono_text(o.server_type.clone(), 13.5, INK)
@@ -1004,121 +1200,173 @@ fn rent_panel(v: &MainView, cx: &mut Context<MainView>) -> Div {
                     .id("bx-rent-next")
                     .cursor_pointer()
                     .child("Continue")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let name = this.inputs.bx.rent_name.read(cx).value().trim().to_string();
-                        let key = this.inputs.bx.rent_key.read(cx).value().trim().to_string();
-                        let st = &mut this.pages.boxes;
-                        st.rent_err = None;
-                        if st.rent_pick.is_none() {
-                            st.rent_err = Some("Pick a server type first.".into());
-                        } else if let Err(e) = remote::validate_box_name(&name) {
-                            st.rent_err = Some(e.to_string());
-                        } else if key.is_empty() {
-                            st.rent_err = Some("Give the public key the box should accept.".into());
-                        } else {
-                            st.rent_name = Some(name);
-                            st.rent_key = key;
-                            st.rent_confirm = true;
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| rent_next(this, cx))),
             ),
     )
     .when_some(st.rent_err.clone(), |d, e| d.child(err_text(e)))
 }
 
-/// Live fleet table column widths: box, status, agents, tools, forwards.
-const LW: [f32; 5] = [230., 150., 80., 250., 170.];
+/// Width of a card's ports.
+const PORTS_W: f32 = 230.;
 
-fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
+/// How often the boxes are asked how busy they are while the page is shown.
+const LOOK: Duration = Duration::from_secs(10);
+
+/// When the page wants to ask again; `None` with nothing to ask.
+pub(super) fn frame_interval(v: &MainView) -> Option<Duration> {
+    let any = v.model.fleet.as_ref().is_some_and(|f| !f.boxes.is_empty());
+    let since = v.pages.boxes.looked.map_or(LOOK, |t| t.elapsed());
+    any.then(|| LOOK.saturating_sub(since).max(Duration::from_millis(50)))
+}
+
+/// Ask every box how busy it is, unless it is still answering.
+pub(super) fn look(v: &mut MainView) {
+    let st = &mut v.pages.boxes;
+    if st.looked.is_some_and(|t| t.elapsed() < LOOK) {
+        return;
+    }
+    st.looked = Some(Instant::now());
+    let fleet = v.model.fleet.clone().unwrap_or_default();
+    for fb in &fleet.boxes {
+        let name = &fb.view.name;
+        let checking = v.pages.boxes.going.as_ref();
+        let busy = checking.is_some_and(|g| g.is(name) && g.running());
+        let t = tag("facts", name);
+        if !fb.view.destination.is_empty() && !fb.installing() && !busy && !pending(v, &t) {
+            rpc(v, &t, method::BOX_FACTS, json!({"name": name}));
+        }
+    }
+}
+
+/// What a box's state is called, and its color.
+fn state_of(fb: &model::FleetBox) -> (&'static str, u32) {
+    match fb.provision.as_deref() {
+        Some("renting") => return ("Renting", INK2),
+        Some("installing") => return ("Setting up", INK2),
+        Some("failed") => return ("Setup failed", RED),
+        _ => {}
+    }
+    match &fb.view.check {
+        None => ("Not checked yet", DIM),
+        Some(ch) if !ch.reachable => ("Can't connect", RED),
+        Some(ch) if ch.ready() => ("Ready", GOOD),
+        Some(_) => ("Needs setup", INK),
+    }
+}
+
+/// `503 GB`, `1.2 GB`.
+fn gb(kb: u64) -> String {
+    let n = kb as f64 / (1024. * 1024.);
+    if n < 9.95 {
+        format!("{n:.1} GB")
+    } else {
+        format!("{n:.0} GB")
+    }
+}
+
+/// What a box is, for its card: label, value, and whether it is a worry.
+/// What the box didn't say is left out.
+fn facts(f: &BoxFacts) -> Vec<(&'static str, String, bool)> {
+    let mut out = Vec::new();
+    let system: Vec<&str> = [&f.system, &f.arch]
+        .into_iter()
+        .filter_map(|x| x.as_deref())
+        .collect();
+    if !system.is_empty() {
+        out.push(("System", system.join(" · "), false));
+    }
+    if let Some(n) = f.cores {
+        let mut s = format!("{n} core{}", if n == 1 { "" } else { "s" });
+        if let Some(l) = f.load {
+            s.push_str(&format!(" · {:.0}% busy", l / n as f32 * 100.));
+        }
+        out.push(("Processor", s, false));
+    }
+    if let Some(all) = f.memory_kb {
+        let s = match f.memory_free_kb {
+            Some(free) => format!("{} free of {}", gb(free), gb(all)),
+            None => gb(all),
+        };
+        out.push(("Memory", s, false));
+    }
+    if let Some(free) = f.disk_free_kb {
+        let s = match f.disk_kb {
+            Some(all) => format!("{} free of {}", gb(free), gb(all)),
+            None => format!("{} free", gb(free)),
+        };
+        out.push(("Disk", s, free < 2 * 1024 * 1024));
+    }
+    out
+}
+
+/// `Claude 2.1.0 · No Codex`.
+fn tools(ch: &BoxCheck) -> String {
+    let claude = ch.claude_found.as_ref().or(ch.claude.as_ref());
+    [("Claude", claude), ("Codex", ch.codex.as_ref())]
+        .map(|(n, x)| match x {
+            Some(x) => format!("{n} {}", short_version(x)),
+            None => format!("No {n}"),
+        })
+        .join(" · ")
+}
+
+fn live_table(v: &MainView, s: &StatusResult, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
     let st = &v.pages.boxes;
-    let head = |t: &'static str, w: f32| text(t, 13., MUTE).w(px(w)).flex_none();
-    let mut t = div().flex_none().flex().flex_col().gap(px(8.)).child(
-        flt_row()
-            .px(px(16.))
-            .pb(px(2.))
-            .child(head("Box", LW[0]))
-            .child(head("Status", LW[1]))
-            .child(head("Agents", LW[2]))
-            .child(head("Tools", LW[3]))
-            .child(head("Forwards", LW[4])),
-    );
+    let mut t = div().flex_none().flex().flex_col().gap(px(8.));
     for (ix, fb) in fleet.boxes.iter().enumerate() {
         let b = &fb.view;
         let name = b.name.clone();
-        let healthy = b.health == BoxHealth::Ok && !fb.installing();
-        let (label, tone) = if fb.installing() {
-            ("installing", Tone::Amb)
-        } else {
-            match b.health {
-                BoxHealth::Ok => ("healthy", Tone::Sage),
-                BoxHealth::Failing => ("failing", Tone::Red),
-                BoxHealth::Unknown => ("unchecked", Tone::Mute),
-            }
-        };
-        let own = !fb.rented();
-        let badge = div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(c(LINE2))
-            .when(own, |d| d.border_dashed())
-            .child(
-                text(
-                    if own { "Your own" } else { "Rented" },
-                    12.,
-                    if own { MUTE } else { INK2 },
-                )
-                .line_height(px(15.)),
-            );
-        let tools: Div = match &b.check {
-            Some(ch) if ch.reachable => {
-                let line = |n: &'static str, x: &Option<String>| {
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(mono_text(n, 12.5, MUTE).w(px(48.)).flex_none())
-                        .child(match x {
-                            Some(x) => mono_text(short_version(x), 12.5, INK2),
-                            None => mono_text("missing", 12.5, RED),
-                        })
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(line("git", &ch.git))
-                    .child(line("claude", &ch.claude))
-                    .child(line("codex", &ch.codex))
-            }
-            Some(ch) => text(
-                ch.error.clone().unwrap_or_else(|| "unreachable".into()),
-                12.5,
-                RED,
-            ),
-            None => text("not checked yet", 12.5, DIM),
-        };
+        // Being created, or failed before it got an address: no ssh yet.
+        let no_ssh = b.destination.is_empty();
         let mut fwd = div().flex().flex_col().gap(px(3.));
-        if b.forwards.is_empty() {
-            fwd = fwd.child(mono_text("none", 12.5, DIM));
-        }
         for (fi, f) in b.forwards.iter().enumerate() {
             let n2 = name.clone();
             let local = f.local_port;
+            let (f1, f2) = (f.clone(), f.clone());
+            let what = match (&f.project, &f.command) {
+                (None, None) => format!("port {}", f.remote_port),
+                (None, Some(c)) => c.clone(),
+                _ => f.label(),
+            };
+            let line = |t: String, color: u32, mono: bool| {
+                if mono {
+                    mono_text(t, 12.5, color)
+                } else {
+                    text(t, 12.5, color)
+                }
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+            };
             fwd = fwd.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(mono_text(
-                        format!(":{} → localhost:{}", f.remote_port, f.local_port),
-                        12.5,
-                        INK2,
-                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("bx-open-{ix}-{fi}")))
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(5.))
+                            .rounded(rd(5.))
+                            .menu(cx, move |_| crate::inspect::port_menu(&f1))
+                            .child(line(what, INK2, false))
+                            .child(line(f.short_address(), MUTE, true))
+                            .when(is_web(f.remote_port, f.command.as_deref()), |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(mellifer_ui::hover()))
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        crate::inspect::open_port(&f2, cx);
+                                    })
+                            }),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("bx-unfwd-{ix}-{fi}")))
+                            .px(px(5.))
+                            .rounded(rd(5.))
+                            .hover(|d| d.bg(mellifer_ui::hover()))
                             .cursor_pointer()
                             .child(mono_text("×", 13., MUTE))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1134,77 +1382,129 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
             );
         }
 
-        let status = div()
-            .w(px(LW[1]))
-            .flex_none()
+        let open = st.detail.as_deref() == Some(name.as_str());
+        let n_open = name.clone();
+        let flip = std::rc::Rc::new(cx.listener(
+            move |this: &mut MainView, _: &ClickEvent, _, cx| {
+                let d = &mut this.pages.boxes.detail;
+                *d = if d.as_deref() == Some(n_open.as_str()) {
+                    None
+                } else {
+                    Some(n_open.clone())
+                };
+                cx.notify();
+            },
+        ));
+        let flip2 = flip.clone();
+        let (label, tone) = state_of(fb);
+        let up = b.check.as_ref().is_some_and(|ch| ch.reachable);
+        let address = if no_ssh {
+            "no address yet".to_string()
+        } else {
+            b.destination.clone()
+        };
+        let title = div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(mellifer_ui::icon("server", 14., MUTE))
+            .child(text(name.clone(), 13., INK).font_weight(FontWeight::MEDIUM))
+            .when(address != name, |d| d.child(mono_text(address, 13., DIM)))
+            .child(text(label, 13., tone))
+            .when_some(b.latency_ms.filter(|_| up), |d, ms| {
+                d.child(text(format!("{ms} ms"), 13., DIM).font_features(super::tnum()))
+            })
+            .when(fb.rented(), |d| d.child(text("Rented", 13., DIM)));
+        let mut cells = Vec::new();
+        if let Some(ch) = b.check.as_ref().filter(|ch| ch.reachable) {
+            cells = ch.facts.as_ref().map(facts).unwrap_or_default();
+            cells.push(("Tools", tools(ch), false));
+            let running = match b.running {
+                0 => "Nothing".to_string(),
+                1 => "1 agent".to_string(),
+                n => format!("{n} agents"),
+            };
+            cells.push(("Running", running, false));
+        }
+        let cells =
+            cells.into_iter().map(|(k, val, bad)| {
+                div().flex().flex_col().child(text(k, 12., DIM)).child(
+                    text(val, 13., if bad { RED } else { INK2 }).font_features(super::tnum()),
+                )
+            });
+        // Everything but the forwards (which have their own clicks) opens
+        // the box's details.
+        let summary = div()
+            .id(("bx-row", ix))
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(ecg(!healthy))
+            .gap(px(6.))
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| flip(ev, window, cx))
+            .child(title)
             .child(
                 div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(24.))
+                    .gap_y(px(8.))
+                    .children(cells),
+            );
+        let top_line = div()
+            .flex()
+            .items_start()
+            .gap(px(20.))
+            .child(summary)
+            .when(!b.forwards.is_empty(), |d| {
+                d.child(fwd.w(px(PORTS_W)).flex_none())
+            })
+            .child(
+                div()
+                    .id(("bx-more", ix))
+                    .ml_auto()
+                    .size(px(28.))
+                    .flex_none()
+                    .rounded(rd(7.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(pill_tone(label, tone))
-                    .when_some(b.latency_ms.filter(|_| healthy), |d, ms| {
-                        d.child(mono_text(format!("{ms} ms"), 12.5, MUTE))
-                    }),
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(mellifer_ui::hover()))
+                    .child(mellifer_ui::icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        14.,
+                        MUTE,
+                    ))
+                    .on_click(move |ev, window, cx| flip2(ev, window, cx)),
             );
 
-        let top_line = flt_row()
-            .items_start()
-            .child(
-                div()
-                    .w(px(LW[0]))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .child(
-                                mono_text(name.clone(), 14.5, INK)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(badge),
-                    )
-                    .child(
-                        mono_text(b.destination.clone(), 12.5, MUTE)
-                            .mt(px(3.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis(),
-                    ),
-            )
-            .child(status)
-            .child(
-                mono_text(
-                    format!(
-                        "{} agent{}",
-                        b.running,
-                        if b.running == 1 { "" } else { "s" }
-                    ),
-                    13.5,
-                    INK,
-                )
-                .w(px(LW[2]))
-                .flex_none(),
-            )
-            .child(tools.w(px(LW[3])).flex_none())
-            .child(fwd.w(px(LW[4])).flex_none());
-
         // Actions.
-        let checking = pending(v, &tag("check", &name));
+        let going = st.going.as_ref().filter(|g| g.in_card && g.is(&name));
+        let checking = going.is_some_and(|g| g.running());
         let n_check = name.clone();
         let n_fwd = name.clone();
         let n_term = name.clone();
+        let n_auto = name.clone();
+        let auto_ports = b.auto_ports;
         let d_term = b.destination.clone();
+        let d_check = b.destination.clone();
         let n_rm = name.clone();
-        let release = fb.hetzner_id.is_some();
-        let mut actions = div()
+        let switching = pending(v, &tag("auto", &name));
+        let removing = pending(v, &tag("remove", &name));
+        let release = fb.hetzner_id.is_some() || (fb.rented() && no_ssh);
+        let rm_label = match (release, fb.hetzner_id.is_some()) {
+            (true, true) => "Release",
+            (true, false) => "Dismiss",
+            _ => "Remove",
+        };
+        let ssh_actions = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1213,16 +1513,11 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
                 button_sm(BtnKind::Default)
                     .id(SharedString::from(format!("bx-check-{ix}")))
                     .cursor_pointer()
+                    .when(checking, |d| d.opacity(0.6))
                     .child(if checking { "Checking…" } else { "Check" })
                     .when(!checking, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            rpc(
-                                this,
-                                &tag("check", &n_check),
-                                method::BOX_CHECK,
-                                json!({"name": n_check}),
-                            );
-                            cx.notify();
+                            super::connect::start(this, Some(&n_check), &d_check, cx);
                         }))
                     }),
             )
@@ -1232,6 +1527,11 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
                     .cursor_pointer()
                     .child("Forward a port")
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pages.boxes.refused = None;
+                        this.inputs
+                            .bx
+                            .port
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                         let st = &mut this.pages.boxes;
                         st.fwd_open = if st.fwd_open.as_deref() == Some(n_fwd.as_str()) {
                             None
@@ -1246,23 +1546,63 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
             )
             .child(
                 button_sm(BtnKind::Default)
+                    .id(SharedString::from(format!("bx-auto-{ix}")))
+                    .cursor_pointer()
+                    .when(switching, |d| d.opacity(0.6))
+                    .child(if auto_ports {
+                        "Auto ports: on"
+                    } else {
+                        "Auto ports: off"
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let t = tag("auto", &n_auto);
+                        if pending(this, &t) {
+                            return;
+                        }
+                        rpc(
+                            this,
+                            &t,
+                            method::BOX_AUTO_PORTS,
+                            json!({"name": n_auto, "on": !auto_ports}),
+                        );
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button_sm(BtnKind::Default)
                     .id(SharedString::from(format!("bx-term-{ix}")))
                     .cursor_pointer()
                     .child("Terminal")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         crate::tabs::open_box_terminal(this, &n_term, &d_term, cx);
                     })),
-            )
-            .child(
-                button_sm(BtnKind::Ghost)
-                    .id(SharedString::from(format!("bx-rm-{ix}")))
-                    .cursor_pointer()
-                    .child(if release { "Release" } else { "Remove" })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.pages.boxes.confirm_rm = Some(n_rm.clone());
-                        cx.notify();
-                    })),
             );
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .when(!no_ssh, |d| d.child(ssh_actions))
+            // Hetzner is still creating it: nothing to release yet.
+            .when(!(no_ssh && fb.installing()), |d| {
+                d.child(
+                    button_sm(BtnKind::Ghost)
+                        .id(SharedString::from(format!("bx-rm-{ix}")))
+                        .child(match (removing, rm_label) {
+                            (true, "Release") => "Releasing…",
+                            (true, _) => "Removing…",
+                            (false, l) => l,
+                        })
+                        .when(!removing, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(mellifer_ui::hover()))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.pages.boxes.confirm_rm = Some(n_rm.clone());
+                                    cx.notify();
+                                }))
+                        }),
+                )
+            });
         if st.fwd_open.as_deref() == Some(name.as_str()) {
             let n_go = name.clone();
             actions = actions
@@ -1286,22 +1626,44 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
             .px(px(16.))
             .border_1()
             .border_color(c(LINE))
-            .rounded(px(13.))
+            .rounded(rd(13.))
             .bg(c(RAI))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(top_line)
-            .child(actions);
+            .hover(|d| d.border_color(c(LINE2)))
+            .child(top_line);
+        // What is wrong and its fix, or the check that is looking.
+        if let Some(g) = going {
+            row = row.child(super::connect::progress(v, g, cx));
+        } else if let Some(ch) = b.check.as_ref().filter(|_| !fb.installing()) {
+            let dest = &b.destination;
+            if let Some(why) = &ch.trouble {
+                row = row.child(super::connect::trouble(v, &name, dest, why, false, cx));
+            } else if !ch.reachable {
+                row = row.children(ch.error.clone().map(err_text));
+            } else if !ch.ready() {
+                row = row.child(super::connect::todo_rows(&name, dest, ch, false, cx));
+            }
+        }
+        // The check has its own buttons.
+        if going.is_none() {
+            row = row.child(actions);
+        }
+        if open {
+            row = row.child(box_detail(v, s, fleet, ix, fb, cx));
+        }
 
-        for kind in ["check", "forward", "remove"] {
-            if let Some(Reply::Err(e)) = reply(v, &tag(kind, &name)) {
-                row = row.child(err_text(e.clone()));
+        for kind in ["forward", "auto", "remove"] {
+            if let Some(e) = failure(v, &tag(kind, &name)) {
+                row = row.child(err_text(e));
             }
         }
         if st.confirm_rm.as_deref() == Some(name.as_str()) {
             let n_yes = name.clone();
-            let msg = if release {
+            let msg = if release && fb.hetzner_id.is_none() {
+                format!("Take {name} off the list? Mellifer has no Hetzner server recorded for it.")
+            } else if release {
                 format!(
                     "Release {name}? This deletes the Hetzner server and its disk, and its billing stops. Work on it that isn't fetched back is lost."
                 )
@@ -1317,7 +1679,7 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
                     .gap(px(10.))
                     .py(px(8.))
                     .px(px(12.))
-                    .rounded(px(9.))
+                    .rounded(rd(9.))
                     .bg(c(REDB))
                     .child(text(msg, 13., INK).flex_1().min_w_0())
                     .child(
@@ -1325,7 +1687,7 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
                             .id(SharedString::from(format!("bx-rm-yes-{ix}")))
                             .cursor_pointer()
                             .text_color(c(RED))
-                            .child(if release { "Release" } else { "Remove" })
+                            .child(rm_label)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let t = tag("remove", &n_yes);
                                 if release {
@@ -1357,6 +1719,152 @@ fn live_table(v: &MainView, fleet: &Fleet, cx: &mut Context<MainView>) -> Div {
         t = t.child(row);
     }
     t
+}
+
+/// An opened box row: how it is reached, which crews may use it, and the
+/// agents on it now.
+fn box_detail(
+    v: &MainView,
+    s: &StatusResult,
+    fleet: &Fleet,
+    ix: usize,
+    fb: &model::FleetBox,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let b = &fb.view;
+    let line = |k: &'static str| {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(text(k, 13., MUTE).w(px(110.)).flex_none())
+    };
+    let now = jiff::Timestamp::now().as_second();
+    let mut d = div()
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .pt(px(12.))
+        .border_t_1()
+        .border_color(c(LINE));
+    if !b.destination.is_empty() {
+        let cmd = format!("ssh {}", b.destination);
+        d = d.child(
+            line("Reached with")
+                .child(mono_text(cmd.clone(), 13., INK2))
+                .child(
+                    button_sm(BtnKind::Ghost)
+                        .id(("bx-copy", ix))
+                        .h(px(24.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(mellifer_ui::hover()))
+                        .child("Copy")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd.clone()));
+                            toast::push(this, "Copied");
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    d = d.child(line("Last check").child(text(
+        match &b.check {
+            Some(ch) => format!("{} · {}", ago(ch.at, now), state_of(fb).0),
+            None => "never".to_string(),
+        },
+        13.,
+        INK2,
+    )));
+
+    // Which crews may place workers here. Only for a box in the store.
+    let mut fails = Vec::new();
+    if !b.destination.is_empty() {
+        let mut crews = line("Crews using it");
+        if s.crews.is_empty() {
+            crews = crews.child(text("No crews yet.", 13., DIM));
+        }
+        for (ci, cv) in s.crews.iter().enumerate() {
+            let crew = cv.crew.name.clone();
+            let cb = fleet
+                .crew_boxes
+                .get(&cv.crew.id)
+                .cloned()
+                .unwrap_or_default();
+            let on = uses_box(&cb, &b.name);
+            let to = flip_box(&cb, &b.name);
+            let t = tag("crew", &crew);
+            fails.extend(failure(v, &t));
+            crews = crews.child(
+                div()
+                    .id(SharedString::from(format!("bx-use-{ix}-{ci}")))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(rd(7.))
+                    .border_1()
+                    .border_color(c(if on { BORDER_STRONG } else { LINE2 }))
+                    .when(on, |d| d.bg(mellifer_ui::selected()))
+                    .when(pending(v, &t), |d| d.opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(text(
+                        format!("{crew} · {}", if on { "on" } else { "off" }),
+                        12.5,
+                        if on { INK } else { MUTE },
+                    ))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !pending(this, &tag("crew", &crew)) {
+                            place_crew(this, &crew, &to);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        d = d.child(crews);
+    }
+    for e in fails {
+        d = d.child(err_text(e));
+    }
+
+    let mut runs = line("Agents now");
+    let live = runs_on(s, fleet, &b.name);
+    if live.is_empty() {
+        runs = runs.child(text("none", 13., DIM));
+    }
+    for (id, title) in live {
+        runs = runs.child(
+            div()
+                .id(SharedString::from(format!("bx-run-{id}")))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(rd(7.))
+                .border_1()
+                .border_color(c(LINE2))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(mellifer_ui::hover()))
+                .child(text(title, 12.5, INK2))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.go(Page::Session, cx);
+                    this.select(format!("run:{id}"), cx);
+                })),
+        );
+    }
+    d.child(runs)
+}
+
+/// The runs going on box `name` now: id and title.
+fn runs_on(s: &StatusResult, fleet: &Fleet, name: &str) -> Vec<(Id, String)> {
+    s.crews
+        .iter()
+        .flat_map(|cv| &cv.goals)
+        .flat_map(|g| &g.runs)
+        .filter(|r| r.status == RunStatus::Running)
+        .filter(|r| fleet.run_boxes.get(&r.id).is_some_and(|b| b == name))
+        .map(|r| (r.id, r.title.clone()))
+        .collect()
 }
 
 // ------------------------------------------------------------------ demo
@@ -1561,8 +2069,8 @@ fn render_demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let right = div()
         .flex()
         .gap(px(8.))
-        .child(button(BtnKind::Default).child("Connect your own"))
-        .child(button(BtnKind::Primary).child("Rent a box"));
+        .child(button_sm(BtnKind::Default).child("Connect your own"))
+        .child(button_sm(BtnKind::Primary).child("Rent a box"));
     let sub = format!(
         "{} boxes · {} rented from Mellifer · €{} a month",
         FLEET.len(),
@@ -1572,7 +2080,7 @@ fn render_demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
 
     let body = rank("boxes-rank")
         .child(this_computer(st, pc_awake, cx))
-        .child(kpis(vec![
+        .children(kpis(vec![
             kpi(
                 "Running now",
                 (FLEET.len() - asleep).to_string(),
@@ -1607,7 +2115,7 @@ fn render_demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
 }
 
 /// `.panel h4`: 15px semibold.
-fn h4(t: impl Into<SharedString>) -> Div {
+pub(super) fn h4(t: impl Into<SharedString>) -> Div {
     text(t, 15., INK).font_weight(FontWeight::SEMIBOLD)
 }
 
@@ -1616,7 +2124,7 @@ fn pc_icon() -> Div {
     div()
         .size(px(40.))
         .flex_none()
-        .rounded(px(10.))
+        .rounded(rd(10.))
         .bg(c(SAGEB))
         .flex()
         .flex_col()
@@ -1627,7 +2135,7 @@ fn pc_icon() -> Div {
             div()
                 .w(px(15.))
                 .h(px(10.))
-                .rounded(px(1.5))
+                .rounded(rd(1.5))
                 .border(px(1.5))
                 .border_color(c(SAGE)),
         )
@@ -1769,10 +2277,10 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                     .mt(px(4.))
                     .flex()
                     .flex_col()
-                    .child(text("Their own worktrees", 13., INK2).line_height(px(22.)))
-                    .child(text("~/code/acme (read only)", 13., INK2).line_height(px(22.)))
+                    .child(text("Their own worktrees", 13., INK2).line_height(ts(22.)))
+                    .child(text("~/code/acme (read only)", 13., INK2).line_height(ts(22.)))
                     .children((0..st.folders).map(|_| {
-                        text("~/Documents/specs (read only)", 13., INK2).line_height(px(22.))
+                        text("~/Documents/specs (read only)", 13., INK2).line_height(ts(22.))
                     }))
                     .child(
                         text(
@@ -1780,7 +2288,7 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                             13.,
                             DIM,
                         )
-                        .line_height(px(22.)),
+                        .line_height(ts(22.)),
                     ),
             )
             .child(
@@ -1816,7 +2324,7 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                 .py(px(9.))
                 .px(px(12.))
                 .mb(px(6.))
-                .rounded(px(10.))
+                .rounded(rd(10.))
                 .bg(c(ATT_BG))
                 .child(div().size(px(8.)).rounded_full().bg(c(SAGE)))
                 .child(mono_text(b.n, 14., INK).font_weight(FontWeight::SEMIBOLD))
@@ -1855,7 +2363,7 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
 
     div()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(c(PCP_BORDER))
         .py(px(16.))
@@ -1884,7 +2392,7 @@ fn this_computer(st: &State, awake: bool, cx: &mut Context<MainView>) -> Div {
                                     MUTE,
                                 ))
                                 .child(if awake {
-                                    text("awake", 13., SAGE)
+                                    text("awake", 13., GOOD)
                                 } else {
                                     text("asleep", 13., DIM)
                                 }),
@@ -1964,7 +2472,7 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
         let badge = div()
             .px(px(8.))
             .py(px(2.))
-            .rounded(px(6.))
+            .rounded(rd(6.))
             .border_1()
             .border_color(c(LINE2))
             .when(own, |d| d.border_dashed())
@@ -1974,7 +2482,7 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
                     12.,
                     if own { MUTE } else { INK2 },
                 )
-                .line_height(px(15.)),
+                .line_height(ts(15.)),
             );
         let status = if sleeping {
             "Asleep".to_string()
@@ -1997,19 +2505,19 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
             div()
                 .id(("bx-sleep", ix))
                 .size(px(32.))
-                .rounded(px(8.))
+                .rounded(rd(8.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|d| d.bg(c(HI)))
+                .hover(|d| d.bg(mellifer_ui::hover()))
                 .map(|d| {
                     if sleeping {
                         d.child(mellifer_ui::icon("chevron-right", 16., MUTE))
                     } else {
                         d.gap(px(3.))
-                            .child(div().w(px(3.)).h(px(11.)).rounded(px(1.)).bg(c(MUTE)))
-                            .child(div().w(px(3.)).h(px(11.)).rounded(px(1.)).bg(c(MUTE)))
+                            .child(div().w(px(3.)).h(px(11.)).rounded(rd(1.)).bg(c(MUTE)))
+                            .child(div().w(px(3.)).h(px(11.)).rounded(rd(1.)).bg(c(MUTE)))
                     }
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2035,7 +2543,7 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
                 .px(px(16.))
                 .border_1()
                 .border_color(c(LINE))
-                .rounded(px(13.))
+                .rounded(rd(13.))
                 .bg(c(RAI))
                 .child(
                     div()
@@ -2083,7 +2591,7 @@ fn fleet_table(st: &State, cx: &mut Context<MainView>) -> Div {
 
 /// `canvas.ecg`: a heartbeat line, 110×26, drawn once (the prototype animates it).
 fn ecg(sleeping: bool) -> impl IntoElement {
-    let col = if sleeping { SLEEP_DOT } else { SAGE };
+    let col = if sleeping { SLEEP_DOT } else { GOOD };
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -2215,7 +2723,7 @@ fn price_panel(st: &State, cx: &mut Context<MainView>) -> Div {
                         .flex_none(),
                 )
                 .child(server)
-                .child(cell(specs.into(), None, INK2, false, false).text_size(px(13.)))
+                .child(cell(specs.into(), None, INK2, false, false).text_size(ts(13.)))
                 .child(cost_cell)
                 .child(cell(
                     format!("€{}", thousands(price)),
@@ -2273,7 +2781,7 @@ fn price_panel(st: &State, cx: &mut Context<MainView>) -> Div {
 
     div()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(c(LINE))
         .py(px(16.))
@@ -2423,10 +2931,66 @@ mod tests {
     fn live_box_is_this_mac() {
         let b = live_box(&status());
         assert_eq!(b.title, "mac · this computer");
-        assert_eq!(b.sub, "melliferd 0.1.0 · local socket ·");
+        assert_eq!(b.sub, "Mellifer's background service 0.1.0 ·");
         assert!(b.awake);
         assert_eq!(b.running_runs, 2);
         assert_eq!(b.crews, vec![("stats crew".into(), "/tmp/stats".into())]);
+    }
+
+    fn cb(run_mode: remote::RunMode, boxes: &[&str]) -> CrewBoxes {
+        CrewBoxes {
+            boxes: boxes.iter().map(|b| b.to_string()).collect(),
+            run_mode,
+        }
+    }
+
+    #[test]
+    fn crew_switch_moves_work_off_and_back() {
+        let here = mellifer_sys::THIS_MACHINE;
+        use remote::RunMode::*;
+        let all = vec!["a".to_string(), "b".to_string()];
+        // Nowhere else to run: refused.
+        assert_eq!(flip_here(&cb(Local, &[]), &[]), None);
+        // Off: the crew's own boxes, else every healthy one.
+        let off = flip_here(&cb(Local, &[]), &all).unwrap();
+        assert_eq!(off, cb(Box, &["a", "b"]));
+        assert!(!runs_here(&off));
+        assert_eq!(
+            flip_here(&cb(Overflow, &["a"]), &all),
+            Some(cb(Box, &["a"]))
+        );
+        // Back on: here first, then the same boxes.
+        assert_eq!(flip_here(&off, &[]), Some(cb(Overflow, &["a", "b"])));
+        assert_eq!(
+            placement(&cb(Overflow, &["a", "b"])),
+            format!("First {here}, then a, b")
+        );
+        assert_eq!(placement(&off), "Only on a, b");
+        assert_eq!(placement(&cb(Local, &["a"])), format!("Only on {here}"));
+    }
+
+    #[test]
+    fn crew_chip_adds_and_removes_one_box() {
+        use remote::RunMode::*;
+        // A local crew doesn't pick up boxes it had listed before.
+        assert_eq!(flip_box(&cb(Local, &["b"]), "a"), cb(Overflow, &["a"]));
+        assert_eq!(flip_box(&cb(Box, &["b"]), "a"), cb(Box, &["b", "a"]));
+        assert_eq!(flip_box(&cb(Box, &["b", "a"]), "a"), cb(Box, &["b"]));
+        // Without its last box it runs here.
+        assert_eq!(flip_box(&cb(Box, &["a"]), "a"), cb(Local, &[]));
+    }
+
+    #[test]
+    fn runs_on_a_box_are_the_live_ones() {
+        let fleet = Fleet {
+            run_boxes: [(1, "a".to_string()), (2, "a".into()), (3, "b".into())].into(),
+            ..Default::default()
+        };
+        assert_eq!(runs_on(&status(), &fleet, "a"), vec![(2, "t".to_string())]);
+        assert_eq!(ago(100, 90), "just now");
+        assert_eq!(ago(0, 300), "5 min ago");
+        assert_eq!(ago(0, 90_000), "1 day ago");
+        assert!(needs_token("Set HCLOUD_TOKEN or a file"));
     }
 
     #[test]
@@ -2446,6 +3010,35 @@ mod tests {
         assert_eq!(eur(9.), "€9");
         assert_eq!(eur(9.5), "€9.50");
         assert_eq!(eur(1299.), "€1,299");
+    }
+
+    #[test]
+    fn a_card_says_what_the_box_said() {
+        let f = BoxFacts {
+            system: Some("Ubuntu 24.04".into()),
+            arch: Some("x86_64".into()),
+            cores: Some(4),
+            load: Some(1.),
+            memory_kb: Some(16 * 1024 * 1024),
+            memory_free_kb: Some(2 * 1024 * 1024),
+            disk_free_kb: Some(1024 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(
+            facts(&f),
+            [
+                ("System", "Ubuntu 24.04 · x86_64".to_string(), false),
+                ("Processor", "4 cores · 25% busy".into(), false),
+                ("Memory", "2.0 GB free of 16 GB".into(), false),
+                ("Disk", "1.0 GB free".into(), true),
+            ]
+        );
+        assert_eq!(facts(&BoxFacts::default()), []);
+        let ch = BoxCheck {
+            claude_found: Some("2.1.0 (Claude Code)".into()),
+            ..Default::default()
+        };
+        assert_eq!(tools(&ch), "Claude 2.1.0 · No Codex");
     }
 
     #[test]

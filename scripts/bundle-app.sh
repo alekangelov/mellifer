@@ -6,6 +6,8 @@ profile="${1:-release}"
 if [ "$profile" = release ]; then cargo build --release -p mellifer-app -p mellifer-daemon -p mellifer-cli; else cargo build -p mellifer-app -p mellifer-daemon -p mellifer-cli; fi
 out="target/$profile/Mellifer.app"
 mkdir -p "$out/Contents/MacOS"
+sh scripts/box-helper.sh "target/$profile"
+cp -R "target/$profile/box" "$out/Contents/MacOS/"
 for bin in mellifer-app melliferd mellifer; do cp "target/$profile/$bin" "$out/Contents/MacOS/"; done
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$out/Contents/Info.plist" <<PLIST

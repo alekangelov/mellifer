@@ -23,8 +23,9 @@ tree, no session tabs, no decision cards, no composer, no files panel, no status
 | `--ink2` | #D4D4CE | secondary text |
 | `--mute` | #A8A8A2 | muted text |
 | `--dim` | #8F8F89 | dim text, meta |
-| `--sage` | #A7C9AE | accent: working, success |
-| `--sageb` | #1E2A21 | accent background |
+| `--sage` | #F5A524 | accent: working, chosen. The user picks it in Settings |
+| `--sageb` | #2A1C06 | accent background, mixed from the accent |
+| (none) `GOOD` | #6CC58C | healthy or done, the same with every accent |
 | `--red` | #E59C90 | error, tests red |
 | `--redb` | #2C1A17 | error background |
 
@@ -80,5 +81,8 @@ take it yourself from prototype.html at 1440×900).
   "Open terminal"). Real approvals need a permission-prompt bridge later (`--permission-prompts host`).
 - **Goal view** (right switcher "Goal"): the crew chat + goal progress belong here, not in the
   right panel by default.
+- **Not like the prototype, on purpose (the user's choice, 2026-12-26):** Conversation, Terminal,
+  Browser and History are not fixed labels on the right. Each is a tab of the project, as many as
+  you like, in panes that split right and down.
 - **Terminal tab**: an alacritty_terminal pane sized to the panel (not a fixed 100×30).
 - **Status bar**: from `status` (running, queued, needs-you count, today's spend).

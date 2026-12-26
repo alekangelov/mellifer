@@ -96,7 +96,7 @@ fn check_mode(_path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

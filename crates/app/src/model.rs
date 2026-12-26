@@ -1,7 +1,18 @@
 //! What the window shows, independent of GPUI. `Model::demo()` is the
 //! prototype's default screen; `live.rs` builds the same shape from the daemon.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::SharedString;
+use mellifer_core::{GoalStatus, Run, RunStatus};
+use mellifer_protocol::{CrewView, GoalView};
 use mellifer_ui::Dot;
+
+/// Selection key of the computer the app runs on. Boxes are `box:<name>`,
+/// crews `crew:<name>`, runs `run:<id>`.
+pub const HOST_KEY: &str = "host:";
 
 #[derive(Debug, Clone, Default)]
 pub struct Model {
@@ -13,9 +24,15 @@ pub struct Model {
     pub session: Option<SessionView>,
     pub files: Vec<FileRow>,
     pub files_root: String,
+    /// Live: the paths behind `files` and what changed, for the inspector.
+    pub tree: Option<std::sync::Arc<Tree>>,
     pub status: StatusBar,
     /// Set when the daemon could not be reached.
     pub offline: Option<String>,
+    /// Live: why the last talk with the daemon failed; cleared when it answers.
+    pub trouble: Option<String>,
+    /// Live: the agent each crew's workers run on, by crew name.
+    pub crew_agents: std::collections::BTreeMap<String, mellifer_core::Agent>,
     /// Running with `--demo`: pages show the prototype's data.
     pub demo: bool,
     /// The daemon's latest `status`, for the pages that show live data.
@@ -36,6 +53,15 @@ pub struct Fleet {
     pub run_boxes: std::collections::BTreeMap<mellifer_core::Id, String>,
     /// Crew id → its boxes and run mode.
     pub crew_boxes: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::CrewBoxes>,
+    /// Folders and the chats and terminals in them.
+    pub projects: Vec<mellifer_protocol::ProjectView>,
+    /// Prompts, project settings, pairs of chats and schedules.
+    pub library: mellifer_protocol::library::Library,
+    /// How chats ended that the user hasn't looked at since.
+    pub unread: Vec<mellifer_protocol::ChatEnd>,
+    /// What the chats and runs at work do right now.
+    pub chats_now: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::Now>,
+    pub runs_now: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::Now>,
 }
 
 impl Fleet {
@@ -61,6 +87,20 @@ impl FleetBox {
         matches!(self.provision.as_deref(), Some("renting" | "installing"))
     }
 
+    /// Chats and terminals work there. A crew may still want more of it.
+    pub fn usable(&self) -> bool {
+        let agent = |c: &mellifer_core::BoxCheck| {
+            c.claude.is_some() || c.claude_found.is_some() || c.codex.is_some()
+        };
+        !self.installing()
+            && (self.view.health == mellifer_protocol::BoxHealth::Ok
+                || self
+                    .view
+                    .check
+                    .as_ref()
+                    .is_some_and(|c| c.reachable && agent(c)))
+    }
+
     pub fn rented(&self) -> bool {
         self.hetzner_id.is_some() || self.provision.is_some()
     }
@@ -79,9 +119,9 @@ impl FleetBox {
             (_, _) if self.view.check.as_ref().is_some_and(|c| !c.reachable) => {
                 "unreachable".into()
             }
-            (BoxHealth::Failing, _) => "failing".into(),
-            (BoxHealth::Ok, Some(ms)) => format!("{ms} ms"),
-            (BoxHealth::Ok, None) => "healthy".into(),
+            (BoxHealth::Failing, _) if !self.usable() => "not ready".into(),
+            (_, Some(ms)) => format!("{ms} ms"),
+            (_, None) => "ready".into(),
         }
     }
 }
@@ -96,6 +136,8 @@ pub enum Reply {
 
 #[derive(Debug, Clone)]
 pub struct BoxRow {
+    /// Selection key (live mode).
+    pub key: Option<String>,
     pub name: String,
     pub meta: String,
     /// Unreachable or failing: the sidebar square is dimmed.
@@ -105,8 +147,10 @@ pub struct BoxRow {
 
 #[derive(Debug, Clone)]
 pub struct ProjectRow {
-    /// Selection key for the crew chat (live mode).
+    /// Selection key: the project, or the crew chat (live mode).
     pub key: Option<String>,
+    /// Set for a project, not for a crew.
+    pub id: Option<mellifer_core::Id>,
     pub name: String,
     pub count: Option<usize>,
     pub sessions: Vec<SessionRow>,
@@ -128,7 +172,11 @@ pub struct SessionView {
     pub title: String,
     pub dot: Option<Dot>,
     pub subtitle: String,
-    pub feed: Vec<FeedItem>,
+    /// Project and cost of a chat, shown instead of `subtitle`.
+    pub place: String,
+    pub feed: Arc<Vec<FeedItem>>,
+    /// The event each entry of a chat's feed comes from.
+    pub seqs: Arc<Vec<i64>>,
     pub decision: Option<Decision>,
     pub model_label: String,
     pub worktree: String,
@@ -144,13 +192,21 @@ pub struct SessionView {
     /// What the session was asked to do (first line of the terminal demo).
     pub asked: String,
     /// Checkpoints for the History tab, oldest first.
-    pub turns: Vec<Turn>,
+    pub turns: Arc<Vec<Turn>>,
     /// Dev servers the prototype shows for this session (demo only; live
     /// mode scans the worktree's listening ports).
     pub ports: Vec<(u16, String)>,
     /// Set when the run is on a box: the Terminal tab opens an ssh shell
     /// there instead of a local one.
     pub remote: Option<RemoteShell>,
+    /// Messages that wait for the answer being written.
+    pub waiting: Vec<mellifer_protocol::Waiting>,
+    /// The usage limit is used up: when the chat goes on by itself.
+    pub resumes_at: Option<i64>,
+    /// When the agent was last given something to do (unix seconds).
+    pub since: Option<i64>,
+    /// What a chat's agent does right now, read with its feed.
+    pub now: Option<mellifer_protocol::Now>,
 }
 
 /// Where a run on a box lives, for the Terminal tab.
@@ -193,16 +249,19 @@ pub fn turns_from_feed(feed: &[FeedItem]) -> Vec<Turn> {
     for item in feed {
         match item {
             FeedItem::Tool {
-                ok,
+                state,
                 name,
                 target,
                 meta,
             } => {
                 out.push(Turn {
-                    kind: name.clone(),
-                    target: target.clone(),
-                    meta: meta.clone(),
-                    tone: if *ok { Tone::Ok } else { Tone::Bad },
+                    kind: name.to_string(),
+                    target: target.to_string(),
+                    meta: meta.to_string(),
+                    tone: match state {
+                        ToolState::Failed => Tone::Bad,
+                        _ => Tone::Ok,
+                    },
                     said: lead.take(),
                     diff: Vec::new(),
                 });
@@ -217,10 +276,11 @@ pub fn turns_from_feed(feed: &[FeedItem]) -> Vec<Turn> {
                         s.push('\n');
                         s.push_str(t);
                     }
-                    None => *slot = Some(t.clone()),
+                    None => *slot = Some(t.to_string()),
                 }
             }
-            FeedItem::User(_) | FeedItem::System(_) => {}
+            FeedItem::User(_) | FeedItem::Files(_) | FeedItem::System(_) | FeedItem::End { .. } => {
+            }
         }
     }
     out
@@ -237,18 +297,40 @@ fn turn(kind: &str, target: &str, meta: &str, tone: Tone, said: Option<&str>) ->
     }
 }
 
+/// How far a tool call got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    /// Called, and no result yet.
+    Running,
+    Ok,
+    Failed,
+    /// The turn ended before a result came.
+    Stopped,
+}
+
+/// Its texts are shared: the whole feed is copied for each piece of an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeedItem {
-    User(String),
+    User(SharedString),
+    /// Paths of the images and files sent with the message after it.
+    Files(Vec<String>),
     Tool {
-        ok: bool,
-        name: String,
-        target: String,
-        meta: String,
+        state: ToolState,
+        name: SharedString,
+        target: SharedString,
+        meta: SharedString,
     },
     /// Agent prose; text between backticks renders as a code chip.
-    Prose(String),
-    System(String),
+    Prose(SharedString),
+    System(SharedString),
+    /// The end of an answer: what it cost, or why it ended early.
+    End {
+        text: SharedString,
+        /// The user stopped it.
+        stopped: bool,
+        /// The agent's own word for the reason, when `text` doesn't have it.
+        code: Option<SharedString>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +348,8 @@ pub struct Decision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileRow {
     pub indent: f32,
+    /// Path from the root of the tree, `/`-separated (live mode).
+    pub path: String,
     pub name: String,
     pub kind: FileKind,
     /// Git marker shown at the right (M, A, D).
@@ -279,8 +363,123 @@ pub enum FileKind {
     Ignored,
 }
 
+/// Where the inspector's files come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesSrc {
+    /// A folder: the crew's repository or one of its worktrees.
+    Dir { repo: PathBuf, dir: PathBuf },
+    /// A branch whose worktree is not here (it is gone, or on a box).
+    Branch { repo: PathBuf, branch: String },
+    /// The folder of a project on a box, which only the daemon can reach.
+    Box {
+        project: mellifer_core::Id,
+        name: String,
+        dir: String,
+    },
+}
+
+/// Every path of a session's worktree, and what changed in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tree {
+    pub src: FilesSrc,
+    /// The commit the changes are measured against, when there is one.
+    pub base: Option<String>,
+    /// Sorted, `/`-separated.
+    pub paths: Vec<String>,
+    /// Sorted by path.
+    pub changed: Vec<Change>,
+    /// Why there is nothing to show.
+    pub note: Option<String>,
+}
+
+/// One changed file against [`Tree::base`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    /// `M`, `A` or `D`.
+    pub mark: char,
+    /// Lines added and removed; `None` for binary and untracked files.
+    pub lines: Option<(u32, u32)>,
+    pub untracked: bool,
+}
+
+/// Most rows the file tree draws.
+pub const MAX_ROWS: usize = 400;
+
+/// The file tree with the folders in `open` toggled. A folder starts open
+/// when something in it changed.
+pub fn tree_rows(tree: &Tree, open: &HashMap<String, bool>) -> Vec<FileRow> {
+    let mut rows = Vec::new();
+    walk("", 0, &tree.paths, &tree.changed, open, &mut rows);
+    rows.truncate(MAX_ROWS);
+    rows
+}
+
+/// The entries of the sorted `v` whose path starts with `prefix`.
+fn under<'a, T>(v: &'a [T], prefix: &str, path: impl Fn(&T) -> &str) -> &'a [T] {
+    let a = v.partition_point(|x| path(x) < prefix);
+    let n = v[a..].partition_point(|x| path(x).starts_with(prefix));
+    &v[a..a + n]
+}
+
+fn walk(
+    prefix: &str,
+    depth: usize,
+    paths: &[String],
+    changed: &[Change],
+    toggled: &HashMap<String, bool>,
+    rows: &mut Vec<FileRow>,
+) {
+    let mut dirs: std::collections::BTreeSet<&str> = Default::default();
+    let mut files: Vec<&str> = Vec::new();
+    for p in under(paths, prefix, |p| p.as_str()) {
+        let rest = &p[prefix.len()..];
+        match rest.split_once('/') {
+            Some((d, _)) => {
+                dirs.insert(d);
+            }
+            None => files.push(rest),
+        }
+    }
+    for d in dirs {
+        if rows.len() > MAX_ROWS {
+            return;
+        }
+        let sub = format!("{prefix}{d}/");
+        let has = !under(changed, &sub, |c| c.path.as_str()).is_empty();
+        let open = toggled.get(&sub).copied().unwrap_or(has);
+        rows.push(FileRow {
+            indent: 8. + 14. * depth as f32,
+            path: sub.clone(),
+            name: crate::box_files::shown(d),
+            kind: FileKind::Dir { open },
+            marker: None,
+        });
+        if open {
+            walk(&sub, depth + 1, paths, changed, toggled, rows);
+        }
+    }
+    for f in files {
+        let full = format!("{prefix}{f}");
+        rows.push(FileRow {
+            indent: 20. + 14. * depth as f32,
+            name: crate::box_files::shown(f),
+            kind: FileKind::File,
+            marker: changed
+                .binary_search_by(|c| c.path.as_str().cmp(full.as_str()))
+                .ok()
+                .map(|i| changed[i].mark),
+            path: full,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StatusBar {
+    /// The daemon isn't answering.
+    pub down: bool,
+    /// It runs, but it doesn't answer.
+    pub stuck: bool,
     pub online: String,
     pub working: usize,
     pub need: usize,
@@ -302,6 +501,7 @@ fn sess(name: &str, dot: Dot, state: &str, chip: bool) -> SessionRow {
 fn dir(indent: f32, name: &str, open: bool) -> FileRow {
     FileRow {
         indent,
+        path: String::new(),
         name: name.into(),
         kind: FileKind::Dir { open },
         marker: None,
@@ -311,6 +511,7 @@ fn dir(indent: f32, name: &str, open: bool) -> FileRow {
 fn file(indent: f32, name: &str, marker: Option<char>) -> FileRow {
     FileRow {
         indent,
+        path: String::new(),
         name: name.into(),
         kind: FileKind::File,
         marker,
@@ -320,6 +521,7 @@ fn file(indent: f32, name: &str, marker: Option<char>) -> FileRow {
 fn ignored(name: &str) -> FileRow {
     FileRow {
         indent: 8.,
+        path: String::new(),
         name: name.into(),
         kind: FileKind::Ignored,
         marker: None,
@@ -328,7 +530,7 @@ fn ignored(name: &str) -> FileRow {
 
 fn tool(name: &str, target: &str, meta: &str) -> FeedItem {
     FeedItem::Tool {
-        ok: true,
+        state: ToolState::Ok,
         name: name.into(),
         target: target.into(),
         meta: meta.into(),
@@ -336,9 +538,113 @@ fn tool(name: &str, target: &str, meta: &str) -> FeedItem {
 }
 
 impl Model {
+    /// The selected run, with its crew and goal (live mode).
+    pub fn cur_run(&self) -> Option<(&CrewView, &GoalView, &Run)> {
+        let id: i64 = self
+            .selected
+            .as_deref()?
+            .strip_prefix("run:")?
+            .parse()
+            .ok()?;
+        self.live.as_deref()?.crews.iter().find_map(|cv| {
+            cv.goals
+                .iter()
+                .find_map(|g| g.runs.iter().find(|r| r.id == id).map(|r| (cv, g, r)))
+        })
+    }
+
+    /// The selected crew, or the selected run's crew (live mode).
+    pub fn cur_crew(&self) -> Option<&CrewView> {
+        if let Some((cv, _, _)) = self.cur_run() {
+            return Some(cv);
+        }
+        let name = self.selected.as_deref()?.strip_prefix("crew:")?;
+        self.live
+            .as_deref()?
+            .crews
+            .iter()
+            .find(|c| c.crew.name == name)
+    }
+
+    /// The selected project, or the project of the selected chat or terminal
+    /// and that session.
+    pub fn cur_project(
+        &self,
+    ) -> Option<(
+        &mellifer_protocol::ProjectView,
+        Option<&mellifer_core::Session>,
+    )> {
+        let sel = self.selected.as_deref()?;
+        let projects = &self.fleet.as_deref()?.projects;
+        if let Some(id) = sel.strip_prefix("project:") {
+            let id: i64 = id.parse().ok()?;
+            return projects
+                .iter()
+                .find(|p| p.project.id == id)
+                .map(|p| (p, None));
+        }
+        let id = crate::projects::session_id(sel)?;
+        projects.iter().find_map(|p| {
+            let s = p.sessions.iter().find(|s| s.id == id)?;
+            Some((p, Some(s)))
+        })
+    }
+
+    /// The machine selected in the sidebar: its box, or `None` inside for
+    /// this computer.
+    pub fn cur_box(&self) -> Option<Option<&FleetBox>> {
+        let sel = self.selected.as_deref()?;
+        if sel == HOST_KEY {
+            return self.live.is_some().then_some(None);
+        }
+        let name = sel.strip_prefix("box:")?;
+        self.fleet.as_deref()?.find(name).map(Some)
+    }
+
+    /// What needs you, as selection keys: what `N` steps through. Live, it is
+    /// what the daemon counts in `needs_you` (paused goals and stopped runs),
+    /// then the unread chats, those that wait before those that are done.
+    pub fn need_keys(&self) -> Vec<String> {
+        let Some(st) = self.live.as_deref() else {
+            return self
+                .boxes
+                .iter()
+                .flat_map(|b| &b.projects)
+                .flat_map(|p| &p.sessions)
+                .filter(|s| matches!(s.dot, Dot::Needs | Dot::Red))
+                .map(|s| s.key.clone())
+                .collect();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for cv in &st.crews {
+            for g in cv.goals.iter().filter(|g| g.goal.status.is_open()) {
+                let stopped = g.runs.iter().filter(|r| r.status == RunStatus::Stopped);
+                let mut keys: Vec<String> = stopped.map(|r| format!("run:{}", r.id)).collect();
+                if g.goal.status == GoalStatus::Paused {
+                    keys.truncate(1);
+                    if keys.is_empty() {
+                        keys.push(format!("crew:{}", cv.crew.name));
+                    }
+                }
+                for k in keys {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        let unread = self.fleet.iter().flat_map(|f| &f.unread);
+        let (done, wait): (Vec<_>, Vec<_>) =
+            unread.partition(|e| e.how == mellifer_core::ends::How::Done);
+        let chats = wait.into_iter().chain(done);
+        out.extend(chats.map(|e| format!("chat:{}", e.session_id)));
+        out
+    }
+
     /// The prototype's default screen (docs/prototype.html, Session view).
     pub fn demo() -> Model {
         let s = |x: &str| x.to_string();
+        let text = |x: &str| SharedString::from(x.to_string());
         Model {
             demo: true,
             live: None,
@@ -350,18 +656,21 @@ impl Model {
             review_badge: Some(6),
             boxes: vec![
                 BoxRow {
+                    key: None,
                     name: s("alek-mac"),
                     down: false,
                     meta: s("this Mac"),
                     projects: vec![],
                 },
                 BoxRow {
+                    key: None,
                     name: s("gpu-box"),
                     down: false,
                     meta: s("RTX PRO 6000 · 62%"),
                     projects: vec![
                         ProjectRow {
                             key: None,
+                            id: None,
                             name: s("api-server"),
                             count: Some(1),
                             sessions: vec![
@@ -373,6 +682,7 @@ impl Model {
                         },
                         ProjectRow {
                             key: None,
+                            id: None,
                             name: s("web"),
                             count: Some(2),
                             sessions: vec![
@@ -383,11 +693,13 @@ impl Model {
                     ],
                 },
                 BoxRow {
+                    key: None,
                     name: s("build-box"),
                     down: false,
                     meta: s("CPU · 20%"),
                     projects: vec![ProjectRow {
                         key: None,
+                        id: None,
                         name: s("ml-evals"),
                         count: None,
                         sessions: vec![
@@ -397,6 +709,7 @@ impl Model {
                     }],
                 },
                 BoxRow {
+                    key: None,
                     name: s("web-box"),
                     down: false,
                     meta: s("Work Pro · idle"),
@@ -405,27 +718,31 @@ impl Model {
             ],
             selected: Some(s("fix-auth-redirect")),
             session: Some(SessionView {
+                seqs: Default::default(),
+                place: String::new(),
+                since: None,
+                now: None,
                 title: s("fix-auth-redirect"),
                 dot: Some(Dot::Needs),
                 subtitle: s("gpu-box / api-server · Claude Opus"),
-                feed: vec![
-                    FeedItem::User(s(
+                feed: Arc::new(vec![
+                    FeedItem::User(text(
                         "Login redirects loop forever once the session cookie expires. Find the cause, fix it, then run the auth tests and the login smoke test.",
                     )),
                     tool("Read", "src/auth/middleware.ts", "184 lines"),
-                    FeedItem::Prose(s(
+                    FeedItem::Prose(text(
                         "The middleware treats `/login` like any protected route.",
                     )),
                     tool("Read", "src/auth/session.ts", "96 lines"),
                     tool("Edit", "src/auth/middleware.ts", "+12 −4"),
-                    FeedItem::Prose(s("I’ll skip auth routes and cap the redirect depth.")),
+                    FeedItem::Prose(text("I’ll skip auth routes and cap the redirect depth.")),
                     tool("Edit", "test/auth.spec.ts", "+12"),
                     tool("Bash", "pnpm test auth", "14 passed"),
-                    FeedItem::Prose(s(
+                    FeedItem::Prose(text(
                         "Auth tests pass. The smoke test creates a checkout session, so I’ve asked for `stripe-test`.",
                     )),
-                    FeedItem::System(s("Mira joined and is watching")),
-                ],
+                    FeedItem::System(text("Mira joined and is watching")),
+                ]),
                 decision: Some(Decision {
                     pill: s("Requires approval"),
                     waiting: s("waiting 6m 12s"),
@@ -467,7 +784,7 @@ impl Model {
                 asked: s(
                     "Login redirects loop forever once the session cookie expires. Find the cause, fix it, then run the auth tests and the login smoke test.",
                 ),
-                turns: vec![
+                turns: Arc::new(vec![
                     turn(
                         "Read",
                         "src/auth/middleware.ts",
@@ -510,11 +827,14 @@ impl Model {
                         ),
                     ),
                     turn("Ask", "stripe-test", "waiting on you", Tone::Warn, None),
-                ],
+                ]),
                 ports: vec![(3000, s("api dev server"))],
                 remote: None,
+                waiting: Vec::new(),
+                resumes_at: None,
             }),
             files_root: s("mellifer/fix-auth-redirect"),
+            tree: None,
             files: vec![
                 dir(8., "docs", false),
                 dir(8., "src", true),
@@ -542,6 +862,8 @@ impl Model {
                 file(20., "tsconfig.json", None),
             ],
             status: StatusBar {
+                down: false,
+                stuck: false,
                 online: s("2 boxes online"),
                 working: 2,
                 need: 4,
@@ -550,6 +872,8 @@ impl Model {
                 right: s("melliferd 0.4.2 · gpu-box 41 ms · build-box 63 ms"),
             },
             offline: None,
+            trouble: None,
+            crew_agents: Default::default(),
         }
     }
 }
@@ -635,6 +959,54 @@ mod tests {
     }
 
     #[test]
+    fn tree_opens_changed_dirs_and_toggles() {
+        let mut paths: Vec<String> = ["README.md", "src/a.rs", "src/b/c.rs", "docs/x.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        paths.sort();
+        let tree = Tree {
+            src: FilesSrc::Dir {
+                repo: "/r".into(),
+                dir: "/r".into(),
+            },
+            base: None,
+            paths,
+            changed: vec![Change {
+                path: "src/b/c.rs".into(),
+                mark: 'M',
+                lines: Some((1, 0)),
+                untracked: false,
+            }],
+            note: None,
+        };
+        let rows = tree_rows(&tree, &HashMap::new());
+        let names: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.indent)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("docs", 8.),
+                ("src", 8.),
+                ("b", 22.),
+                ("c.rs", 48.),
+                ("a.rs", 34.),
+                ("README.md", 20.)
+            ]
+        );
+        assert_eq!(rows[3].marker, Some('M'));
+        assert_eq!(rows[3].path, "src/b/c.rs");
+        assert_eq!(rows[1].kind, FileKind::Dir { open: true });
+        assert_eq!(rows[0].kind, FileKind::Dir { open: false });
+        // Toggled by hand: docs opens, src closes.
+        let open = HashMap::from([("docs/".to_string(), true), ("src/".to_string(), false)]);
+        let names: Vec<_> = tree_rows(&tree, &open)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, vec!["docs", "x.md", "src", "README.md"]);
+    }
+
+    #[test]
     fn feed_turns_attach_prose() {
         let feed = vec![
             FeedItem::User("do it".into()),
@@ -642,7 +1014,7 @@ mod tests {
             tool("Read", "a.rs", "3 lines"),
             FeedItem::Prose("Found it.".into()),
             FeedItem::Tool {
-                ok: false,
+                state: ToolState::Failed,
                 name: "Bash".into(),
                 target: "rm -rf /".into(),
                 meta: "denied or failed".into(),

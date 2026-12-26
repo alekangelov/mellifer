@@ -15,24 +15,31 @@ name = "melliferd"
 path = "src/main.rs"
 
 [dependencies]
+mellifer-sys = { version = "0.1.0", path = "../sys" }
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 mellifer-box-hetzner = { version = "0.1.0", path = "../box-hetzner" }
+mellifer-keep = { path = "../keep" }
 mellifer-core = { version = "0.1.0", path = "../core" }
 mellifer-protocol = { version = "0.1.0", path = "../protocol" }
 mellifer-runner-claude = { version = "0.1.0", path = "../runner-claude" }
 mellifer-runner-codex = { version = "0.1.0", path = "../runner-codex" }
 mellifer-store = { version = "0.1.0", path = "../store" }
 mellifer-worktree = { version = "0.1.0", path = "../worktree" }
-nix = { version = "0.32.0", features = ["process", "signal", "hostname", "fs", "user"] }
+getrandom = "0.4.4"
 serde = "1.0.230"
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 
 [dev-dependencies]
 serde_json = "1.0.157"
-tempfile = "3.27.0"
 
 [lib]
 path = "src/lib.rs"
+
+[target."cfg(unix)".dependencies]
+nix = { version = "0.32.0", features = ["process", "signal", "fs", "user"] }

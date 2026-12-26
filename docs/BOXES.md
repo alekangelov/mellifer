@@ -2,7 +2,7 @@
 
 A box is any machine Mellifer can reach with the user's own `ssh`: a rented
 Hetzner server, a Linux desktop under the desk, another Mac. No WireGuard, no
-inbound ports on the Mac, no extra daemon on the box. SSH is already outbound,
+inbound ports on the Mac, nothing to install on the box by hand. SSH is already outbound,
 encrypted, key-authenticated and on every machine.
 
 ## Pieces
@@ -14,9 +14,64 @@ encrypted, key-authenticated and on every machine.
 | Run an agent | `ssh box -- sh -c 'cd <wt> && echo $$ && exec claude -p …'` streaming stream-json (or `codex app-server` JSON-RPC) over the ssh channel | The runners already parse stdout; only the launcher changes |
 | Stop a run | `ssh box -- kill -INT <pid>` (the pid the wrapper echoed), never SIGTERM | Same rule as local runs |
 | Ports | `ssh -O forward -L <local>:localhost:<remote>` on the ControlMaster | One command per port, no tunnel daemon |
-| Terminal | the app's Terminal tab runs `ssh -t box` with cwd set to the worker's worktree | Same terminal widget |
+| Terminal | the app's Terminal tab runs `melliferd box-link term …` in the worker's worktree. The shell runs under a holder on the box, so it survives a lost connection and an app restart. Where the helper doesn't run (a Mac box), it is `ssh -t box` | Same terminal widget |
 | Sign-in on the box | the user runs `claude` / `codex` on the box once and signs in there | Hard rule: Mellifer never touches credentials |
 | Rent a box | Hetzner Cloud API with the user's own API token, cloud-init installs git, node, `claude` and `codex` (unmodified, from their official installers) and the user's public key | Bring-your-own Hetzner account; a hosted reseller backend can replace this later without changing anything above |
+
+## Connecting your own (`daemon/src/connect.rs`, `core/src/connect.rs`, `core/src/probe.rs`)
+
+- "Connect your own" lists the hosts of `~/.ssh/config` (with its `Include`s): name, address, user and
+  port, nothing else. Wildcards and git hosts are left out. The palette has "Connect <host>".
+- One `ssh -v` does the whole check. Its debug lines tick off Reach it, Host key and Sign in; the lines
+  of the script it runs tick off Shell, Claude, Codex and Git. The box is added only once ssh works.
+- `connect::explain` turns ssh's words into one cause and one fix. An unknown host key shows its
+  fingerprint and "Trust it", which adds exactly that key to the user's known_hosts. A changed key has
+  no such button.
+- What is missing gets a button that opens a terminal on the box with the command typed in. The user
+  presses Enter. Nothing is typed unless the line looks like a shell prompt.
+- Whether someone is signed in is asked of `claude auth status` and `codex login status`; only the
+  exit code is used.
+- While the Boxes page is on screen each box is asked every 10 s how busy it is, one ssh at a time.
+
+## Nothing ends with the connection (`crates/keep`)
+
+- `mellifer-box` is one static file of about 0.6 MB. Mellifer copies it to `~/.mellifer/bin/` over the
+  user's ssh the first time it is needed; its name holds a hash of its content, so an update never
+  replaces a file in use. It listens on no port and nothing runs when nothing is kept.
+- On the box, each agent or terminal runs under a *holder* of its own, which writes all output to
+  `~/.mellifer/held/<id>/`. Here, `melliferd box-link` runs in place of `ssh`: it connects again by
+  itself and asks for the bytes after the last one it has. What was typed meanwhile is sent then.
+- A chat's answer goes on while the daemon is off. The next daemon reads it from the start and skips
+  the events it has stored. Crew runs use the link too, but are stopped with the daemon as before.
+- Stopping while offline is tried again until the box answers.
+- Kept only until the box restarts, or ends the user's processes at logout (`KillUserProcesses=yes`
+  without linger). A box that isn't Linux on x86_64 or arm64 gets plain ssh.
+- The helpers are built with `scripts/box-helper.sh <target folder>` and must be in `box/` next to
+  `melliferd` (or in `MELLIFER_BOX_HELPERS`). Without them everything runs over plain ssh.
+
+## Moving a chat (`crates/keep/src/carry.rs`, `session.move`)
+
+- "Send to <box>" and "Bring to this computer" in a chat's menu. An answer being written is stopped and
+  goes on over there. The agent there is a new session that gets the conversation so far.
+- The folder's commits, branch and uncommitted files go along through git, and arrive uncommitted.
+  What git ignores (`.env`, `node_modules`) stays. The remote's address goes without its password.
+- The folder there is `~/mellifer/<name>`, or the one it was in before.
+- A folder with changes of its own is never written over: the chat stays, and its work is put there
+  on the branch `mellifer/from-<place>`.
+- An ignored file that is in the way there counts as such a change. The folder as it was before the
+  last move is kept in `refs/worktree/mellifer/before`.
+- A repository with a filter of its own (git-crypt) is refused: its files would travel unencrypted.
+- git runs with hooks, the repository's filters and every other command from its config turned off.
+- Needs a git repository with a commit, and not a shallow one. New files over 500 MB are refused.
+
+## Files (`crates/keep/src/files.rs`, `daemon/src/box_files.rs`)
+
+- Files, Changes, the editor and Download work for a project on a box through the helper there. Only files
+  in the project's folder are read or written; git's own files and sign-in files never are.
+- A save goes only over the version that was opened. The old file stays whole if the connection is cut.
+- A file dropped on a chat or a terminal goes to `~/.mellifer/uploads/`, which is emptied after 30 days.
+  Images and short text stay inside the message.
+- An upload or download goes on where it was after a cut.
 
 ## Scheduling
 
@@ -35,6 +90,7 @@ mellifer box add <name> <ssh-destination>     # checks ssh, git, claude, codex
 mellifer box list                              # health, latency, running work
 mellifer box rm <name>
 mellifer box forward <name> <port>[:<local>]   # port to localhost
+mellifer box auto-ports <name> on|off          # forward ports as they open (on by default)
 mellifer box prices                            # types, locations, monthly prices
 mellifer box rent <name> --type cx33 --location fsn1 [--key ~/.ssh/id_ed25519.pub] [--yes]
 mellifer box release <name> [--yes]            # deletes the Hetzner server
@@ -45,6 +101,37 @@ Renting and releasing cost the user money: the CLI asks for confirmation and
 the app shows the price before it calls Hetzner. `box.rent` refuses unless
 `confirm_price_eur` equals the current quote, so no client can rent without
 having shown the price.
+
+## Ports that open by themselves
+
+- One ssh per box runs a loop that prints the TCP ports the box user listens on
+  (`/proc/net/tcp`, or `lsof` on a Mac) every 3 s. The daemon opens a forward for each
+  new one and closes it after 3 scans without it.
+- When the list changes, the loop also finds the process behind each port (Linux: the
+  socket's inode in `/proc/*/fd`): its pid, folder and command, shown short (`vite`,
+  `python -m http.server`). The folder decides the project, or the crew for a worker.
+- A web port of a project has a name: `http://shop.localhost:1355/` is the project's newest
+  one, `http://5173-shop.localhost:1355/` a certain one. `daemon/src/proxy.rs` serves them on
+  127.0.0.1 and ::1, on 1355 or the next free port. Databases and debuggers have no name.
+- The dev server sees `Host: localhost:<its port>`, so its host check passes, and
+  `X-Forwarded-Host` with the name. Streams and websockets pass through.
+- A server on `::1` alone, or on another loopback address, is reached there.
+- Only the box user's own ports from 1024 to 32767, on loopback or all addresses, at most
+  20 per box. Same port locally if it's free, else the next free one.
+- Closing one by hand keeps it closed until the port closes on the box too. Forwards made
+  with `box forward` are never closed automatically.
+- A WSL distro on the same PC already shares `localhost`, so its ports are only forwarded
+  if they don't answer here.
+
+## Windows
+
+- Windows OpenSSH has no ControlMaster: every call connects by itself, and each forward is
+  its own `ssh -N -L`, restarted on the same port within seconds when it dies or the PC
+  slept, and ended with the daemon.
+- A crew with no box runs on this PC, like on a Mac. claude has no sandbox on native Windows,
+  so its workers and the proof command run with your own access; claude's `auto` permission
+  mode and the deny list (no push, no `gh`) still apply. codex uses its own Windows sandbox.
+  Give the crew a box to keep agents off this PC. The lead still only reads files.
 
 ## Renting (`box.prices`, `box.rent`, `box.release`)
 

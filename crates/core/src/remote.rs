@@ -38,7 +38,7 @@ pub struct BoxCheck {
     pub at: i64,
     /// ssh connected and the probe ran.
     pub reachable: bool,
-    /// Round trip of the probe, including connecting.
+    /// One round trip over the connection.
     pub latency_ms: Option<u64>,
     /// `git --version` on the box, if git is there.
     pub git: Option<String>,
@@ -48,6 +48,29 @@ pub struct BoxCheck {
     pub codex: Option<String>,
     /// Why the check failed.
     pub error: Option<String>,
+    /// claude's version, also where crews can't use it ([`Self::no_sandbox`]).
+    #[serde(default)]
+    pub claude_found: Option<String>,
+    #[serde(default)]
+    pub claude_path: Option<String>,
+    #[serde(default)]
+    pub codex_path: Option<String>,
+    /// What the tool itself says; `None` when it can't tell.
+    #[serde(default)]
+    pub claude_signed_in: Option<bool>,
+    #[serde(default)]
+    pub codex_signed_in: Option<bool>,
+    /// What claude's sandbox lacks on a Linux box.
+    #[serde(default)]
+    pub no_sandbox: Vec<String>,
+    /// The box's package manager.
+    #[serde(default)]
+    pub installer: Option<String>,
+    #[serde(default)]
+    pub facts: Option<crate::probe::BoxFacts>,
+    /// Why ssh didn't get there, in words for the user.
+    #[serde(default)]
+    pub trouble: Option<crate::connect::Trouble>,
 }
 
 /// `text` with every control character (C0, DEL, C1) dropped, cut to `max`
@@ -71,37 +94,6 @@ impl BoxCheck {
     /// Reachable with git and claude (the design's "healthy").
     pub fn healthy(&self) -> bool {
         self.healthy_for(crate::Agent::Claude)
-    }
-
-    /// Parse the output of [`check_script`].
-    pub fn from_probe(out: &str) -> BoxCheck {
-        let mut c = BoxCheck {
-            reachable: true,
-            ..Default::default()
-        };
-        for line in out.lines() {
-            let Some((tool, version)) = line.split_once('\t') else {
-                continue;
-            };
-            let v = version.trim();
-            let v = printable(v, 120);
-            let v = (!v.is_empty()).then_some(v);
-            match tool.trim() {
-                "git" => c.git = v,
-                "claude" => c.claude = v,
-                "codex" => c.codex = v,
-                _ => {}
-            }
-        }
-        let missing: Vec<&str> = [("git", &c.git), ("claude", &c.claude)]
-            .iter()
-            .filter(|(_, v)| v.is_none())
-            .map(|(n, _)| *n)
-            .collect();
-        if !missing.is_empty() {
-            c.error = Some(format!("{} not found on the box", missing.join(" and ")));
-        }
-        c
     }
 }
 
@@ -233,6 +225,20 @@ pub fn ssh_options(control_dir: &Path) -> Vec<String> {
     v
 }
 
+/// [`ssh_options`] where ssh can't share connections (Windows OpenSSH): every
+/// call connects by itself, whatever the user's config says about masters.
+pub fn ssh_options_plain() -> Vec<String> {
+    [
+        "BatchMode=yes",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ConnectTimeout=15",
+    ]
+    .into_iter()
+    .flat_map(|o| ["-o".to_string(), o.to_string()])
+    .collect()
+}
+
 /// Non-interactive ssh shells often lack the user's own bin dirs, where
 /// the official installers put `claude` and `codex`. Only dirs under the
 /// box user's home are added: system dirs come from the box's own PATH
@@ -248,16 +254,6 @@ pub fn sh_c(script: &str) -> String {
     format!("sh -c {}", shell_quote(script))
 }
 
-/// The probe for a health check: one `<tool>\t<version>` line per tool,
-/// with an empty version when the tool is missing.
-pub fn check_script() -> String {
-    format!(
-        "{REMOTE_PATH}; for t in git claude codex; do \
-         if command -v \"$t\" >/dev/null 2>&1; then printf '%s\\t%s\\n' \"$t\" \"$(\"$t\" --version 2>&1 | head -n 1)\"; \
-         else printf '%s\\t\\n' \"$t\"; fi; done"
-    )
-}
-
 /// Where a run executes on a box, and how to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
@@ -269,7 +265,26 @@ pub struct Remote {
     pub destination: String,
     /// Working directory on the box (absolute).
     pub cwd: String,
+    /// Keep the agent running there when the connection goes.
+    pub link: Option<Link>,
 }
+
+/// How to start `melliferd box-link` (see the crate `mellifer-keep`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// `melliferd`.
+    pub bin: PathBuf,
+    /// The folder with the helpers for boxes.
+    pub helpers: PathBuf,
+    /// The command's name on the box, new for each one.
+    pub id: String,
+    /// It was started before: go on with it, never start it.
+    pub again: bool,
+}
+
+/// The `type` of the line a link prints when its connection goes or comes
+/// back, with `state` `lost` or `back`.
+pub const LINK_EVENT: &str = "mellifer_link";
 
 impl Remote {
     /// Arguments for `ssh` running `remote_cmd` (one shell string) on the box.
@@ -284,7 +299,7 @@ impl Remote {
     /// The wrapper that runs `bin args…` in `cwd` on the box: it prints
     /// `mellifer-pid <pid> <pgid>` and then execs the agent, so the pid is
     /// the agent's own and stopping it is `kill -INT <pid>`.
-    pub fn wrap(&self, bin: &str, args: &[String]) -> Vec<String> {
+    fn wrap(&self, bin: &str, args: &[String]) -> String {
         let mut cmd = shell_quote(bin);
         for a in args {
             cmd.push(' ');
@@ -295,7 +310,24 @@ impl Remote {
              echo \"{PID_TAG} $$ $(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')\"; exec {cmd}",
             cwd = shell_quote(&self.cwd),
         );
-        self.ssh_args(&sh_c(&script))
+        script
+    }
+
+    /// The program and arguments that run `bin args…` on the box.
+    pub fn launch(&self, bin: &str, args: &[String]) -> (PathBuf, Vec<String>) {
+        let script = self.wrap(bin, args);
+        let Some(l) = &self.link else {
+            return (self.ssh_bin.clone(), self.ssh_args(&sh_c(&script)));
+        };
+        let mut a: Vec<String> = ["box-link", "run"].map(String::from).into();
+        a.push(l.helpers.to_string_lossy().into_owned());
+        a.extend([l.id.clone(), "0".into(), "-".into()]);
+        a.push(self.ssh_bin.to_string_lossy().into_owned());
+        a.extend(self.ssh_opts.iter().cloned());
+        a.push(self.destination.clone());
+        a.push("--".into());
+        a.push(if l.again { String::new() } else { script });
+        (l.bin.clone(), a)
     }
 
     /// `kill -INT <pid>` on the box. Never SIGTERM.
@@ -362,15 +394,6 @@ pub fn pick_round_robin(boxes: &[(String, bool)], cursor: usize) -> Option<usize
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn probe_output_cannot_carry_escapes() {
-        let c =
-            BoxCheck::from_probe("git\tgit version 2.4\u{1b}]0;pwned\u{7}\u{9b}31m\nclaude\t1.0\n");
-        let g = c.git.unwrap();
-        assert!(!g.chars().any(char::is_control), "{g:?}");
-        assert_eq!(printable("a\u{1b}[2Jb\r\n", 10), "a[2Jb");
-    }
-
     use super::*;
 
     #[test]
@@ -416,6 +439,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("a b"), "'a b'");
@@ -438,8 +462,9 @@ mod tests {
             ssh_opts: ssh_options(Path::new("/h/.mellifer/ssh")),
             destination: "box1".into(),
             cwd: "/home/u/wt it's".into(),
+            link: None,
         };
-        let a = r.wrap(
+        let (_, a) = r.launch(
             "claude",
             &["-p".into(), "--".into(), "do 'it'; rm -rf /".into()],
         );
@@ -464,6 +489,7 @@ mod tests {
         assert_eq!(parse_pid_line("{\"type\":\"x\"}"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn wrapper_runs_in_a_real_shell() {
         let dir = std::env::temp_dir();
@@ -472,8 +498,9 @@ mod tests {
             ssh_opts: vec![],
             destination: "box1".into(),
             cwd: dir.to_string_lossy().into_owned(),
+            link: None,
         };
-        let a = r.wrap(
+        let (_, a) = r.launch(
             "printf",
             &["%s|%s".into(), "a 'b'".into(), "$(id) `x`".into()],
         );
@@ -487,23 +514,6 @@ mod tests {
         let (pid, _) = parse_pid_line(lines.next().unwrap()).unwrap();
         assert!(pid > 1);
         assert_eq!(lines.next().unwrap(), "a 'b'|$(id) `x`");
-    }
-
-    #[test]
-    fn probe_parsing() {
-        let c = BoxCheck::from_probe(
-            "git\tgit version 2.43.0\nclaude\t2.1.353 (Claude Code)\ncodex\t\n",
-        );
-        assert!(c.healthy());
-        assert!(!c.healthy_for(crate::Agent::Codex));
-        assert_eq!(c.git.as_deref(), Some("git version 2.43.0"));
-        assert_eq!(c.codex, None);
-        let c = BoxCheck::from_probe("git\t\nclaude\t\ncodex\t\n");
-        assert!(!c.healthy());
-        assert_eq!(
-            c.error.as_deref(),
-            Some("git and claude not found on the box")
-        );
     }
 
     #[test]
@@ -539,5 +549,43 @@ mod tests {
         assert_eq!(pick_round_robin(&b(&[true, false, false]), 1), Some(0));
         assert_eq!(pick_round_robin(&b(&[false, false]), 0), None);
         assert_eq!(pick_round_robin(&b(&[]), 0), None);
+    }
+
+    #[test]
+    fn a_link_runs_instead_of_ssh() {
+        let mut r = Remote {
+            ssh_bin: "/usr/bin/ssh".into(),
+            ssh_opts: vec!["-o".into(), "BatchMode=yes".into()],
+            destination: "box1".into(),
+            cwd: "/w".into(),
+            link: Some(Link {
+                bin: "/m/melliferd".into(),
+                helpers: "/m/box".into(),
+                id: "chat-1".into(),
+                again: false,
+            }),
+        };
+        let (bin, a) = r.launch("claude", &["-p".into()]);
+        assert_eq!(bin, PathBuf::from("/m/melliferd"));
+        assert_eq!(
+            a[..a.len() - 1],
+            [
+                "box-link",
+                "run",
+                "/m/box",
+                "chat-1",
+                "0",
+                "-",
+                "/usr/bin/ssh",
+                "-o",
+                "BatchMode=yes",
+                "box1",
+                "--"
+            ]
+        );
+        assert!(a.last().unwrap().contains("claude"));
+        // Going on with it never starts it a second time.
+        r.link.as_mut().unwrap().again = true;
+        assert_eq!(r.launch("claude", &[]).1.last().unwrap(), "");
     }
 }

@@ -11,6 +11,7 @@
 //! Mellifer never touches Codex or ChatGPT credentials: `codex` signs in by
 //! itself and this crate never reads anything under `~/.codex`.
 
+mod catalog;
 pub mod events;
 
 use std::collections::{HashMap, VecDeque};
@@ -20,10 +21,10 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use catalog::{Catalog, Model, Skill, catalog};
 pub use mellifer_core::remote::Remote;
+use mellifer_core::session::Media;
 
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -42,7 +43,7 @@ pub enum Error {
     #[error("i/o error talking to codex: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not signal run: {0}")]
-    Signal(#[from] nix::Error),
+    Signal(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -59,15 +60,21 @@ pub struct RunConfig {
     /// JSON-RPC conversation going through the ssh channel.
     pub remote: Option<Remote>,
     pub prompt: String,
+    /// Images that go with the prompt.
+    pub media: Vec<Media>,
     /// Resume this thread instead of starting a new one.
     pub resume: Option<String>,
     pub model: Option<String>,
+    /// `effort` of the turn.
+    pub effort: Option<String>,
     /// `developerInstructions` for a new thread.
     pub developer_instructions: Option<String>,
     /// `approvalPolicy` (default `never`: nothing asks, nothing escalates).
     pub approval_policy: String,
     /// `sandbox` (default `workspace-write`: writes only in the cwd, no network).
     pub sandbox: String,
+    /// Hand out the answer while it is written ([`Event::TextDelta`]).
+    pub partial: bool,
     /// Append the conversation to this file, one `{"c":…}` (client) or
     /// `{"s":…}` (server) object per line: the fixture format the tests replay.
     pub record_to: Option<PathBuf>,
@@ -83,14 +90,36 @@ impl RunConfig {
             cwd: cwd.into(),
             remote: None,
             prompt: prompt.into(),
+            media: Vec::new(),
             resume: None,
             model: None,
+            effort: None,
             developer_instructions: None,
             approval_policy: "never".into(),
             sandbox: "workspace-write".into(),
+            partial: false,
             record_to: None,
             stop_grace: Duration::from_secs(10),
         }
+    }
+
+    fn turn_params(&self, thread: &str) -> Value {
+        let mut input: Vec<Value> = self
+            .media
+            .iter()
+            .map(|m| {
+                let url = format!("data:{};base64,{}", m.media_type, m.base64);
+                json!({"type": "image", "url": url})
+            })
+            .collect();
+        if !self.prompt.is_empty() || input.is_empty() {
+            input.push(json!({"type": "text", "text": self.prompt}));
+        }
+        let mut p = json!({"threadId": thread, "input": input});
+        if let Some(e) = &self.effort {
+            p["effort"] = json!(e);
+        }
+        p
     }
 
     fn thread_request(&self) -> (&'static str, Value) {
@@ -124,19 +153,9 @@ struct RemoteState {
     pgid: Option<u32>,
 }
 
-/// Run `ssh args…` in the background and reap it.
+/// Tell the box something, when there is a connection.
 fn spawn_ssh(r: &Remote, args: Vec<String>) {
-    let child = std::process::Command::new(&r.ssh_bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut c) = child {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    }
+    mellifer_keep::link::until_connected(r.ssh_bin.clone(), args);
 }
 
 type RemoteHandle = Option<(Remote, Arc<Mutex<RemoteState>>)>;
@@ -170,10 +189,7 @@ impl Stopper {
                 (None, None) => {}
             }
         }
-        match killpg(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
-            Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        mellifer_sys::interrupt_group(self.pid).map_err(Error::Signal)
     }
 
     /// The server's pid on the box, once its wrapper printed it.
@@ -233,6 +249,11 @@ impl Outcome {
     pub fn interrupted(&self) -> bool {
         self.status() == Some(&TurnStatus::Interrupted)
             || (self.stop_requested && !self.succeeded())
+    }
+
+    /// It ended because the user's ChatGPT plan is used up.
+    pub fn usage_limited(&self) -> bool {
+        !self.stop_requested && self.turn.as_ref().is_some_and(|t| t.usage_limit)
     }
 
     /// The final message: the last `agentMessage`.
@@ -304,6 +325,7 @@ pub struct Run {
     done: bool,
     /// SIGINT the process group at this time.
     signal_at: Option<Instant>,
+    partial: bool,
     turn_id: Option<String>,
     out: Outcome,
     pid: u32,
@@ -322,32 +344,32 @@ impl Run {
                 vec!["app-server".to_string()],
                 cfg.cwd.clone(),
             ),
-            Some(r) => (
-                r.ssh_bin.clone(),
-                r.wrap(&cfg.codex_bin.to_string_lossy(), &["app-server".into()]),
-                PathBuf::from("/"),
-            ),
+            Some(r) => {
+                let (bin, args) =
+                    r.launch(&cfg.codex_bin.to_string_lossy(), &["app-server".into()]);
+                (bin, args, PathBuf::from("/"))
+            }
         };
         let bin = program.display().to_string();
-        let mut child = Command::new(&program)
-            .args(&args)
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Own process group: a Ctrl-C in the user's terminal must not hit runs.
-            .process_group(0)
-            .kill_on_drop(false)
-            .spawn()
-            .map_err(|source| match source.kind() {
-                std::io::ErrorKind::NotFound if remote.is_none() => {
-                    Error::NotInstalled { bin: bin.clone() }
-                }
-                _ => Error::Spawn {
-                    bin: bin.clone(),
-                    source,
-                },
-            })?;
+            // A link can go: what it is linked to stays.
+            .kill_on_drop(remote.as_ref().is_some_and(|r| r.link.is_some()));
+        // On its own: a Ctrl-C in the user's terminal must not hit runs.
+        mellifer_sys::isolate(cmd.as_std_mut());
+        let mut child = cmd.spawn().map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound if remote.is_none() => {
+                Error::NotInstalled { bin: bin.clone() }
+            }
+            _ => Error::Spawn {
+                bin: bin.clone(),
+                source,
+            },
+        })?;
         let pid = child.id().unwrap_or_default();
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
@@ -381,6 +403,7 @@ impl Run {
             stop_rx,
             done: false,
             signal_at: None,
+            partial: cfg.partial,
             turn_id: None,
             out: Outcome {
                 thread_id: cfg.resume.clone(),
@@ -549,10 +572,7 @@ impl Run {
                 if self.out.stop_requested {
                     self.finish();
                 } else {
-                    let p = json!({
-                        "threadId": tid,
-                        "input": [{"type": "text", "text": self.cfg.prompt}],
-                    });
+                    let p = self.cfg.turn_params(&tid);
                     self.request(Pending::Turn, "turn/start", p);
                 }
                 Event::ThreadStarted { thread_id: tid }
@@ -596,12 +616,9 @@ impl Run {
         }
     }
 
-    /// `None` for notifications not handed out (deltas, other threads).
+    /// `None` for notifications not handed out (deltas).
     fn on_notification(&mut self, v: &Value, method: &str) -> Option<Event> {
         let params = v.get("params").unwrap_or(&Value::Null);
-        if events::is_delta(method) {
-            return None;
-        }
         let ours = |p: &Value, mine: &Option<String>| match (
             p.get("threadId").and_then(Value::as_str),
             mine,
@@ -610,7 +627,13 @@ impl Run {
             _ => true,
         };
         if !ours(params, &self.out.thread_id) {
-            return None;
+            return (!events::is_delta(method)).then(|| Event::Helper(v.clone()));
+        }
+        if events::is_delta(method) {
+            let text = params.get("delta").and_then(Value::as_str);
+            return text
+                .filter(|_| self.partial && method == "item/agentMessage/delta")
+                .map(|t| Event::TextDelta(t.to_string()));
         }
         Some(match method {
             "item/completed" => {
@@ -778,6 +801,24 @@ mod tests {
         assert_eq!(p["threadId"], "thr_9");
         assert_eq!(p["approvalPolicy"], "never");
         assert!(p.get("developerInstructions").is_none());
+    }
+
+    #[test]
+    fn turn_requests() {
+        let mut c = RunConfig::new("/w", "fix it");
+        assert_eq!(
+            c.turn_params("t"),
+            json!({"threadId": "t", "input": [{"type": "text", "text": "fix it"}]})
+        );
+        c.effort = Some("high".into());
+        c.media = vec![Media {
+            media_type: "image/png".into(),
+            base64: "AAAA".into(),
+        }];
+        let p = c.turn_params("t");
+        assert_eq!(p["effort"], "high");
+        assert_eq!(p["input"][0]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(p["input"][1]["text"], "fix it");
     }
 
     #[test]

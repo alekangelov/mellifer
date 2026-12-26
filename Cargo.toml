@@ -17,3 +17,12 @@ all = { level = "warn", priority = -1 }
 
 [profile.dev]
 debug = "line-tables-only"
+
+# The helper for boxes: small, since it is sent over ssh.
+[profile.box]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

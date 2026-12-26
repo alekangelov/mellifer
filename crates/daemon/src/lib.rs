@@ -3,13 +3,31 @@
 //! runs, merges finished goals and posts check-ins. Knows nothing about UI.
 
 pub mod api;
+pub mod attach;
 pub mod awake;
+pub mod box_files;
 pub mod boxes;
+pub mod carry;
+pub mod catalog;
+pub mod chats;
+pub mod connect;
+mod ends;
 pub mod exec;
 pub mod launchd;
+pub mod library;
 pub mod lifecycle;
+pub mod limits;
 pub mod merge;
+mod now;
+mod own;
+pub mod phone;
+pub mod ports;
+#[cfg(target_os = "linux")]
+mod proof;
+pub mod proxy;
 pub mod rent;
+mod repair;
+pub mod schedules;
 pub mod server;
 
 use std::collections::HashMap;
@@ -51,8 +69,15 @@ pub struct Config {
     pub max_live: usize,
     /// How often the scheduler wakes without being poked.
     pub tick: Duration,
-    /// Hold `caffeinate` while runs are live.
+    /// Keep the computer awake while runs are live.
     pub keep_awake: bool,
+    /// Share one ssh connection per box (ControlMaster).
+    pub ssh_mux: bool,
+    /// `melliferd`, to keep what runs on boxes running when the connection
+    /// goes. `None`: plain ssh.
+    pub box_link: Option<PathBuf>,
+    /// Forward ports that open on boxes, for boxes that have it on.
+    pub auto_ports: bool,
 }
 
 fn bin_from_env(var: &str, default: &str) -> PathBuf {
@@ -69,10 +94,16 @@ impl Config {
             claude_bin: bin_from_env("MELLIFER_CLAUDE", "claude"),
             codex_bin: bin_from_env("MELLIFER_CODEX", "codex"),
             gh_bin: bin_from_env("MELLIFER_GH", "gh"),
-            ssh_bin: bin_from_env("MELLIFER_SSH", "ssh"),
+            ssh_bin: std::env::var_os("MELLIFER_SSH")
+                .map_or_else(mellifer_sys::ssh_bin, PathBuf::from),
             max_live: 6,
             tick: Duration::from_secs(5),
-            keep_awake: cfg!(target_os = "macos"),
+            keep_awake: cfg!(any(target_os = "macos", windows)),
+            ssh_mux: mellifer_sys::SSH_MUX,
+            box_link: std::env::current_exe()
+                .ok()
+                .filter(|_| mellifer_keep::link::helper_dir().is_dir()),
+            auto_ports: true,
         }
     }
 }
@@ -103,21 +134,37 @@ pub(crate) struct LiveRun {
     pub crew_id: Id,
     /// The box it runs on; `None` for this Mac.
     pub box_name: Option<String>,
+    /// What its agent does.
+    pub now: mellifer_core::activity::Tracker,
 }
 
 pub(crate) struct Inner {
     pub cfg: Config,
     store: Mutex<Store>,
     pub live: Mutex<HashMap<Id, LiveRun>>,
+    /// Chats answering right now, by session.
+    pub chats: Mutex<HashMap<Id, chats::LiveChat>>,
+    /// What codex offers, by project.
+    pub catalog: Mutex<catalog::Cache>,
+    /// Files on their way to or from boxes.
+    pub transfers: box_files::Transfers,
+    /// Held while a schedule is read, changed and written back. Taken before
+    /// `chats` and the store, never while holding one of them.
+    pub schedules: Mutex<()>,
     pub wake: Notify,
     pub shutdown: watch::Sender<bool>,
     pub awake: Mutex<awake::KeepAwake>,
     /// Goals being merged right now.
-    pub merging: Mutex<std::collections::HashSet<Id>>,
+    /// True once somebody asked to try again while the merge was still ending.
+    pub merging: Mutex<std::collections::HashMap<Id, bool>>,
     /// Boxes being health-checked right now.
     pub checking: Mutex<std::collections::HashSet<String>>,
-    /// Port forwards through box ControlMasters.
-    pub forwards: Mutex<Vec<mellifer_protocol::ForwardView>>,
+    /// Connection checks the app follows, by box name.
+    pub connects: connect::Connects,
+    /// Ports on boxes that are reachable here.
+    pub ports: ports::Ports,
+    /// The pages for the user's phone, off unless switched on.
+    pub phone: phone::Phone,
     /// Round-robin cursor per crew over its boxes.
     pub box_cursor: Mutex<HashMap<Id, usize>>,
     /// Crews told that their workers wait for a healthy box.
@@ -149,12 +196,18 @@ impl Daemon {
                 cfg,
                 store: Mutex::new(store),
                 live: Mutex::new(HashMap::new()),
+                chats: Mutex::new(HashMap::new()),
+                catalog: Mutex::new(Default::default()),
+                transfers: Default::default(),
+                schedules: Mutex::new(()),
                 wake: Notify::new(),
                 shutdown: tx,
                 awake: Mutex::new(awake::KeepAwake::default()),
                 merging: Mutex::new(Default::default()),
                 checking: Mutex::new(Default::default()),
-                forwards: Mutex::new(Vec::new()),
+                connects: Default::default(),
+                ports: ports::Ports::default(),
+                phone: Default::default(),
                 box_cursor: Mutex::new(HashMap::new()),
                 box_waiting: Mutex::new(Default::default()),
                 rent: Mutex::new(rent::Settings::default()),
@@ -180,6 +233,7 @@ impl Daemon {
 
     pub fn live_count(&self) -> usize {
         self.inner.live.lock().map(|l| l.len()).unwrap_or(0)
+            + self.inner.chats.lock().map(|l| l.len()).unwrap_or(0)
     }
 
     pub fn request_shutdown(&self) {
@@ -203,6 +257,10 @@ impl Daemon {
         });
         // Rented boxes that were installing when the daemon stopped.
         rent::resume(&self);
+        chats::resume_held(&self);
+        let phones = tokio::spawn(phone::watch(self.clone()));
+        let old = tokio::spawn(library::read_old(self.clone()));
+        let clock = tokio::spawn(schedules::watch(self.clone()));
         let mut rx = self.shutdown_requested();
         while !*rx.borrow() {
             if rx.changed().await.is_err() {
@@ -210,7 +268,13 @@ impl Daemon {
             }
         }
         srv.abort();
+        phones.abort();
+        phone::hang_up(&self).await;
+        old.abort();
+        clock.abort();
         lifecycle::stop_all(&self);
+        chats::stop_all(&self);
+        ports::stop_all(&self);
         let deadline = tokio::time::Instant::now() + grace;
         while self.live_count() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;

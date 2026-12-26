@@ -38,17 +38,19 @@ fn detach() -> Result<(), Box<dyn std::error::Error>> {
         .create(true)
         .append(true)
         .open(cfg.home.join("melliferd.log"))?;
-    let child = Command::new(std::env::current_exe()?)
-        .arg("run")
+    mellifer_sys::no_inherited_stdio();
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("run")
         .env(DETACHED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
+        .stderr(log);
+    let child = mellifer_sys::quiet(&mut cmd).spawn()?;
     println!("melliferd started (pid {})", child.id());
     Ok(())
 }
 
+#[cfg(unix)]
 fn launchctl(args: &[&str]) -> bool {
     Command::new("launchctl")
         .args(args)
@@ -57,6 +59,17 @@ fn launchctl(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(unix))]
+fn install() -> Result<(), Box<dyn std::error::Error>> {
+    Err("launchd is part of macOS; on this system the app and the CLI start melliferd when they need it".into())
+}
+
+#[cfg(not(unix))]
+fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
+    Err("launchd is part of macOS; on this system the app and the CLI start melliferd when they need it".into())
+}
+
+#[cfg(unix)]
 fn install() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::from_env();
     std::fs::create_dir_all(&cfg.home)?;
@@ -77,6 +90,7 @@ fn install() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     let domain = format!("gui/{}", nix::unistd::getuid());
     launchctl(&["bootout", &format!("{domain}/{}", launchd::LABEL)]);
@@ -89,6 +103,9 @@ fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    mellifer_sys::allow_ctrl_c();
+    #[cfg(unix)]
     if std::env::var_os(DETACHED_ENV).is_some() {
         // Leave the terminal's session so closing it can't hang us up.
         let _ = nix::unistd::setsid();
@@ -96,6 +113,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Ignore SIGHUP; stop cleanly (runs get SIGINT) on SIGINT/SIGTERM.
     let d = Daemon::new(Config::from_env())?;
     let d2 = d.clone();
+    #[cfg(windows)]
+    tokio::spawn(async move {
+        use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
+        let (Ok(mut int), Ok(mut close), Ok(mut off)) = (ctrl_c(), ctrl_close(), ctrl_shutdown())
+        else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = close.recv() => {}
+                _ = off.recv() => {}
+            }
+            d2.request_shutdown();
+        }
+    });
+    #[cfg(unix)]
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut hup), Ok(mut int), Ok(mut term)) = (
@@ -124,10 +158,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    // Started in place of ssh, with arguments of its own.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("box-link") {
+        std::process::exit(mellifer_keep::link::main(&args.collect::<Vec<_>>()));
+    }
+    #[cfg(windows)]
+    mellifer_sys::interrupt_helper_main();
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Run { detach: true } => detach(),
         Cmd::Run { detach: false } => tokio::runtime::Builder::new_multi_thread()
+            // It waits for agents and answers small questions; one thread for
+            // each core only costs memory.
+            .worker_threads(4)
             .enable_all()
             .build()
             .map_err(Into::into)

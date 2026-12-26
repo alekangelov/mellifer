@@ -2,23 +2,30 @@
 //! agents. Reference: docs/screenshots/prototype-ship.png (`#v-ship`,
 //! `renderShip()`, `radarSVG()`, `PRS`, `OVL`).
 //!
-//! Live, the KPIs and the rows come from the crews' goals. The conflict
-//! radar, the merge train and the cost-by-person panel are demo-only:
-//! Mellifer doesn't detect overlaps, run a merge train or know people yet.
+//! Live, the KPIs and the rows come from the crews' goals: a row opens the
+//! goal's diff (`review::open_diff`) or, before it has a branch, the session
+//! working on it. The conflict radar, the merge train and the cost-by-person
+//! panel are demo-only: Mellifer doesn't detect overlaps, run a merge train
+//! or know people yet.
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, canvas,
-    div, point, prelude::FluentBuilder, px, quad,
+    ParentElement, PathBuilder, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    canvas, div, point, prelude::FluentBuilder, quad,
 };
-use mellifer_core::GoalStatus;
-use mellifer_protocol::StatusResult;
-use mellifer_ui::{BtnKind, Tone, button, button_sm, c, ca, color::*, mono_text, pill_tone, text};
+use mellifer_core::{GoalStatus, RunStatus};
+use mellifer_protocol::{GoalView, StatusResult, method};
+use mellifer_ui::{
+    BtnKind, Tone, button, button_sm, c, ca, color::*, mono_text, pill_tone, px, rd, text, ts,
+};
 
-use super::{empty, rank, top, usd};
+use super::{Page, rank, review, top, usd};
+use crate::live::Command;
+use crate::model::Reply;
 use crate::view::MainView;
 
 /// Demo: what was done to the pull requests and overlaps this session.
+/// Live: only the filter.
 #[derive(Default)]
 pub struct State {
     /// Failures sent to the agent: checks rerun, then go green.
@@ -37,6 +44,8 @@ pub struct State {
     revs: Vec<(u32, Rev)>,
     /// The diff view (`#dview`) over the page.
     dv: Option<Dv>,
+    /// Live: which rows are shown, an index into [`FILTERS`].
+    filter: usize,
 }
 
 /// The open diff view: which PR, file and proof tab.
@@ -257,7 +266,7 @@ pub fn drafted(
 
 /// Esc: close the diff view. True if it was open.
 pub fn escape(v: &mut MainView) -> bool {
-    v.pages.ship.dv.take().is_some()
+    v.pages.ship.dv.take().is_some() || review::close_diff(v, Page::Ship)
 }
 
 /// `OVL`: a × b, where, label, tone, why.
@@ -324,17 +333,83 @@ fn node_ix(name: &str) -> usize {
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     goal_id: i64,
-    branch: String,
+    branch: Option<String>,
     goal: String,
     crew: String,
     status: GoalStatus,
     cost: f64,
+    budget: f64,
     pr_url: Option<String>,
+    /// Why it stopped, or why it has no pull request.
+    note: Option<String>,
+    /// The sidebar key of the session to look at.
+    session: String,
+}
+
+/// The daemon's note on a goal that stopped at its budget (lifecycle.rs).
+const BUDGET_NOTE: &str = "budget reached";
+
+const FILTERS: [&str; 5] = [
+    "All",
+    "In progress",
+    "Pull requests",
+    "No pull request",
+    "Failed",
+];
+
+/// Whether `r` is shown under `FILTERS[f]`.
+fn shown(f: usize, r: &Row) -> bool {
+    match f {
+        1 => r.status.is_open(),
+        2 => r.pr_url.is_some(),
+        3 => r.status == GoalStatus::Done && r.pr_url.is_none(),
+        4 => r.status == GoalStatus::Failed,
+        _ => true,
+    }
+}
+
+/// What gets a stopped goal going again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Restart {
+    /// `resume`, with the button's label.
+    Resume(&'static str),
+    /// `goal.budget` to this many dollars; the daemon then resumes it.
+    Budget(f64),
+}
+
+fn restart(r: &Row) -> Option<Restart> {
+    match r.status {
+        GoalStatus::Failed => Some(Restart::Resume("Try again")),
+        // Resumed as it is, it would stop at its budget again.
+        GoalStatus::Paused if r.note.as_deref() == Some(BUDGET_NOTE) => {
+            Some(Restart::Budget((r.budget.max(r.cost) * 1.5).ceil()))
+        }
+        GoalStatus::Paused => Some(Restart::Resume("Resume")),
+        _ => None,
+    }
+}
+
+/// The session to look at for a goal: what runs now, else the newest that
+/// failed or stopped, else its newest, else the crew's chat.
+fn session_key(gv: &GoalView, crew: &str) -> String {
+    let newest = |want: fn(RunStatus) -> bool| {
+        gv.runs
+            .iter()
+            .filter(|r| want(r.status))
+            .map(|r| r.id)
+            .max()
+    };
+    newest(|s| s == RunStatus::Running)
+        .or_else(|| newest(|s| matches!(s, RunStatus::Failed | RunStatus::Stopped)))
+        .or_else(|| newest(|_| true))
+        .map(|id| format!("run:{id}"))
+        .unwrap_or_else(|| format!("crew:{crew}"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct LiveKpis {
-    open_prs: usize,
+    prs: usize,
+    no_pr: usize,
     failing: usize,
     /// Average spend of done goals, None when there are none.
     cost_per_done: Option<f64>,
@@ -346,14 +421,17 @@ fn live_kpis(st: &StatusResult) -> LiveKpis {
         .crews
         .iter()
         .flat_map(|c| c.goals.iter().map(|g| &g.goal));
-    let (mut open_prs, mut failing, mut done, mut spent) = (0, 0, 0, 0.0);
+    let (mut prs, mut no_pr, mut failing, mut done, mut spent) = (0, 0, 0, 0, 0.0);
     for g in goals {
+        if g.pr_url.is_some() {
+            prs += 1;
+        }
         match g.status {
             GoalStatus::Done => {
                 done += 1;
                 spent += g.spent_usd;
-                if g.pr_url.is_some() {
-                    open_prs += 1;
+                if g.pr_url.is_none() {
+                    no_pr += 1;
                 }
             }
             GoalStatus::Failed => failing += 1,
@@ -361,35 +439,37 @@ fn live_kpis(st: &StatusResult) -> LiveKpis {
         }
     }
     LiveKpis {
-        open_prs,
+        prs,
+        no_pr,
         failing,
-        cost_per_done: (done > 0).then(|| spent / done as f64),
+        cost_per_done: (done > 0).then_some(spent / done as f64),
         done,
     }
 }
 
-/// One row per goal that has a branch, newest first.
+/// One row per goal, last changed first.
 fn live_rows(st: &StatusResult) -> Vec<Row> {
     let mut v: Vec<(i64, Row)> = st
         .crews
         .iter()
         .flat_map(|cv| {
-            cv.goals.iter().filter_map(move |gv| {
+            cv.goals.iter().map(move |gv| {
                 let g = &gv.goal;
-                g.branch.as_ref().map(|b| {
-                    (
-                        g.updated_at,
-                        Row {
-                            goal_id: g.id,
-                            branch: b.clone(),
-                            goal: g.text.clone(),
-                            crew: cv.crew.name.clone(),
-                            status: g.status,
-                            cost: g.spent_usd,
-                            pr_url: g.pr_url.clone(),
-                        },
-                    )
-                })
+                (
+                    g.updated_at,
+                    Row {
+                        goal_id: g.id,
+                        branch: g.branch.clone(),
+                        goal: review::clip(&g.text, 200),
+                        crew: cv.crew.name.clone(),
+                        status: g.status,
+                        cost: g.spent_usd,
+                        budget: g.budget_usd,
+                        pr_url: g.pr_url.clone(),
+                        note: g.note.clone(),
+                        session: session_key(gv, &cv.crew.name),
+                    },
+                )
             })
         })
         .collect();
@@ -397,41 +477,57 @@ fn live_rows(st: &StatusResult) -> Vec<Row> {
     v.into_iter().map(|(_, r)| r).collect()
 }
 
+/// Reply tag for a goal's "Try again" / "Resume" / "Raise budget".
+fn restart_tag(goal: i64) -> String {
+    format!("ship:restart:{goal}")
+}
+
+/// Open what a row stands for: its diff, or the session behind it.
+fn open_row(v: &mut MainView, r: &Row, cx: &mut Context<MainView>) {
+    if r.branch.is_some() {
+        review::open_diff(v, r.goal_id, Page::Ship, cx);
+    } else {
+        v.go(Page::Session, cx);
+        v.select(r.session.clone(), cx);
+    }
+}
+
 // ------------------------------------------------------------------ render
 
 pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    if !v.model.demo {
+        return live_page(v, cx);
+    }
     let header = top(
         "Ship",
         Some(SharedString::from(
             "Pull requests, the merge train and conflicts between agents",
         )),
-        button(BtnKind::Default)
-            .id("ship-draft")
-            .cursor_pointer()
-            .child("Draft a pull request")
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                crate::forms::draft_pr(this, window, cx);
-            })),
+        draft_button(cx),
     );
-    if v.model.demo
-        && let Some(dv) = v.pages.ship.dv
+    if let Some(dv) = v.pages.ship.dv
         && let Some(p) = v.pages.ship.find(dv.n)
     {
         return diff_view(v, p, dv, cx);
     }
-    let body = if v.model.demo {
-        demo_body(v, cx)
-    } else {
-        live_body(v, cx)
-    };
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .child(header)
-        .child(body)
+        .child(demo_body(v, cx))
         .into_any_element()
+}
+
+fn draft_button(cx: &mut Context<MainView>) -> Stateful<Div> {
+    button_sm(BtnKind::Default)
+        .id("ship-draft")
+        .cursor_pointer()
+        .child("Draft a pull request")
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            crate::forms::draft_pr(this, window, cx);
+        }))
 }
 
 /// The ship page's KPI tile: 26px value, dim 12.5px line.
@@ -441,7 +537,7 @@ fn kpi(k: impl Into<SharedString>, v: impl Into<SharedString>, s: impl Into<Shar
         .flex_basis(px(0.))
         .min_w_0()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(gpui::transparent_black())
         .py(px(16.))
@@ -461,7 +557,7 @@ fn kpi(k: impl Into<SharedString>, v: impl Into<SharedString>, s: impl Into<Shar
 fn panel(title: impl Into<SharedString>, right: Option<Div>) -> Div {
     div()
         .bg(c(RAI))
-        .rounded(px(14.))
+        .rounded(rd(14.))
         .border_1()
         .border_color(c(LINE))
         .py(px(16.))
@@ -522,8 +618,8 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .gap(px(10.))
                 .py(px(10.))
                 .px(px(12.))
-                .rounded(px(10.))
-                .bg(c(0x151514))
+                .rounded(rd(10.))
+                .bg(c(0x070707))
                 .child(pill_tone(label, tone))
                 .child(
                     div()
@@ -536,7 +632,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(mono_text(wh, 12., DIM))
-                        .child(text(why, 13.5, INK2).mt(px(4.)).line_height(px(20.)))
+                        .child(text(why, 13.5, INK2).mt(px(4.)).line_height(ts(20.)))
                         .when_some(done.clone(), |d, t| {
                             d.child(text(t, 12.5, SAGE).mt(px(6.)))
                         })
@@ -646,14 +742,14 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(c(0x2A2A27))
+                        .rounded(rd(3.))
+                        .bg(c(0x1F1F1F))
                         .overflow_hidden()
                         .child(
                             div()
                                 .h_full()
                                 .w(gpui::relative(frac))
-                                .rounded(px(3.))
+                                .rounded(rd(3.))
                                 .bg(c(if bot { SAGE } else { INK2 })),
                         ),
                 )
@@ -664,7 +760,7 @@ fn demo_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .flex()
                         .justify_end()
                         .whitespace_nowrap()
-                        .child(text(usd_s, 13.5, INK).font_weight(FontWeight::BOLD))
+                        .child(text(usd_s, 13.5, INK).font_weight(FontWeight::SEMIBOLD))
                         .child(text(format!(" · {n}"), 13.5, MUTE)),
                 ),
         );
@@ -716,10 +812,10 @@ fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
         div()
             .ml(px(6.))
             .px(px(6.))
-            .rounded(px(5.))
+            .rounded(rd(5.))
             .border_1()
             .border_color(c(border))
-            .child(mono_text(t, 11.5, col).line_height(px(16.)))
+            .child(mono_text(t, 11.5, col).line_height(ts(16.)))
     };
     let mut checks = div().flex().gap(px(3.)).w(px(40.)).flex_none();
     for ck in p.checks {
@@ -730,7 +826,7 @@ fn pr_row(p: &Pr, first: bool, st: &State, cx: &mut Context<MainView>) -> Div {
             ck => ck,
         };
         checks = checks.child(match ck {
-            Ck::Pass => d.bg(c(SAGE)),
+            Ck::Pass => d.bg(c(GREEN)),
             Ck::Fail => d.bg(c(RED)),
             Ck::Run => d.border(px(1.5)).border_color(c(MUTE)),
         });
@@ -863,7 +959,7 @@ fn dashes() -> Div {
         .flex()
         .gap(px(6.));
     for _ in 0..120 {
-        row = row.child(div().w(px(10.)).h_full().flex_none().bg(c(0x33332F)));
+        row = row.child(div().w(px(10.)).h_full().flex_none().bg(c(0x292929)));
     }
     row
 }
@@ -873,10 +969,10 @@ fn car(n: u32, state: &'static str, title: &'static str, go: bool, progress: f32
     div()
         .min_w(px(200.))
         .flex_none()
-        .bg(c(0x151514))
+        .bg(c(0x070707))
         .border_1()
         .border_color(c(if go { SAGE } else { LINE2 }))
-        .rounded(px(12.))
+        .rounded(rd(12.))
         .py(px(10.))
         .px(px(12.))
         .flex()
@@ -886,7 +982,7 @@ fn car(n: u32, state: &'static str, title: &'static str, go: bool, progress: f32
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(mono_text(format!("#{n}"), 13., INK).font_weight(FontWeight::BOLD))
+                .child(mono_text(format!("#{n}"), 13., INK).font_weight(FontWeight::SEMIBOLD))
                 .child(text(state, 12., MUTE)),
         )
         .child(text(title, 13., INK2).mt(px(4.)))
@@ -894,8 +990,8 @@ fn car(n: u32, state: &'static str, title: &'static str, go: bool, progress: f32
             div()
                 .mt(px(8.))
                 .h(px(4.))
-                .rounded(px(2.))
-                .bg(c(0x2A2A27))
+                .rounded(rd(2.))
+                .bg(c(0x1F1F1F))
                 .overflow_hidden()
                 .child(div().h_full().w(gpui::relative(progress)).bg(c(SAGE))),
         )
@@ -953,7 +1049,7 @@ fn radar(size: f32) -> Div {
                 let (x2, y2) = node_pos(node_ix(bn));
                 let (col, w) = match tone {
                     Tone::Red => (RED, 2.5),
-                    Tone::Sage => (SAGE, 1.5),
+                    Tone::Sage => (GOOD, 1.5),
                     _ => (AMB, 1.5),
                 };
                 let mut p = PathBuilder::stroke(px(w * k));
@@ -998,138 +1094,310 @@ fn radar(size: f32) -> Div {
                 .top(px((base - 10.) * k))
                 .flex()
                 .justify_center()
-                .child(mono_text(*name, 11. * k, MUTE).line_height(px(13.))),
+                .child(mono_text(*name, 11. * k, MUTE).line_height(ts(13.))),
         );
     }
     d
 }
 
+fn live_page(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    if let Some(d) = review::diff_page(v, Page::Ship, cx) {
+        return d;
+    }
+    // The sheet is for finished goals that have no pull request yet.
+    let can_draft = v
+        .model
+        .live
+        .as_deref()
+        .is_some_and(|st| !crate::forms::pr_candidates(st).is_empty());
+    let header = top(
+        "Ship",
+        Some(SharedString::from(
+            "Branches and pull requests from your crews",
+        )),
+        div().when(can_draft, |d| d.child(draft_button(cx))),
+    );
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(live_body(v, cx))
+        .into_any_element()
+}
+
+/// Make a KPI tile clickable.
+fn kpi_link(
+    tile: Div,
+    id: &'static str,
+    cx: &mut Context<MainView>,
+    act: fn(&mut MainView, &mut Context<MainView>),
+) -> Stateful<Div> {
+    tile.id(id)
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(LINE2)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            act(this, cx);
+            cx.notify();
+        }))
+}
+
 fn live_body(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
-    let Some(st) = v.model.live.as_ref() else {
-        return empty(
-            "Not connected",
-            "Mellifer can't reach melliferd yet. Pull requests show up here once it's running.",
-        )
-        .into_any_element();
+    if let Some(e) = review::not_ready(v, cx) {
+        return e;
+    }
+    let Some(st) = v.model.live.as_deref() else {
+        return div().into_any_element();
     };
+    let rows = live_rows(st);
+    if rows.is_empty() {
+        return review::empty_with(
+            "Nothing to ship yet",
+            "Give a crew a goal. When it finishes, Mellifer merges the work into one branch and opens a pull request."
+                .into(),
+            review::new_goal_button(cx),
+        );
+    }
+
     let k = live_kpis(st);
     let kpis = div()
         .flex()
         .gap(px(12.))
-        .child(kpi(
-            "Open pull requests",
-            k.open_prs.to_string(),
-            "from goals the crews finished",
+        .child(kpi_link(
+            kpi("Pull requests", k.prs.to_string(), "opened by your crews"),
+            "ship-k-pr",
+            cx,
+            |v, _| v.pages.ship.filter = 2,
         ))
-        .child(kpi(
-            "Failing",
-            k.failing.to_string(),
-            if k.failing > 0 {
-                "goals that stopped"
-            } else {
-                "no failed goals"
-            },
+        .child(kpi_link(
+            kpi(
+                "No pull request",
+                k.no_pr.to_string(),
+                "finished on a local branch",
+            ),
+            "ship-k-nopr",
+            cx,
+            |v, _| v.pages.ship.filter = 3,
         ))
-        .child(kpi("In the merge train", "0", "not in this build"))
-        .child(kpi(
-            "Cost per merged goal",
-            k.cost_per_done.map(usd).unwrap_or_else(|| "—".into()),
-            match k.done {
-                0 => "no goals done yet".to_string(),
-                1 => "1 goal done".to_string(),
-                n => format!("average of {n} goals done"),
-            },
+        .child(kpi_link(
+            kpi(
+                "Failed",
+                k.failing.to_string(),
+                if k.failing > 0 {
+                    "goals that stopped"
+                } else {
+                    "no failed goals"
+                },
+            ),
+            "ship-k-fail",
+            cx,
+            |v, _| v.pages.ship.filter = 4,
+        ))
+        .child(kpi_link(
+            kpi(
+                "Cost per finished goal",
+                k.cost_per_done.map(usd).unwrap_or_else(|| "—".into()),
+                match k.done {
+                    0 => "no goals done yet".to_string(),
+                    1 => "1 goal done".to_string(),
+                    n => format!("average of {n} goals done"),
+                },
+            ),
+            "ship-k-cost",
+            cx,
+            |v, cx| v.go(Page::Usage, cx),
         ));
 
-    let rows = live_rows(st);
-    let mut list = panel("Goal branches", None);
+    let f = v.pages.ship.filter.min(FILTERS.len() - 1);
+    let mut list = panel(
+        "Goals",
+        Some(super::seg("ship-filter", &FILTERS, f, 26., cx, |v, i| {
+            v.pages.ship.filter = i;
+        })),
+    );
+    let rows: Vec<Row> = rows.into_iter().filter(|r| shown(f, r)).collect();
     if rows.is_empty() {
-        list = list.child(
-            text(
-                "No branches yet. A goal gets one when its crew merges the work.",
-                13.5,
-                MUTE,
-            )
-            .py(px(8.)),
-        );
-    }
-    for (ix, r) in rows.into_iter().enumerate() {
-        let (label, tone) = status_pill(r.status);
-        let pr = r.pr_url.clone().map(|url| {
-            button_sm(BtnKind::Default)
-                .id(("ship-pr", ix))
-                .cursor_pointer()
-                .child("Pull request")
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    super::open_web_url(&url, cx);
-                }))
-        });
-        // The daemon keeps no diff of its own (the stat goes into the PR
-        // body), so Review opens the goal's card on the Review page.
-        let goal_id = r.goal_id;
-        let review = super::review::has_goal(st, goal_id).then(|| {
-            button_sm(BtnKind::Primary)
-                .id(("ship-rv", ix))
-                .cursor_pointer()
-                .child("Review")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    super::review::show_goal(this, goal_id);
-                    this.go(super::Page::Review, cx);
-                }))
-        });
         list = list.child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(16.))
-                .py(px(11.))
-                .px(px(8.))
-                .when(ix > 0, |d| d.border_t_1().border_color(c(LINE)))
+                .gap(px(12.))
+                .py(px(8.))
+                .child(text("No goals match this filter.", 13.5, MUTE))
                 .child(
-                    mono_text(r.branch, 13., INK)
-                        .w(px(300.))
-                        .flex_none()
+                    button_sm(BtnKind::Default)
+                        .id("ship-all")
+                        .cursor_pointer()
+                        .child("Show all")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.pages.ship.filter = 0;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    for (ix, r) in rows.into_iter().enumerate() {
+        list = list.child(live_row(v, r, ix, cx));
+    }
+
+    let any = k.prs + k.no_pr + k.failing + k.done > 0;
+    rank("ship")
+        .when(any, |d| d.child(kpis))
+        .child(list)
+        .into_any_element()
+}
+
+/// One goal. The whole row opens it; its buttons do their own thing.
+fn live_row(v: &MainView, r: Row, ix: usize, cx: &mut Context<MainView>) -> Stateful<Div> {
+    let (label, tone) = status_pill(r.status);
+    let id = r.goal_id;
+    let reply = v.model.replies.get(&restart_tag(id));
+    let busy = reply == Some(&Reply::Pending);
+
+    let mut acts = div()
+        .w(px(250.))
+        .flex_none()
+        .flex()
+        .justify_end()
+        .gap(px(6.));
+    if let Some(what) = restart(&r) {
+        let label: SharedString = match what {
+            _ if busy => "Starting…".into(),
+            Restart::Resume(t) => t.into(),
+            Restart::Budget(to) => format!("Raise budget to {}", usd(to)).into(),
+        };
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-re", ix))
+                .child(label)
+                .when(busy, |b| b.opacity(0.5))
+                .when(!busy, |b| b.cursor_pointer())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if busy {
+                        return;
+                    }
+                    let (m, params) = match what {
+                        Restart::Resume(_) => (method::RESUME, serde_json::json!({"goal_id": id})),
+                        Restart::Budget(to) => (
+                            method::GOAL_BUDGET,
+                            serde_json::json!({"goal_id": id, "usd": to}),
+                        ),
+                    };
+                    this.backend.send(Command::Rpc {
+                        tag: restart_tag(id),
+                        method: m.into(),
+                        params,
+                    });
+                    cx.notify();
+                })),
+        );
+    }
+    if let Some(url) = r.pr_url.clone() {
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-pr", ix))
+                .cursor_pointer()
+                .child("Pull request")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    review::open_pr(this, &url, cx);
+                })),
+        );
+    } else if r.status == GoalStatus::Done && r.branch.is_some() {
+        acts = acts.child(
+            button_sm(BtnKind::Default)
+                .id(("ship-dr", ix))
+                .cursor_pointer()
+                .child("Draft PR")
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    crate::forms::draft_pr_for(this, id, window, cx);
+                })),
+        );
+    }
+    let target = r.clone();
+    acts = acts.child(
+        button_sm(if r.branch.is_some() {
+            BtnKind::Primary
+        } else {
+            BtnKind::Default
+        })
+        .id(("ship-rv", ix))
+        .cursor_pointer()
+        .child(if r.branch.is_some() {
+            "Review"
+        } else {
+            "Session"
+        })
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            open_row(this, &target, cx);
+        })),
+    );
+
+    // The daemon's refusal first, else why the goal stopped or has no PR.
+    let line = match reply {
+        Some(Reply::Err(e)) => Some((review::clip(e, 240), RED)),
+        _ => r.note.as_deref().filter(|n| !n.is_empty()).map(|n| {
+            (
+                review::clip(n, 240),
+                if tone == Tone::Red { RED } else { MUTE },
+            )
+        }),
+    };
+    let branch = match &r.branch {
+        Some(b) => mono_text(b.clone(), 13., INK),
+        None => mono_text("no branch yet", 13., DIM),
+    };
+    let target = r.clone();
+    div()
+        .id(("ship-row", ix))
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .py(px(11.))
+        .px(px(8.))
+        .when(ix > 0, |d| d.border_t_1().border_color(c(LINE)))
+        .cursor_pointer()
+        .hover(|s| s.bg(mellifer_ui::hover()))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            open_row(this, &target, cx);
+        }))
+        .child(
+            branch
+                .w(px(230.))
+                .flex_none()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    text(r.goal, 13.5, INK)
+                        .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis(),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            text(r.goal, 13.5, INK)
-                                .font_weight(FontWeight::MEDIUM)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis(),
-                        )
-                        .child(mono_text(r.crew, 12.5, DIM)),
-                )
-                .child(pill_tone(label, tone))
-                .child(
-                    mono_text(usd(r.cost), 13., MUTE)
-                        .w(px(60.))
-                        .flex_none()
-                        .flex()
-                        .justify_end(),
-                )
-                .child(
-                    div()
-                        .w(px(190.))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .gap(px(6.))
-                        .children(review)
-                        .children(pr),
-                ),
-        );
-    }
-
-    rank("ship").child(kpis).child(list).into_any_element()
+                .child(mono_text(format!("#{id} · {}", r.crew), 12.5, DIM))
+                .when_some(line, |d, (t, col)| d.child(text(t, 12.5, col).mt(px(2.)))),
+        )
+        .child(pill_tone(label, tone).flex_none())
+        .child(
+            mono_text(usd(r.cost), 13., MUTE)
+                .w(px(60.))
+                .flex_none()
+                .flex()
+                .justify_end(),
+        )
+        .child(acts)
 }
 
 // ------------------------------------------------------------- diff view
@@ -1298,20 +1566,12 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
     for ck in p.checks {
         let d = div().size(px(9.)).rounded_full();
         dots = dots.child(match shown_check(st, p, *ck) {
-            Ck::Pass => d.bg(c(SAGE)),
+            Ck::Pass => d.bg(c(GREEN)),
             Ck::Fail => d.bg(c(RED)),
             Ck::Run => d.border(px(1.5)).border_color(c(MUTE)),
         });
     }
-    let head = div()
-        .h(px(64.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .px(px(24.))
-        .border_b_1()
-        .border_color(c(LINE))
+    let head = super::top_row()
         .child(
             button_sm(BtnKind::Ghost)
                 .id("dv-x")
@@ -1376,9 +1636,9 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                 .gap(px(8.))
                 .py(px(7.))
                 .px(px(8.))
-                .rounded(px(7.))
+                .rounded(rd(7.))
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(HI)))
+                .when(on, |d| d.bg(mellifer_ui::selected()))
                 .child(mono_text(name, 12.5, if on { INK } else { INK2 }).whitespace_nowrap())
                 .child(div().flex_1())
                 .child(mono_text(format!("+{add} −{del}"), 12.5, DIM).whitespace_nowrap())
@@ -1411,7 +1671,7 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
         );
     for (k, d, l) in lines.iter().copied() {
         let (bg, sg, sgc) = match k {
-            'p' => (Some(ca(SAGE, 0.07)), "+", SAGE),
+            'p' => (Some(ca(GREEN, 0.07)), "+", GREEN),
             'm' => (Some(ca(RED, 0.07)), "−", RED),
             _ => (None, " ", DIM),
         };
@@ -1424,7 +1684,7 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                 .whitespace_nowrap()
                 .when_some(bg, |el, bg| el.bg(bg))
                 .child(
-                    mono_text(d, 13., 0x5F5F5A)
+                    mono_text(d, 13., DIM)
                         .w(px(54.))
                         .flex_none()
                         .pr(px(14.))
@@ -1444,8 +1704,8 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
             .gap(px(10.))
             .py(px(10.))
             .px(px(12.))
-            .rounded(px(10.))
-            .bg(c(0x151514))
+            .rounded(rd(10.))
+            .bg(c(0x070707))
             .child(pill)
             .child(body.flex_1().min_w_0())
     };
@@ -1487,9 +1747,9 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                     div()
                         .flex()
                         .flex_col()
-                        .child(mono_text(*name, 13., INK).font_weight(FontWeight::BOLD))
+                        .child(mono_text(*name, 13., INK).font_weight(FontWeight::SEMIBOLD))
                         .when(failing && !why.is_empty(), |d| {
-                            d.child(text(*why, 13., INK2).line_height(px(19.)))
+                            d.child(text(*why, 13., INK2).line_height(ts(19.)))
                         }),
                 ));
             }
@@ -1514,7 +1774,7 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                         13.5,
                         INK2,
                     )
-                    .line_height(px(20.)),
+                    .line_height(ts(20.)),
                 ))
                 .child(ov(
                     pill_tone("OK", Tone::Sage),
@@ -1523,7 +1783,7 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                         13.5,
                         INK2,
                     )
-                    .line_height(px(20.)),
+                    .line_height(ts(20.)),
                 ))
                 .child(text("review-bot · Claude Opus · $0.09", 12.5, MUTE));
         }
@@ -1553,7 +1813,7 @@ fn diff_view(v: &MainView, p: &Pr, dv: Dv, cx: &mut Context<MainView>) -> AnyEle
                         12.5,
                         MUTE,
                     )
-                    .line_height(px(19.)),
+                    .line_height(ts(19.)),
                 );
         }
     }
@@ -1644,7 +1904,7 @@ fn status_pill(s: GoalStatus) -> (&'static str, Tone) {
 mod tests {
     use super::*;
     use mellifer_core::{Crew, Goal};
-    use mellifer_protocol::{CrewView, GoalView};
+    use mellifer_protocol::CrewView;
 
     fn goal(id: i64, status: GoalStatus, spent: f64, branch: bool, pr: bool) -> GoalView {
         GoalView {
@@ -1703,7 +1963,7 @@ mod tests {
             goal(4, GoalStatus::Running, 0.05, false, false),
         ]);
         let k = live_kpis(&st);
-        assert_eq!(k.open_prs, 1);
+        assert_eq!((k.prs, k.no_pr), (1, 1));
         assert_eq!(k.failing, 1);
         assert_eq!(k.done, 2);
         assert!((k.cost_per_done.unwrap() - 0.30).abs() < 1e-9);
@@ -1711,16 +1971,52 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_goal_branches_newest_first() {
+    fn rows_are_goals_newest_first() {
         let st = status(vec![
             goal(1, GoalStatus::Done, 0.2, true, true),
             goal(2, GoalStatus::Running, 0.1, false, false),
             goal(3, GoalStatus::Merging, 0.3, true, false),
+            goal(4, GoalStatus::Failed, 0.3, false, false),
+            goal(5, GoalStatus::Done, 0.3, true, false),
         ]);
         let rows = live_rows(&st);
-        let br: Vec<&str> = rows.iter().map(|r| r.branch.as_str()).collect();
-        assert_eq!(br, ["mellifer/goal-3", "mellifer/goal-1"]);
-        assert_eq!(rows[1].pr_url.as_deref(), Some("https://x/pull/1"));
+        let ids = |f: usize| -> Vec<i64> {
+            rows.iter()
+                .filter(|r| shown(f, r))
+                .map(|r| r.goal_id)
+                .collect()
+        };
+        assert_eq!(ids(0), [5, 4, 3, 2, 1]);
+        assert_eq!(ids(1), [3, 2]);
+        assert_eq!(ids(2), [1]);
+        assert_eq!(ids(3), [5]);
+        assert_eq!(ids(4), [4]);
+        assert_eq!(rows[4].pr_url.as_deref(), Some("https://x/pull/1"));
+        // No runs yet: the crew's chat.
+        assert_eq!(rows[3].session, "crew:stats");
+    }
+
+    #[test]
+    fn stopped_goals_can_restart() {
+        let row = |status, note: Option<&str>| {
+            let mut gv = goal(1, status, 1.2, false, false);
+            gv.goal.note = note.map(String::from);
+            restart(&live_rows(&self::status(vec![gv]))[0])
+        };
+        assert_eq!(row(GoalStatus::Running, None), None);
+        assert_eq!(
+            row(GoalStatus::Failed, None),
+            Some(Restart::Resume("Try again"))
+        );
+        assert_eq!(
+            row(GoalStatus::Paused, Some("paused by you")),
+            Some(Restart::Resume("Resume"))
+        );
+        // Above both the $1.00 budget and the $1.20 spent.
+        assert_eq!(
+            row(GoalStatus::Paused, Some(BUDGET_NOTE)),
+            Some(Restart::Budget(2.0))
+        );
     }
 
     #[test]

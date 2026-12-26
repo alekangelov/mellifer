@@ -5,6 +5,7 @@
 #
 #   FAKE_SSH_HOME  the box user's home (cwd and $HOME of the remote command)
 #   FAKE_SSH_PATH  the fakes' dir; PATH is this plus /usr/bin:/bin only
+#   FAKE_SSH_SYS   the system's dirs, instead of /usr/bin:/bin
 #   FAKE_SSH_LOG   every call is appended here, one line each
 #
 # A destination starting with "down" fails like an unreachable host (255).
@@ -34,4 +35,4 @@ mkdir -p "$home"
 cd "$home" || exit 255
 # A hermetic PATH: the fakes, then only the system's own dirs, so a real
 # `claude` or `codex` on this machine is never found.
-HOME="$home" PATH="${FAKE_SSH_PATH:+$FAKE_SSH_PATH:}/usr/bin:/bin" exec sh -c "$*"
+HOME="$home" PATH="${FAKE_SSH_PATH:+$FAKE_SSH_PATH:}${FAKE_SSH_SYS:-/usr/bin:/bin}" exec sh -c "$*"

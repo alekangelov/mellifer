@@ -11,4 +11,5 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+mellifer-sys = { version = "0.1.0", path = "../sys" }
 gpui = "0.3"

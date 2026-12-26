@@ -18,10 +18,14 @@ pub enum Event {
     },
     /// `item/completed`.
     Item(Item),
+    /// The next piece of the answer (`RunConfig::partial`).
+    TextDelta(String),
     /// `thread/tokenUsage/updated` (running total for the thread).
     TokenUsage(TokenUsage),
     /// The server asked for an approval and we declined it.
     Denied(Denial),
+    /// About a thread that this one started: a helper's.
+    Helper(Value),
     /// `turn/completed`: the run is over.
     TurnCompleted(TurnEnd),
     /// An `error` notification, or an error answer to one of our requests.
@@ -139,6 +143,38 @@ pub struct TurnEnd {
     pub turn_id: Option<String>,
     pub status: TurnStatus,
     pub error: Option<String>,
+    /// The user's plan is used up: waiting helps, trying again doesn't.
+    pub usage_limit: bool,
+}
+
+/// codex names the kind of an error next to its message. The wording is a
+/// fallback: a spend limit reads differently and doesn't come back by itself.
+fn is_usage_limit(error: &Value) -> bool {
+    error.get("codexErrorInfo").and_then(Value::as_str) == Some("usageLimitExceeded")
+        || error_message(error).is_some_and(|m| {
+            m.replace('\u{2019}', "'")
+                .starts_with("You've hit your usage limit")
+        })
+}
+
+/// When the used-up window of `account/rateLimits/updated` resets (Unix
+/// seconds); the latest one if several are used up. For waiting only: nothing
+/// about the user's account is stored.
+pub fn limit_reset(v: &Value) -> Option<i64> {
+    if v.get("method")?.as_str()? != "account/rateLimits/updated" {
+        return None;
+    }
+    let limits = v.get("params")?.get("rateLimits")?;
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| limits.get(k))
+        .filter(|w| {
+            w.get("usedPercent")
+                .and_then(Value::as_f64)
+                .is_some_and(|p| p >= 100.0)
+        })
+        .filter_map(|w| w.get("resetsAt")?.as_i64())
+        .max()
 }
 
 impl TurnEnd {
@@ -156,6 +192,7 @@ impl TurnEnd {
                 .get("error")
                 .and_then(error_message)
                 .filter(|m| !m.trim().is_empty()),
+            usage_limit: turn.get("error").is_some_and(is_usage_limit),
         }
     }
 }
@@ -255,6 +292,36 @@ mod tests {
         );
         assert_eq!(t.status, TurnStatus::Failed);
         assert_eq!(t.error.as_deref(), Some("boom"));
+        assert!(!t.usage_limit);
+        for (error, want) in [
+            (
+                json!({"message": "x", "codexErrorInfo": "usageLimitExceeded"}),
+                true,
+            ),
+            (
+                json!({"message": "You've hit your usage limit. Try later."}),
+                true,
+            ),
+            (
+                json!({"message": "x", "codexErrorInfo": {"httpConnectionFailed": {}}}),
+                false,
+            ),
+            (json!({"message": "You've hit your spend cap"}), false),
+        ] {
+            let t = TurnEnd::from_params(&json!({"turn": {"status": "failed", "error": error}}));
+            assert_eq!(t.usage_limit, want, "{t:?}");
+        }
+        let limits = |p, s| {
+            limit_reset(
+                &json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "primary": {"usedPercent": p, "resetsAt": 50},
+                "secondary": {"usedPercent": s, "resetsAt": 90}, "credits": null}}}),
+            )
+        };
+        assert_eq!(limits(100, 20), Some(50));
+        assert_eq!(limits(100, 100), Some(90));
+        assert_eq!(limits(99, 20), None);
+        assert_eq!(limit_reset(&json!({"method": "account/updated"})), None);
         let u = TokenUsage::from_params(
             &json!({"tokenUsage":{"total":{"inputTokens":10,"outputTokens":3,"totalTokens":13},"last":{}}}),
         )

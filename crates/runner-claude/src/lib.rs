@@ -12,10 +12,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 pub use mellifer_core::remote::Remote;
+use mellifer_core::session::Media;
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
@@ -28,7 +27,7 @@ pub enum Error {
     #[error("i/o error talking to claude: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not signal run: {0}")]
-    Signal(#[from] nix::Error),
+    Signal(std::io::Error),
     #[error("{field} must not start with '-' (got {value:?})")]
     InvalidArg { field: &'static str, value: String },
 }
@@ -47,15 +46,26 @@ pub struct RunConfig {
     /// command line is the same; only the launcher changes.
     pub remote: Option<Remote>,
     pub prompt: String,
+    /// Images and PDFs that go with the prompt.
+    pub media: Vec<Media>,
+    /// `--add-dir`: folders besides `cwd` that it may read, for files that came
+    /// with the prompt.
+    pub add_dirs: Vec<String>,
     /// Resume this session instead of starting a new one.
     pub resume: Option<String>,
     /// `--permission-mode` (default `auto`).
     pub permission_mode: String,
     /// Pass `--permission-prompts none`: anything that would prompt is denied.
     pub unattended: bool,
+    /// Hand out the answer while it is written (see [`text_delta`]).
+    pub partial: bool,
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub model: Option<String>,
+    /// `--effort`
+    pub effort: Option<String>,
+    /// `--max-budget-usd`: claude ends the run once it has cost this much.
+    pub max_budget_usd: Option<f64>,
     /// JSON schema text for `--json-schema`; the result carries `structured_output`.
     pub json_schema: Option<String>,
     pub append_system_prompt: Option<String>,
@@ -65,6 +75,23 @@ pub struct RunConfig {
     pub record_to: Option<PathBuf>,
 }
 
+/// The longest prompt passed as an argument.
+const MAX_ARG_PROMPT: usize = 6000;
+
+/// The next piece of the answer's text, from a run with
+/// [`RunConfig::partial`]. Sub-agents' text is not part of the answer.
+pub fn text_delta(ev: &Event) -> Option<&str> {
+    let Event::Other(v) = ev else { return None };
+    if v["type"] != "stream_event" || v["parent_tool_use_id"].is_string() {
+        return None;
+    }
+    let d = v.pointer("/event/delta")?;
+    if d["type"] != "text_delta" {
+        return None;
+    }
+    d["text"].as_str()
+}
+
 impl RunConfig {
     pub fn new(cwd: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
         Self {
@@ -72,12 +99,17 @@ impl RunConfig {
             cwd: cwd.into(),
             remote: None,
             prompt: prompt.into(),
+            media: Vec::new(),
+            add_dirs: Vec::new(),
             resume: None,
             permission_mode: "auto".into(),
             unattended: true,
+            partial: false,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             model: None,
+            effort: None,
+            max_budget_usd: None,
             json_schema: None,
             append_system_prompt: None,
             settings: None,
@@ -91,6 +123,7 @@ impl RunConfig {
         let values = std::iter::once(("permission_mode", &self.permission_mode))
             .chain(self.resume.iter().map(|v| ("resume", v)))
             .chain(self.model.iter().map(|v| ("model", v)))
+            .chain(self.effort.iter().map(|v| ("effort", v)))
             .chain(self.allowed_tools.iter().map(|v| ("allowed_tools", v)))
             .chain(
                 self.disallowed_tools
@@ -124,6 +157,9 @@ impl RunConfig {
         if self.unattended {
             a.extend(["--permission-prompts".into(), "none".into()]);
         }
+        if self.partial {
+            a.push("--include-partial-messages".into());
+        }
         if let Some(s) = &self.resume {
             a.extend(["--resume".into(), s.clone()]);
         }
@@ -135,8 +171,10 @@ impl RunConfig {
             a.push("--disallowedTools".into());
             a.extend(self.disallowed_tools.iter().cloned());
         }
+        a.extend(self.add_dirs.iter().map(|d| format!("--add-dir={d}")));
         for (flag, v) in [
             ("--model", &self.model),
+            ("--effort", &self.effort),
             ("--json-schema", &self.json_schema),
             ("--append-system-prompt", &self.append_system_prompt),
             ("--settings", &self.settings),
@@ -146,9 +184,47 @@ impl RunConfig {
                 a.push(format!("{flag}={v}"));
             }
         }
+        if let Some(usd) = self.max_budget_usd {
+            a.push(format!("--max-budget-usd={usd:.2}"));
+        }
+        if self.on_stdin() {
+            a.extend(["--input-format".into(), "stream-json".into()]);
+            return a;
+        }
         a.push("--".into());
         a.push(self.prompt.clone());
         a
+    }
+
+    /// The prompt goes in as a message on stdin instead of an argument:
+    /// images can't be arguments, and Windows caps a command line at 32k.
+    fn on_stdin(&self) -> bool {
+        // Three shells quote it on the way to a box.
+        let max = if self.remote.is_some() {
+            500
+        } else {
+            MAX_ARG_PROMPT
+        };
+        !self.media.is_empty() || self.prompt.len() > max
+    }
+
+    /// The line sent when [`RunConfig::on_stdin`].
+    fn message(&self) -> String {
+        let mut content = Vec::new();
+        for m in &self.media {
+            content.push(serde_json::json!({
+                "type": if m.is_image() { "image" } else { "document" },
+                "source": {"type": "base64", "media_type": m.media_type, "data": m.base64},
+            }));
+        }
+        if !self.prompt.is_empty() {
+            content.push(serde_json::json!({"type": "text", "text": self.prompt}));
+        }
+        let msg = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": content},
+        });
+        format!("{msg}\n")
     }
 }
 
@@ -161,19 +237,9 @@ struct RemoteState {
     stop_pending: bool,
 }
 
-/// Run `ssh args…` in the background and reap it.
+/// Tell the box something, when there is a connection.
 fn spawn_ssh(r: &Remote, args: Vec<String>) {
-    let child = std::process::Command::new(&r.ssh_bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut c) = child {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    }
+    mellifer_keep::link::until_connected(r.ssh_bin.clone(), args);
 }
 
 /// Stops a run from anywhere. Cheap to clone.
@@ -196,10 +262,7 @@ impl Stopper {
             }
             return Ok(());
         }
-        match kill(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
-            Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        mellifer_sys::interrupt(self.pid).map_err(Error::Signal)
     }
 
     /// SIGINT the whole process group the run started (it is spawned as a
@@ -212,10 +275,7 @@ impl Stopper {
                 spawn_ssh(r, r.stop_group_args(g));
             }
         }
-        match nix::sys::signal::killpg(Pid::from_raw(self.pid as i32), Signal::SIGINT) {
-            Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        mellifer_sys::interrupt_group(self.pid).map_err(Error::Signal)
     }
 
     /// The agent's pid on the box, once its wrapper printed it.
@@ -268,24 +328,39 @@ impl Run {
                     cwd: cfg.cwd.to_string_lossy().into_owned(),
                     ..r.clone()
                 };
-                let args = r.wrap(&cfg.claude_bin.to_string_lossy(), &cfg.args());
-                (r.ssh_bin.clone(), args, PathBuf::from("/"))
+                let (bin, args) = r.launch(&cfg.claude_bin.to_string_lossy(), &cfg.args());
+                (bin, args, PathBuf::from("/"))
             }
         };
         let mut cmd = Command::new(&program);
         cmd.args(args)
             .current_dir(&dir)
-            .stdin(Stdio::null())
+            .stdin(if cfg.on_stdin() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Own process group: a Ctrl-C in the user's terminal must not hit runs.
-            .process_group(0)
-            .kill_on_drop(false);
+            // A link can go: what it is linked to stays.
+            .kill_on_drop(cfg.remote.as_ref().is_some_and(|r| r.link.is_some()));
+        // On its own: a Ctrl-C in the user's terminal must not hit runs.
+        mellifer_sys::isolate(cmd.as_std_mut());
         let mut child = cmd.spawn().map_err(|source| Error::Spawn {
             bin: program.display().to_string(),
             source,
         })?;
         let pid = child.id().unwrap_or_default();
+        if let Some(mut stdin) = child.stdin.take() {
+            let line = cfg.message();
+            // Beside the reading: a big image fills the pipe before claude
+            // reads it. Closing stdin ends the conversation after this turn.
+            // If claude is gone, its exit says why.
+            tokio::spawn(async move {
+                let _ = stdin.write_all(line.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut stderr = child.stderr.take().expect("stderr is piped");
         let stderr = tokio::spawn(async move {
@@ -424,6 +499,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_deltas_are_the_answers_own() {
+        let ev = |s: &str| parse_line(s).unwrap();
+        let d = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi "}},"parent_tool_use_id":null}"#;
+        assert_eq!(text_delta(&ev(d)), Some("Hi "));
+        assert_eq!(text_delta(&ev(&d.replace(":null", ":\"toolu_1\""))), None);
+        assert_eq!(
+            text_delta(&ev(&d.replace("text_delta", "thinking_delta"))),
+            None
+        );
+        let mut c = RunConfig::new("/tmp", "x");
+        assert!(!c.args().contains(&"--include-partial-messages".to_string()));
+        c.partial = true;
+        assert!(c.args().contains(&"--include-partial-messages".to_string()));
+    }
+
+    #[test]
     fn args_for_unattended_resume() {
         let mut c = RunConfig::new("/tmp", "fix it");
         c.resume = Some("abc".into());
@@ -439,6 +530,33 @@ mod tests {
         assert!(s.contains("--model=sonnet"));
         assert!(!s.contains("--disallowedTools"));
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn media_and_long_prompts_go_in_on_stdin() {
+        let mut c = RunConfig::new("/tmp", "what is this?");
+        c.effort = Some("high".into());
+        assert!(c.args().contains(&"--effort=high".to_string()));
+        assert!(!c.on_stdin());
+        let media = |t: &str| Media {
+            media_type: t.into(),
+            base64: "AAAA".into(),
+        };
+        c.media = vec![media("image/png"), media("application/pdf")];
+        let a = c.args();
+        assert_eq!(&a[a.len() - 2..], ["--input-format", "stream-json"]);
+        assert!(!a.contains(&"--".to_string()));
+        let v: serde_json::Value = serde_json::from_str(&c.message()).unwrap();
+        let parts = v["message"]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "image");
+        assert_eq!(parts[0]["source"]["media_type"], "image/png");
+        assert_eq!(parts[1]["type"], "document");
+        assert_eq!(parts[2]["text"], "what is this?");
+        assert_eq!(c.message().matches('\n').count(), 1);
+
+        let long = RunConfig::new("/tmp", "x".repeat(40_000));
+        assert!(long.on_stdin());
+        assert!(long.args().iter().all(|a| a.len() < 100));
     }
 
     #[test]

@@ -2,18 +2,24 @@
 //!
 //! goal → lead run (plans tasks) → one worker run per task, each in its own
 //! worktree → when every task succeeded, merge and open a PR (see `merge`).
-//! A failed run is retried once; a second failure stops the goal. Budgets
-//! warn at 80% and pause the goal at 100%.
+//! A failed run is retried once; a second failure stops the goal. Work that
+//! can't be merged gets one repair run (see `repair`). Budgets
+//! warn at 80% and pause the goal at 100%. A used-up plan pauses it
+//! until the plan resets (see `limits`).
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+use mellifer_core::plan::{UncommittedWork, clean_path, lead_prompt_with};
+use mellifer_core::stop::{BUDGET_NOTE, UNFETCHED_NOTE, UNSAVED_NOTE};
 use mellifer_core::{
     Agent, Author, BudgetState, Crew, FailureAction, Goal, GoalStatus, Id, LeadPlan, Run, RunKind,
-    RunMode, RunStatus, budget_state, lead_prompt, on_failure, usd,
+    RunMode, RunStatus, budget_state, is_repair, latest_tries, on_failure, usd,
 };
 use mellifer_store::NewRun;
 
-use crate::{Daemon, Error, LiveRun, Result, boxes, exec, merge};
+use crate::{Daemon, Error, LiveRun, Result, boxes, exec, limits, merge, ports, repair};
 
 pub fn crew_named(d: &Daemon, name: &str) -> Result<Crew> {
     d.db(|s| s.crew_by_name(name))?.ok_or_else(|| {
@@ -46,6 +52,83 @@ pub fn resolve_targets(d: &Daemon, crew: Option<&str>, goal_id: Option<Id>) -> R
     d.db(|s| s.goals(crew.as_ref().map(|c| c.id), true))
 }
 
+/// The longest a new goal waits for git to look at the checkout.
+const CHECKOUT_CHECK_LIMIT: Duration = Duration::from_secs(5);
+
+/// Look at the checkout a goal is about to start from. Errors when it has no
+/// commit to branch workers from. Returns the work that is not in the last
+/// commit, or `None` when it is clean or git could not say (logged: a slow
+/// or failing check never blocks a goal). Don't call with the store locked.
+fn check_checkout(repo: &Path) -> Result<Option<UncommittedWork>> {
+    let check = || {
+        let start = Instant::now();
+        if !mellifer_worktree::has_commits(repo, CHECKOUT_CHECK_LIMIT)? {
+            return Ok(None);
+        }
+        let left = CHECKOUT_CHECK_LIMIT.saturating_sub(start.elapsed());
+        mellifer_worktree::uncommitted(repo, left).map(Some)
+    };
+    // Goals are created on a runtime thread; let its other work move on.
+    // block_in_place panics on a single-threaded runtime.
+    let on_pool = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let found: mellifer_worktree::Result<_> = if on_pool {
+        tokio::task::block_in_place(check)
+    } else {
+        check()
+    };
+    match found {
+        Ok(None) => Err(Error::Invalid(format!(
+            "{} has no commits yet. Make a first commit, then start the goal again: \
+             workers start from the last commit.",
+            repo.display()
+        ))),
+        Ok(Some(u)) if u.is_clean() => Ok(None),
+        Ok(Some(u)) => Ok(Some(UncommittedWork {
+            changed: u.changed,
+            untracked: u.untracked,
+            paths: u
+                .sample
+                .into_iter()
+                .map(|p| match p.renamed_from {
+                    Some(old) => format!("{} (renamed from {old})", p.path),
+                    None => p.path,
+                })
+                .collect(),
+        })),
+        Err(e) => {
+            eprintln!(
+                "melliferd: could not check {} for uncommitted work: {e}",
+                repo.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// The crew's check-in about uncommitted work when goal `id` starts.
+fn uncommitted_warning(id: Id, u: &UncommittedWork) -> String {
+    const NAMED: usize = 3;
+    let total = u.changed + u.untracked;
+    let mut names: Vec<String> = u.paths.iter().take(NAMED).map(|p| clean_path(p)).collect();
+    if total > names.len() {
+        names.push(format!("and {} more", total - names.len()));
+    }
+    let (files, them) = if total == 1 {
+        ("file is", "it")
+    } else {
+        ("files are", "them")
+    };
+    format!(
+        "⚠ {total} {files} not in the last commit ({} changed, {} untracked): {}. \
+         Workers start from the last commit and will not see {them}. If goal #{id} needs {them}, \
+         /pause #{id}, commit, and start it again with /goal.",
+        u.changed,
+        u.untracked,
+        names.join(", ")
+    )
+}
+
 pub fn create_goal(
     d: &Daemon,
     crew_name: &str,
@@ -60,6 +143,7 @@ pub fn create_goal(
         return Err(Error::Invalid("budget must be more than $0".into()));
     }
     let done_when = done_when.map(str::trim).filter(|s| !s.is_empty());
+    let uncommitted = check_checkout(&crew.repo)?;
     let goal = d.db(|s| {
         let g = s.create_goal(crew.id, text, done_when, budget)?;
         if echo_you {
@@ -75,7 +159,7 @@ pub fn create_goal(
             kind: RunKind::Lead,
             agent: Agent::Claude,
             title: format!("plan goal #{}", g.id),
-            prompt: lead_prompt(&g, crew.test_cmd.as_deref()),
+            prompt: lead_prompt_with(&g, crew.test_cmd.as_deref(), uncommitted.as_ref()),
             attempt: 1,
             session_id: None,
         })?;
@@ -89,6 +173,10 @@ pub fn create_goal(
                 usd(g.budget_usd)
             ),
         )?;
+        if let Some(u) = &uncommitted {
+            let text = uncommitted_warning(g.id, u);
+            s.add_checkin(crew.id, Some(g.id), Author::Crew, &text)?;
+        }
         Ok(g)
     })?;
     d.wake();
@@ -119,10 +207,24 @@ pub fn set_budget(d: &Daemon, goal_id: Id, amount: f64) -> Result<Goal> {
     {
         return resume_goal(d, g);
     }
-    Ok(g)
+    // Lowered below what a running goal has spent, it stops there.
+    check_budget(d, g.id)?;
+    d.db(|s| s.goal(g.id))
 }
 
-const BUDGET_NOTE: &str = "budget reached";
+fn exceeded(g: &Goal) -> bool {
+    budget_state(g.spent_usd, g.budget_usd) == BudgetState::Exceeded
+}
+
+/// How to go on with a goal whose budget is used up. /resume doesn't.
+fn over_budget(g: &Goal) -> String {
+    format!(
+        "It has spent {} of its {} budget. /budget #{} <usd> to raise it and go on.",
+        usd(g.spent_usd),
+        usd(g.budget_usd),
+        g.id
+    )
+}
 
 /// Ask live runs to stop with SIGINT; they record themselves as `stopped`.
 fn stop_live(d: &Daemon, run_ids: &[Id]) {
@@ -176,7 +278,8 @@ pub fn pause_goal(d: &Daemon, goal: Goal, reason: &str) -> Result<Goal> {
             goal.id, goal.status
         )));
     }
-    if goal.status == GoalStatus::Paused {
+    // Paused by hand, a goal that waits for a usage limit stays paused.
+    if goal.status == GoalStatus::Paused && limits::waits_until(&goal).is_none() {
         return Ok(goal);
     }
     let (g, runs) = d.db(|s| {
@@ -194,15 +297,73 @@ pub fn pause_goal(d: &Daemon, goal: Goal, reason: &str) -> Result<Goal> {
         g.crew_id,
         Some(g.id),
         Author::Crew,
-        &format!(
-            "Paused goal #{} ({reason}). /resume #{} to continue.",
-            g.id, g.id
-        ),
+        &if reason == BUDGET_NOTE {
+            format!("Paused goal #{} ({reason}). {}", g.id, over_budget(&g))
+        } else {
+            format!(
+                "Paused goal #{} ({reason}). /resume #{} to continue.",
+                g.id, g.id
+            )
+        },
     )?;
     Ok(g)
 }
 
+/// The user's plan with `agent` ran out: wait until `at`, then go on by itself.
+pub(crate) fn pause_for_limit(d: &Daemon, goal_id: Id, agent: Agent, at: i64) -> Result<()> {
+    let g = d.db(|s| s.goal(goal_id))?;
+    // Already paused: by hand, or by another run that hit the same limit.
+    if g.status.is_open() && g.status != GoalStatus::Paused {
+        pause_goal(d, g, &limits::note(agent, at))?;
+    }
+    Ok(())
+}
+
+/// The limit has reset, but there is no budget left to go on with.
+pub(crate) fn pause_for_budget(d: &Daemon, goal: &Goal) -> Result<()> {
+    d.db(|s| s.set_goal_status(goal.id, GoalStatus::Paused, Some(BUDGET_NOTE)))?;
+    say(
+        d,
+        goal.crew_id,
+        Some(goal.id),
+        Author::Crew,
+        &format!(
+            "The usage limit has reset, but goal #{} has spent its budget. /budget #{} <usd> to continue.",
+            goal.id, goal.id
+        ),
+    )
+}
+
+/// Go on with a goal from what is finished. For a failed one that is a retry:
+/// failed tasks start over, finished ones stay, and work that could not be
+/// merged gets one more repair. Work that only could not be saved is saved,
+/// not done again. With its budget used up a goal doesn't go on: it waits,
+/// paused, until the budget is raised.
 pub fn resume_goal(d: &Daemon, goal: Goal) -> Result<Goal> {
+    match goal.status {
+        GoalStatus::Done => {
+            return Err(Error::Invalid(format!("goal #{} is done", goal.id)));
+        }
+        GoalStatus::Merging => return Ok(goal),
+        _ => {}
+    }
+    let goal = d.db(|s| s.goal(goal.id))?;
+    let broke = exceeded(&goal);
+    let retry = goal.status == GoalStatus::Failed;
+    if broke && !retry {
+        if goal.status != GoalStatus::Paused {
+            return pause_goal(d, goal, BUDGET_NOTE);
+        }
+        let g = d.db(|s| s.set_goal_status(goal.id, GoalStatus::Paused, Some(BUDGET_NOTE)))?;
+        let text = format!("Goal #{} stays paused. {}", g.id, over_budget(&g));
+        say(d, g.crew_id, Some(g.id), Author::Crew, &text)?;
+        return Ok(g);
+    }
+    if broke && let Some(mut r) = repair::load(d, goal.id)? {
+        // The repair asked for now starts when there is budget for it.
+        r.allowed = true;
+        repair::save(d, goal.id, &r)?;
+    }
     let g = d.db(|s| {
         let runs = s.runs_for_goal(goal.id)?;
         let planned = runs
@@ -218,16 +379,31 @@ pub fn resume_goal(d: &Daemon, goal: Goal) -> Result<Goal> {
                 s.set_run_status(r.id, RunStatus::Queued, None)?;
             }
         }
-        if goal.status == GoalStatus::Failed {
-            // Start the failed tasks over.
-            for r in latest_by_title(&runs).values() {
-                if r.status == RunStatus::Failed {
+        if retry {
+            // Start the failed tasks over. Not a failed repair: the merge
+            // below starts a new one if it is still needed.
+            for r in latest_tries(&runs) {
+                if r.status != RunStatus::Failed {
+                    continue;
+                }
+                if s.run_unsaved(r.id)? {
+                    // `exec` only saves what it left.
+                    s.set_run_status(r.id, RunStatus::Queued, None)?;
+                } else if !is_repair(r) {
                     s.insert_run(&retry_of(r, 1))?;
                 }
             }
         }
+        if broke {
+            return s.set_goal_status(goal.id, GoalStatus::Paused, Some(BUDGET_NOTE));
+        }
         s.set_goal_status(goal.id, status, None)
     })?;
+    if broke {
+        let text = format!("Goal #{} can't go on yet. {}", g.id, over_budget(&g));
+        say(d, g.crew_id, Some(g.id), Author::Crew, &text)?;
+        return Ok(g);
+    }
     say(
         d,
         g.crew_id,
@@ -237,7 +413,7 @@ pub fn resume_goal(d: &Daemon, goal: Goal) -> Result<Goal> {
     )?;
     d.wake();
     if g.status == GoalStatus::Running {
-        maybe_merge(d, g.id)?;
+        maybe_merge(d, g.id, retry)?;
     }
     Ok(g)
 }
@@ -253,15 +429,6 @@ fn retry_of(r: &Run, attempt: u32) -> NewRun {
         attempt,
         session_id: None,
     }
-}
-
-/// The newest run for each (kind, title).
-fn latest_by_title(runs: &[Run]) -> HashMap<(RunKind, String), &Run> {
-    let mut m: HashMap<(RunKind, String), &Run> = HashMap::new();
-    for r in runs {
-        m.insert((r.kind, r.title.clone()), r);
-    }
-    m
 }
 
 /// Called by `exec` after a run's end is stored. `cost` is what this leg spent.
@@ -282,6 +449,12 @@ pub fn on_run_end(d: &Daemon, run_id: Id, cost: f64) -> Result<()> {
                 Err(e) => fail_or_retry(d, &goal, &run, &e.to_string())?,
             }
         }
+        (_, RunStatus::Failed) if d.db(|s| s.run_unsaved(run.id))? => {
+            stop_unsaved(d, &goal, &run)?;
+        }
+        // A repair isn't tried twice: `merge` looks at what it left and stops
+        // the goal with a reason.
+        (_, RunStatus::Failed) if is_repair(&run) => maybe_merge(d, goal_id, false)?,
         (_, RunStatus::Failed) => {
             let why = run.error.clone().unwrap_or_else(|| "it failed".into());
             fail_or_retry(d, &goal, &run, &why)?;
@@ -294,7 +467,7 @@ pub fn on_run_end(d: &Daemon, run_id: Id, cost: f64) -> Result<()> {
                 Author::Crew,
                 &format!("✓ {tag} done ({}).{}", usd(run.cost_usd), denial_note(&run)),
             )?;
-            maybe_merge(d, goal_id)?;
+            maybe_merge(d, goal_id, false)?;
         }
         (_, RunStatus::Stopped) if goal.status != GoalStatus::Paused => {
             say(
@@ -310,6 +483,43 @@ pub fn on_run_end(d: &Daemon, run_id: Id, cost: f64) -> Result<()> {
     check_budget(d, goal_id)?;
     d.wake();
     Ok(())
+}
+
+/// The agent did its work, but we could not commit or fetch it. Another try
+/// of the agent would cost as much again and hit the same problem, so the
+/// goal stops, and going on repeats only the saving.
+fn stop_unsaved(d: &Daemon, goal: &Goal, run: &Run) -> Result<()> {
+    let tag = format!("#{} {}", run.id, run.title);
+    let why = run.error.as_deref().unwrap_or("no reason given");
+    let on_box = d.db(|s| s.run_box(run.id))?;
+    let kind = match on_box {
+        Some(_) => UNFETCHED_NOTE,
+        None => UNSAVED_NOTE,
+    };
+    let runs = d.db(|s| {
+        s.set_goal_status(
+            goal.id,
+            GoalStatus::Failed,
+            Some(&format!("{kind}{tag}\n{why}")),
+        )?;
+        s.runs_for_goal(goal.id)
+    })?;
+    let live = runs.iter().filter(|r| r.status.is_live()).map(|r| r.id);
+    stop_live(d, &live.collect::<Vec<_>>());
+    let folder = run.worktree.as_deref().unwrap_or(Path::new("?")).display();
+    let place = on_box.map_or(String::new(), |b| format!(" on box {b}"));
+    say(
+        d,
+        goal.crew_id,
+        Some(goal.id),
+        Author::Lead,
+        &format!(
+            "✗ {tag} is finished, but its work could not be saved: {why}\nI stopped goal #{0}. \
+             Nothing is lost: the work is in {folder}{place}.\n/resume #{0} saves it again, \
+             without doing the task again.",
+            goal.id
+        ),
+    )
 }
 
 fn denial_note(run: &Run) -> String {
@@ -434,8 +644,10 @@ fn check_budget(d: &Daemon, goal_id: Id) -> Result<()> {
     Ok(())
 }
 
-/// If every task of a running goal has succeeded, merge it.
-pub fn maybe_merge(d: &Daemon, goal_id: Id) -> Result<()> {
+/// If every task of a running goal has succeeded, merge it. A repair run only
+/// has to be over: `merge` copes with one that failed. `retry` is set when the
+/// user resumed a failed goal, which allows one more repair.
+pub fn maybe_merge(d: &Daemon, goal_id: Id, retry: bool) -> Result<()> {
     let (goal, runs) = d.db(|s| Ok((s.goal(goal_id)?, s.runs_for_goal(goal_id)?)))?;
     if goal.status != GoalStatus::Running {
         return Ok(());
@@ -444,28 +656,55 @@ pub fn maybe_merge(d: &Daemon, goal_id: Id) -> Result<()> {
     if workers.is_empty() || workers.iter().any(|r| r.status.is_live()) {
         return Ok(());
     }
-    let latest = latest_by_title(&runs);
-    let all_done = latest
+    let all_done = latest_tries(&runs)
         .iter()
-        .filter(|((k, _), _)| *k == RunKind::Worker)
-        .all(|(_, r)| r.status == RunStatus::Succeeded);
+        .filter(|r| r.kind == RunKind::Worker)
+        .all(|r| {
+            r.status == RunStatus::Succeeded || (r.status == RunStatus::Failed && is_repair(r))
+        });
     if !all_done {
         return Ok(());
     }
     {
         let mut m = d.inner.merging.lock().unwrap_or_else(|p| p.into_inner());
-        if !m.insert(goal_id) {
+        if let Some(again) = m.get_mut(&goal_id) {
+            // The merge that is ending looks again, and mustn't forget this.
+            *again |= retry;
             return Ok(());
         }
+        m.insert(goal_id, false);
     }
     d.db(|s| s.set_goal_status(goal_id, GoalStatus::Merging, None))?;
     let d2 = d.clone();
     tokio::spawn(async move {
-        if let Err(e) = merge::merge_goal(&d2, goal_id).await {
+        if let Err(e) = merge::merge_goal(&d2, goal_id, retry).await {
+            eprintln!("melliferd: merging goal #{goal_id} failed: {e}");
+            // Not left as "merging" for good.
+            let note = format!("the work could not be merged: {e}");
+            if let Err(e) = d2.db(|s| s.set_goal_status(goal_id, GoalStatus::Failed, Some(&note))) {
+                eprintln!("melliferd: goal #{goal_id}: {e}");
+            }
+        }
+        let again = d2.inner.merging.lock().map(|mut m| m.remove(&goal_id));
+        let again = again.ok().flatten().unwrap_or(false);
+        // Look again: a repair queued by the merge may already be over, and
+        // its own call was turned away while `merging` still held the goal.
+        if let Err(e) = maybe_merge(&d2, goal_id, again) {
             eprintln!("melliferd: merging goal #{goal_id} failed: {e}");
         }
-        d2.inner.merging.lock().map(|mut m| m.remove(&goal_id)).ok();
+        d2.wake();
     });
+    Ok(())
+}
+
+/// Goals a previous daemon was merging when it stopped: merge them again.
+fn resume_merges(d: &Daemon) -> Result<()> {
+    for g in d.db(|s| s.goals(None, true))? {
+        if g.status == GoalStatus::Merging {
+            d.db(|s| s.set_goal_status(g.id, GoalStatus::Running, None))?;
+            maybe_merge(d, g.id, false)?;
+        }
+    }
     Ok(())
 }
 
@@ -484,12 +723,8 @@ pub fn standup_text(d: &Daemon, crew: &Crew) -> Result<String> {
     }
     let mut out = format!("Standup for {}:", crew.name);
     for (g, runs) in goals {
-        let latest = latest_by_title(&runs);
-        let workers: Vec<&&Run> = latest
-            .iter()
-            .filter(|((k, _), _)| *k == RunKind::Worker)
-            .map(|(_, r)| r)
-            .collect();
+        let mut workers = latest_tries(&runs);
+        workers.retain(|r| r.kind == RunKind::Worker);
         let count = |st: RunStatus| workers.iter().filter(|r| r.status == st).count();
         let tasks = if workers.is_empty() {
             "planning".to_string()
@@ -614,13 +849,19 @@ pub fn start_ready(d: &Daemon) -> Result<()> {
     let mut cursor = d.inner.box_cursor.lock().unwrap_or_else(|p| p.into_inner());
     let mut to_start = Vec::new();
     let mut waiting: Vec<Id> = Vec::new();
+    let mut broke: Vec<Id> = Vec::new();
     for run in queued {
         if live.contains_key(&run.id) {
             continue;
         }
         if let Some(gid) = run.goal_id {
             match goals.get(&gid) {
-                Some(g) if matches!(g.status, GoalStatus::Planning | GoalStatus::Running) => {}
+                Some(g) if matches!(g.status, GoalStatus::Planning | GoalStatus::Running) => {
+                    if exceeded(g) {
+                        broke.push(gid);
+                        continue;
+                    }
+                }
                 _ => continue,
             }
         }
@@ -652,6 +893,8 @@ pub fn start_ready(d: &Daemon) -> Result<()> {
         let ran_before = run.started_at.is_some();
         let place: Option<Placement> = match (run.kind, pinned.get(&run.id)) {
             (RunKind::Lead, _) => local_free.then_some(None),
+            // The merged work a repair starts from exists only here.
+            _ if is_repair(&run) => local_free.then_some(None),
             // Back where it ran, healthy or not (if the box is down, the run
             // fails and says so rather than silently moving).
             (RunKind::Worker, Some(b)) => box_free(b).then(|| Some(b.clone())),
@@ -690,6 +933,10 @@ pub fn start_ready(d: &Daemon) -> Result<()> {
     }
     drop(cursor);
     drop(live);
+    broke.dedup();
+    for g in broke {
+        check_budget(d, g)?;
+    }
     for (run, crew, place) in to_start {
         if let Some(b) = &place
             && pinned.get(&run.id) != Some(b)
@@ -739,17 +986,31 @@ const FORWARD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(24
 
 pub async fn scheduler(d: Daemon) {
     let mut shutdown = d.shutdown_requested();
+    if let Err(e) = resume_merges(&d) {
+        eprintln!("melliferd: going on with merges: {e}");
+    }
     let mut last_keepalive = tokio::time::Instant::now();
     loop {
         if *shutdown.borrow() {
             return;
         }
         boxes::recheck_stale(&d, BOX_RECHECK_SECS);
+        ports::supervise(&d);
         if last_keepalive.elapsed() >= FORWARD_KEEPALIVE {
             last_keepalive = tokio::time::Instant::now();
             let d2 = d.clone();
-            tokio::spawn(async move { boxes::keep_forwards(&d2).await });
+            tokio::spawn(async move { ports::keep_masters(&d2).await });
         }
+        let now = mellifer_store::now();
+        let due =
+            limits::resume_due(&d, now).and_then(|a| Ok(a | crate::chats::resume_due(&d, now)?));
+        let resets_soon = match due {
+            Ok(soon) => soon,
+            Err(e) => {
+                eprintln!("melliferd: usage limits: {e}");
+                false
+            }
+        };
         if let Err(e) = start_ready(&d) {
             eprintln!("melliferd: scheduler: {e}");
         }
@@ -757,7 +1018,8 @@ pub async fn scheduler(d: Daemon) {
             eprintln!("melliferd: standups: {e}");
         }
         if d.inner.cfg.keep_awake {
-            let want = d.live_count() > 0;
+            // Asleep, the computer would miss the reset it waits for.
+            let want = d.live_count() > 0 || resets_soon;
             if let Ok(mut a) = d.inner.awake.lock() {
                 a.set(want);
             }
@@ -767,5 +1029,52 @@ pub async fn scheduler(d: Daemon) {
             _ = tokio::time::sleep(d.inner.cfg.tick) => {}
             _ = shutdown.changed() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A goal is marked failed just before its merge returns. "Try again" in
+    /// that moment must not be forgotten.
+    #[test]
+    fn a_retry_while_a_merge_ends_is_remembered() {
+        let (_dir, d) = exec::tests::daemon();
+        d.db(|s| {
+            let crew = s.add_crew(&mellifer_store::NewCrew {
+                name: "web".into(),
+                repo: "/r".into(),
+                test_cmd: None,
+                checkin_minutes: 240,
+                max_parallel: 1,
+                default_budget_usd: 5.0,
+                model: None,
+                agent: Agent::Claude,
+                boxes: vec![],
+                run_mode: RunMode::Local,
+            })?;
+            let g = s.create_goal(crew.id, "g", None, 5.0)?;
+            let run = s.insert_run(&NewRun {
+                crew_id: crew.id,
+                goal_id: Some(g.id),
+                kind: RunKind::Worker,
+                agent: Agent::Claude,
+                title: "t".into(),
+                prompt: String::new(),
+                attempt: 1,
+                session_id: None,
+            })?;
+            s.set_run_status(run.id, RunStatus::Succeeded, None)?;
+            s.set_goal_status(g.id, GoalStatus::Running, None)
+        })
+        .unwrap();
+        let ending = || d.inner.merging.lock().unwrap().get(&1).copied();
+        d.inner.merging.lock().unwrap().insert(1, false);
+        maybe_merge(&d, 1, false).unwrap();
+        assert_eq!(ending(), Some(false));
+        maybe_merge(&d, 1, true).unwrap();
+        maybe_merge(&d, 1, false).unwrap();
+        assert_eq!(ending(), Some(true));
     }
 }

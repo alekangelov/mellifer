@@ -4,20 +4,23 @@
 //! With `--demo` each does what docs/prototype.html does (`goalModal`,
 //! `newAgent`, `botModal`, `draftPR`). Live, they send the daemon the same
 //! calls as the CLI: `goal.create` (`mellifer goal`) and `crew.add`
-//! (`mellifer crew add`). Crews open their own pull requests when a goal is
-//! done, and the daemon has no command to retry one, so Draft a pull request
-//! shows the `gh` command to run instead.
+//! (`mellifer crew add`). With no crew yet, New goal and Start an agent open
+//! New crew first and come back afterwards. Crews open their own pull
+//! requests when a goal is done; for one that didn't get one, Draft a pull
+//! request pushes its branch and opens it with the user's own `git` and `gh`.
 
 use gpui::{
-    AnyElement, App, AppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Size,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, hsla, point, prelude::FluentBuilder,
-    px, rgba,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    PathPromptOptions, Pixels, SharedString, Size, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, point, prelude::FluentBuilder, rgba,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use mellifer_core::GoalStatus;
 use mellifer_protocol::method;
-use mellifer_ui::{BtnKind, SANS, button, c, color::*, icon, mono_text, text};
+use mellifer_ui::{
+    BtnKind, button, button_sm, c, color::*, icon, mono_text, motion, px, rd, sans, text, ts,
+};
 use serde_json::{Value, json};
 
 use crate::live::Command;
@@ -31,6 +34,10 @@ pub enum Form {
     Crew(CrewForm),
     Bot(BotForm),
     Pr(PrForm),
+    /// One line: a folder on a box, or a new name.
+    Ask(crate::projects::Ask),
+    /// Prompts, project settings and schedules (library_sheets.rs).
+    Library(Box<crate::library_sheets::Open>),
 }
 
 /// New goal (`goalModal`) or Start an agent (`newAgent`).
@@ -38,8 +45,10 @@ pub enum Form {
 pub struct GoalForm {
     /// Start an agent rather than New goal.
     agent: bool,
-    /// Who works on it: an index into [`who_options`].
+    /// Demo: who works on it, an index into [`who_options`].
     who: usize,
+    /// Live: the crew that gets it, by name so a refresh can't move the pick.
+    crew: Option<String>,
     /// The issue it came from ("GH-231 · GitHub"), from Tasks.
     from: Option<String>,
     /// Demo: "Check in", an index into `CHECK_IN`.
@@ -52,11 +61,12 @@ pub struct GoalForm {
 /// New crew (`crew.add`).
 #[derive(Debug, Default)]
 pub struct CrewForm {
-    /// Opened from Team › Bot orgs › New bot.
-    for_bot: bool,
+    /// The sheet that was asked for before there was a crew; it opens once
+    /// the crew is there.
+    then: Option<Then>,
     /// 0 claude, 1 codex.
     agent: usize,
-    /// 0 this Mac, 1 boxes only, 2 overflow.
+    /// 0 this computer, 1 boxes only, 2 overflow.
     mode: usize,
     boxes: Vec<String>,
     sent: Option<String>,
@@ -73,13 +83,25 @@ pub struct BotForm {
 /// Draft a pull request.
 #[derive(Debug, Default)]
 pub struct PrForm {
-    /// Demo: index into `ship::SESSIONS`. Live: into [`pr_candidates`].
+    /// Demo: index into `ship::SESSIONS`.
     pick: usize,
+    /// Live: the goal, one of [`pr_candidates`] (the first when unset).
+    goal: Option<i64>,
     /// "Open as a draft".
     draft: bool,
     /// Demo: put the picked session's commit message in the box on the
     /// next frame (a dropdown pick has no window to do it with).
     refill: bool,
+    /// Live: git and gh are running.
+    busy: bool,
+    err: Option<String>,
+}
+
+/// New goal or Start an agent, waiting for the first crew.
+#[derive(Debug, Clone)]
+struct Then {
+    agent: bool,
+    pre: Option<Prefill>,
 }
 
 /// The sheets' text boxes (made once, in `pages::Inputs::new`).
@@ -94,6 +116,10 @@ pub struct Inputs {
     pub bot_name: Entity<InputState>,
     pub bot_cap: Entity<InputState>,
     pub pr_msg: Entity<InputState>,
+    pub ask: Entity<InputState>,
+    /// The sheet itself, focused when none of its text boxes is, so Enter
+    /// and Escape keep working after a click on a button or the background.
+    pub sheet: FocusHandle,
 }
 
 impl Inputs {
@@ -116,11 +142,21 @@ impl Inputs {
             ),
             budget: mk("10", window, cx),
             crew_name: mk("web", window, cx),
-            crew_repo: mk("~/src/web", window, cx),
+            crew_repo: mk(
+                if cfg!(windows) {
+                    r"C:\src\web"
+                } else {
+                    "~/src/web"
+                },
+                window,
+                cx,
+            ),
             crew_test: mk("npm test", window, cx),
             bot_name: mk("deps-bot", window, cx),
             bot_cap: mk("20", window, cx),
             pr_msg: mk("What the change does", window, cx),
+            ask: mk("~/src/web", window, cx),
+            sheet: cx.focus_handle(),
         };
         let on_enter = |s: &Entity<InputState>,
                         f: fn(&mut MainView, &mut Window, &mut Context<MainView>),
@@ -143,6 +179,7 @@ impl Inputs {
             on_enter(s, submit_bot, window, cx);
         }
         on_enter(&i.pr_msg, submit_pr, window, cx);
+        on_enter(&i.ask, submit_ask, window, cx);
         i
     }
 
@@ -158,6 +195,7 @@ impl Inputs {
             &self.bot_name,
             &self.bot_cap,
             &self.pr_msg,
+            &self.ask,
         ]
         .into_iter()
     }
@@ -213,10 +251,23 @@ const TPL: [(&str, &str, &str); 6] = [
 ];
 const AGENTS: [&str; 2] = ["claude", "codex"];
 const MODES: [&str; 3] = ["local", "box", "overflow"];
+/// What the "Workers run on" control calls each of [`MODES`].
+const RUN_ON: [&str; 3] = [
+    if cfg!(target_os = "macos") {
+        "This Mac"
+    } else if cfg!(windows) {
+        "This PC"
+    } else {
+        "This computer"
+    },
+    "Boxes",
+    "Overflow",
+];
 
 // ------------------------------------------------------------------ open
 
 /// What Start an agent starts with (Tasks › Start a session from this).
+#[derive(Debug, Clone)]
 pub struct Prefill {
     pub text: String,
     /// "GH-231 · GitHub".
@@ -249,6 +300,33 @@ pub fn new_goal(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView
     open_goal(v, false, None, window, cx);
 }
 
+/// New goal for one crew (Project › New goal).
+pub fn new_goal_for(v: &mut MainView, crew: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    open_goal(v, false, None, window, cx);
+    if let Some(Form::Goal(f)) = &mut v.form
+        && !v.model.demo
+    {
+        f.crew = Some(crew.to_string());
+    }
+    set_budget(v, window, cx);
+}
+
+/// Live: start the budget at what the picked crew's goals usually get.
+fn set_budget(v: &MainView, window: &mut Window, cx: &mut App) {
+    let Some(Form::Goal(f)) = &v.form else {
+        return;
+    };
+    let usd = v.model.live.as_deref().and_then(|st| {
+        st.crews
+            .iter()
+            .find(|cv| Some(&cv.crew.name) == f.crew.as_ref())
+            .map(|cv| cv.crew.default_budget_usd)
+    });
+    if let Some(usd) = usd {
+        set(&v.inputs.form.budget, usd.to_string(), window, cx);
+    }
+}
+
 /// The sidebar's +, Tasks › New agent, `C`.
 pub fn new_agent(
     v: &mut MainView,
@@ -266,6 +344,10 @@ fn open_goal(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) {
+    if v.no_crews() {
+        open_crew(v, Some(Then { agent, pre }), window, cx);
+        return;
+    }
     forget(v, T_GOAL);
     let i = &v.inputs.form;
     let (goal, prompt, done, budget) = (
@@ -280,38 +362,72 @@ fn open_goal(
     set(&done, "", window, cx);
     set(&budget, if agent { "5" } else { "10" }, window, cx);
     let who = default_who(v, agent, pre.as_ref().and_then(|p| p.repo.as_deref()));
+    let crew = live_crews(v).get(who).cloned();
     v.open_form(
         Form::Goal(GoalForm {
             agent,
             who,
+            crew,
             from: pre.and_then(|p| p.from),
             ..Default::default()
         }),
         cx,
     );
+    set_budget(v, window, cx);
     focus(if agent { &prompt } else { &goal }, window, cx);
 }
 
-/// Team › Bot orgs › New bot (live), or Connect a crew.
-pub fn new_crew(v: &mut MainView, for_bot: bool, window: &mut Window, cx: &mut Context<MainView>) {
+/// Set up a crew.
+pub fn new_crew(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    open_crew(v, None, window, cx);
+}
+
+/// What was typed stays if the sheet is closed and opened again (to connect
+/// a box in between); it is cleared once the crew exists.
+fn open_crew(
+    v: &mut MainView,
+    then: Option<Then>,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
     forget(v, T_CREW);
-    let i = &v.inputs.form;
-    let (name, repo, test) = (
-        i.crew_name.clone(),
-        i.crew_repo.clone(),
-        i.crew_test.clone(),
+    let (name, repo) = (
+        v.inputs.form.crew_name.clone(),
+        v.inputs.form.crew_repo.clone(),
     );
-    for s in [&name, &repo, &test] {
-        set(s, "", window, cx);
+    if let Some((n, r)) = crew_prefill(&v.model, &value(&name, cx), &value(&repo, cx)) {
+        set(&name, n, window, cx);
+        set(&repo, r, window, cx);
     }
     v.open_form(
         Form::Crew(CrewForm {
-            for_bot,
+            then,
             ..Default::default()
         }),
         cx,
     );
     focus(&name, window, cx);
+}
+
+/// The name and folder the New crew sheet starts with: the project selected
+/// in the sidebar. `None` keeps what is in the boxes, `name` and `repo`: a
+/// crew works here, so a folder on a box is no use, and what was typed stays.
+fn crew_prefill(m: &crate::model::Model, name: &str, repo: &str) -> Option<(String, String)> {
+    let suggest = |p: &str| crew_name_for(std::path::Path::new(p));
+    let here = |p: &mellifer_protocol::ProjectView| p.project.box_name.is_none();
+    let project = m.cur_project().map(|(p, _)| p).filter(|p| here(p))?;
+    // An earlier suggestion nobody changed may make way for another.
+    let suggested = m
+        .fleet
+        .as_ref()?
+        .projects
+        .iter()
+        .any(|p| p.project.path == repo && suggest(repo) == name);
+    if !(suggested || name.is_empty() && repo.is_empty()) {
+        return None;
+    }
+    let path = project.project.path.clone();
+    Some((suggest(&path), path))
 }
 
 /// Team › Bot orgs › New bot (demo).
@@ -346,10 +462,29 @@ pub fn draft_pr(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView
         Form::Pr(PrForm {
             pick,
             draft: true,
-            refill: false,
+            ..Default::default()
         }),
         cx,
     );
+    if v.model.demo {
+        let msg = v.inputs.form.pr_msg.clone();
+        focus(&msg, window, cx);
+    } else {
+        window.focus(&v.inputs.form.sheet, cx);
+    }
+}
+
+/// Draft a pull request for goal `id` (Goals › Open a pull request).
+pub fn draft_pr_for(v: &mut MainView, id: i64, window: &mut Window, cx: &mut Context<MainView>) {
+    draft_pr(v, window, cx);
+    if let Some(Form::Pr(f)) = &mut v.form {
+        f.goal = Some(id);
+    }
+}
+
+/// The candidate the sheet is on.
+fn picked(f: &PrForm, cands: &[NoPr]) -> usize {
+    cands.iter().position(|c| Some(c.id) == f.goal).unwrap_or(0)
 }
 
 /// `tpl`'s default bot name: "dependency-bot" style (`t[0].split(' ')[0]`).
@@ -500,20 +635,14 @@ pub fn check_crew_name(n: &str) -> Result<(), String> {
 /// `~/x` → `$HOME/x`, then the real path (the daemon wants it absolute).
 fn repo_path(p: &str) -> Result<String, String> {
     if p.is_empty() {
-        return Err("Say where the repository is, like ~/src/web.".into());
+        return Err("Choose the repository's folder: press Browse, or type its path.".into());
     }
-    let full = match (p.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if !home.is_empty() => format!("{home}/{rest}"),
-        _ => p.to_string(),
-    };
-    std::fs::canonicalize(&full)
+    mellifer_sys::canonicalize(&mellifer_sys::expand_home(p))
         .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| format!("{p}: {e}"))
-}
-
-/// A word for a POSIX shell, in single quotes.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("There is no folder at {p}."),
+            _ => format!("{p}: {e}"),
+        })
 }
 
 /// A finished goal without a pull request: (id, goal, crew, repo, branch,
@@ -557,9 +686,57 @@ pub fn pr_candidates(st: &mellifer_protocol::StatusResult) -> Vec<NoPr> {
     v.into_iter().map(|(_, c)| c).collect()
 }
 
-/// The commands that push a goal's branch and open its pull request with
-/// the user's own `gh`, as the daemon would have.
-pub fn gh_command(c: &NoPr, draft: bool) -> String {
+/// Push a goal's branch and open its pull request with the user's own `git`
+/// and `gh`, as the daemon does when a goal finishes. Blocks; returns the
+/// pull request's address.
+fn open_pull_request(c: &NoPr, draft: bool) -> Result<String, String> {
+    let run = |prog: &str, args: &[String]| -> Result<String, String> {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args)
+            .current_dir(&c.repo)
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GH_PROMPT_DISABLED", "1");
+        let out = mellifer_sys::quiet(&mut cmd)
+            .output()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => format!("{prog} is not installed."),
+                _ => format!("{prog}: {e}"),
+            })?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(tail(&String::from_utf8_lossy(&out.stderr), 5))
+        }
+    };
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    if !std::path::Path::new(&c.repo).is_dir() {
+        return Err(format!("The repository at {} is gone.", c.repo));
+    }
+    run("git", &words(&["remote", "get-url", "origin"]))
+        .map_err(|e| format!("No remote called origin to push to: {e}"))?;
+    run("git", &words(&["push", "-u", "origin", &c.branch]))
+        .map_err(|e| format!("git push failed: {e}"))?;
+    let out = run("gh", &gh_args(c, draft)).map_err(|e| format!("gh pr create failed: {e}"))?;
+    pr_url(&out).ok_or_else(|| format!("gh printed no address: {}", tail(&out, 3)))
+}
+
+/// The last `n` lines of a command's output.
+fn tail(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// The address `gh pr create` prints last.
+fn pr_url(out: &str) -> Option<String> {
+    out.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| pages::is_web_url(l))
+        .map(str::to_string)
+}
+
+fn gh_args(c: &NoPr, draft: bool) -> Vec<String> {
     let title: String = c
         .goal
         .lines()
@@ -568,18 +745,20 @@ pub fn gh_command(c: &NoPr, draft: bool) -> String {
         .chars()
         .take(72)
         .collect();
-    format!(
-        "cd {} && git push -u origin {} && gh pr create{} --head {} --title {} --body {}",
-        sh_quote(&c.repo),
-        sh_quote(&c.branch),
-        if draft { " --draft" } else { "" },
-        sh_quote(&c.branch),
-        sh_quote(&title),
-        sh_quote(&format!(
-            "Goal #{} of the {} crew, from Mellifer.",
-            c.id, c.crew
-        )),
-    )
+    let mut v = vec![
+        "pr".to_string(),
+        "create".into(),
+        "--head".into(),
+        c.branch.clone(),
+        "--title".into(),
+        title,
+        "--body".into(),
+        format!("Goal #{} of the {} crew, from Mellifer.", c.id, c.crew),
+    ];
+    if draft {
+        v.push("--draft".into());
+    }
+    v
 }
 
 /// Demo: the commit message for a session (`s.asked` up to the first `.`
@@ -618,7 +797,8 @@ fn pr_body(pick: usize) -> Vec<String> {
     out
 }
 
-fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+/// Call the daemon; the answer lands in `Model::replies` under `tag`.
+pub(crate) fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
     v.model.replies.insert(tag.to_string(), Reply::Pending);
     v.backend.send(Command::Rpc {
         tag: tag.to_string(),
@@ -636,7 +816,7 @@ fn submit_goal(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
     if f.sent.is_some() {
         return;
     }
-    let (agent, who) = (f.agent, f.who);
+    let (agent, who, crew) = (f.agent, f.who, f.crew.clone());
     let i = &v.inputs.form;
     let field = if agent {
         i.prompt.clone()
@@ -654,6 +834,15 @@ fn submit_goal(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
     if t.is_empty() {
         if agent && v.model.demo {
             crate::toast::push(v, "Say what the agent should do first");
+        } else if !v.model.demo {
+            err(
+                v,
+                if agent {
+                    "Say what the agent should do first.".into()
+                } else {
+                    "Say what the goal is first.".into()
+                },
+            );
         }
         focus(&field, window, cx);
         cx.notify();
@@ -671,9 +860,16 @@ fn submit_goal(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
         demo_goal(v, agent, who, &t, &done, budget, window, cx);
         return;
     }
-    let crews = live_crews(v);
-    let Some(crew) = crews.get(who).cloned() else {
-        err(v, "Add a crew first: Connect a crew.".into());
+    let Some(crew) = crew.or_else(|| live_crews(v).first().cloned()) else {
+        if v.no_crews() {
+            connect_first(v, window, cx);
+            return;
+        }
+        let why = v.model.offline.clone().unwrap_or_default();
+        err(
+            v,
+            format!("Not connected to Mellifer's background service yet. {why}"),
+        );
         cx.notify();
         return;
     };
@@ -693,6 +889,23 @@ fn submit_goal(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
         }),
     );
     cx.notify();
+}
+
+/// Open New crew and come back to this sheet, with its text, afterwards.
+fn connect_first(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(Form::Goal(f)) = &v.form else {
+        return;
+    };
+    let i = &v.inputs.form;
+    let then = Then {
+        agent: f.agent,
+        pre: Some(Prefill {
+            text: value(if f.agent { &i.prompt } else { &i.goal }, cx),
+            from: f.from.clone(),
+            repo: None,
+        }),
+    };
+    open_crew(v, Some(then), window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -749,6 +962,7 @@ fn demo_goal(
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "api-server".into());
         let n = v.backend.demo_add_session(&repo, &slug(t));
+        v.select(n.clone(), cx);
         pages::goal::add_demo(v, t, &repo, budget.unwrap_or(10.), crit, &n);
         v.go(Page::Goal, cx);
         crate::toast::push(v, format!("Goal created. {n} is working on it."));
@@ -756,7 +970,63 @@ fn demo_goal(
     cx.notify();
 }
 
-fn submit_crew(v: &mut MainView, _window: &mut Window, cx: &mut Context<MainView>) {
+/// Pick the repository in the system's folder dialog; its folder name becomes
+/// the crew's name unless one was typed.
+fn browse_repo(window: &mut Window, cx: &mut Context<MainView>) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose a repository".into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let path = match picked.await {
+            Ok(Ok(Some(paths))) => paths.into_iter().next(),
+            // The dialog itself failed: say so and leave the text box.
+            Ok(Err(e)) => {
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(Form::Crew(f)) = &mut v.form {
+                        f.err = Some(format!("Couldn't open the folder dialog: {e}"));
+                    }
+                    cx.notify();
+                });
+                None
+            }
+            _ => None,
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let _ = this.update_in(cx, |v, window, cx| {
+            let (name, repo) = (
+                v.inputs.form.crew_name.clone(),
+                v.inputs.form.crew_repo.clone(),
+            );
+            set(&repo, path.to_string_lossy().into_owned(), window, cx);
+            if value(&name, cx).is_empty() {
+                set(&name, crew_name_for(&path), window, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// A crew name from a folder: "My App" gives "my-app".
+fn crew_name_for(path: &std::path::Path) -> String {
+    let dir = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let s: String = dir
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    s.trim_matches('-').to_string()
+}
+
+fn submit_crew(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
     let Some(Form::Crew(f)) = &v.form else {
         return;
     };
@@ -765,14 +1035,26 @@ fn submit_crew(v: &mut MainView, _window: &mut Window, cx: &mut Context<MainView
     }
     let (agent, mode, boxes) = (f.agent, f.mode, f.boxes.clone());
     let i = &v.inputs.form;
-    let name = value(&i.crew_name, cx);
-    let repo = value(&i.crew_repo, cx);
+    let (name_box, repo_box) = (i.crew_name.clone(), i.crew_repo.clone());
+    let mut name = value(&name_box, cx);
+    let repo = value(&repo_box, cx);
     let test = value(&i.crew_test, cx);
-    let checked = check_crew_name(&name)
-        .and_then(|_| repo_path(&repo))
+    if name.is_empty() && !repo.is_empty() {
+        // The folder's name is a good enough one.
+        name = crew_name_for(std::path::Path::new(&repo));
+        set(&name_box, name.clone(), window, cx);
+    }
+    if repo.is_empty() {
+        focus(&repo_box, window, cx);
+    }
+    let checked = repo_path(&repo)
+        .and_then(|r| check_crew_name(&name).map(|_| r))
         .and_then(|r| {
             if mode > 0 && boxes.is_empty() {
-                Err("Pick at least one box, or run on this Mac.".into())
+                Err(format!(
+                    "Pick at least one box, or run on {}.",
+                    mellifer_sys::THIS_MACHINE
+                ))
             } else {
                 Ok(r)
             }
@@ -834,7 +1116,7 @@ fn submit_pr(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) 
     };
     let (pick, draft) = (f.pick, f.draft);
     if !v.model.demo {
-        copy_command(v, cx);
+        open_pr(v, window, cx);
         return;
     }
     let msg = value(&v.inputs.form.pr_msg, cx);
@@ -853,26 +1135,60 @@ fn submit_pr(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) 
     v.go(Page::Ship, cx);
 }
 
-/// Live: copy the `gh` command for the picked goal.
-fn copy_command(v: &mut MainView, cx: &mut Context<MainView>) {
-    let Some(Form::Pr(f)) = &v.form else {
-        return;
-    };
-    let (pick, draft) = (f.pick, f.draft);
-    let Some(c) = v
+/// Live: open the picked goal's pull request in the background. The sheet
+/// closes when it is there, or shows why it isn't.
+fn open_pr(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let cands = v
         .model
         .live
         .as_deref()
-        .and_then(|s| pr_candidates(s).into_iter().nth(pick))
-    else {
+        .map(pr_candidates)
+        .unwrap_or_default();
+    let Some(Form::Pr(f)) = &mut v.form else {
         return;
     };
-    cx.write_to_clipboard(ClipboardItem::new_string(gh_command(&c, draft)));
-    crate::toast::push(
-        v,
-        format!("Copied. Run it in a terminal for goal #{}", c.id),
-    );
+    if f.busy {
+        return;
+    }
+    if cands.is_empty() {
+        // Nothing to open: Enter is Close.
+        v.close_overlay(window, cx);
+        return;
+    }
+    let c = cands[picked(f, &cands)].clone();
+    let draft = f.draft;
+    f.busy = true;
+    f.err = None;
     cx.notify();
+    let id = c.id;
+    let work = cx
+        .background_executor()
+        .spawn(async move { open_pull_request(&c, draft) });
+    cx.spawn_in(window, async move |this, cx| {
+        let done = work.await;
+        let _ = this.update_in(cx, |v, window, cx| {
+            let open = matches!(&v.form, Some(Form::Pr(f)) if f.busy);
+            match done {
+                Ok(url) => {
+                    if open {
+                        v.close_overlay(window, cx);
+                    }
+                    pages::open_web_url(&url, cx);
+                    crate::toast::push(v, format!("Pull request for goal #{id} opened"));
+                }
+                Err(e) => {
+                    if let (true, Some(Form::Pr(f))) = (open, &mut v.form) {
+                        f.busy = false;
+                        f.err = Some(e);
+                    } else {
+                        crate::toast::error(v, format!("No pull request for goal #{id}: {e}"));
+                    }
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------- settle
@@ -892,6 +1208,11 @@ pub fn settle(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>)
         Some(Form::Goal(f)) => f.sent.clone(),
         _ => None,
     };
+    if goal_sent.is_none() {
+        late_answer(v, T_GOAL, "The goal wasn't started", |a| {
+            format!("Goal #{} is started", a["id"].as_i64().unwrap_or_default())
+        });
+    }
     if let Some(crew) = goal_sent {
         match v.model.replies.get(T_GOAL).cloned() {
             Some(Reply::Ok(val)) => {
@@ -919,15 +1240,19 @@ pub fn settle(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>)
         Some(Form::Crew(f)) => f.sent.clone(),
         _ => None,
     };
+    if crew_sent.is_none() {
+        late_answer(v, T_CREW, "The crew wasn't added", |a| {
+            format!("Crew {} is ready", a["name"].as_str().unwrap_or_default())
+        });
+    }
     if let Some(name) = crew_sent {
         match v.model.replies.get(T_CREW).cloned() {
             Some(Reply::Ok(val)) => {
-                forget(v, T_CREW);
-                v.close_overlay(window, cx);
                 let name = val["name"].as_str().map(str::to_string).unwrap_or(name);
-                v.go(Page::Session, cx);
-                v.select(format!("crew:{name}"), cx);
-                crate::toast::push(v, format!("Crew {name} is ready. Give it a goal."));
+                // The next status has it; until then there is nothing to select.
+                if live_crews(v).contains(&name) {
+                    crew_ready(v, &name, window, cx);
+                }
             }
             Some(Reply::Err(e)) => {
                 forget(v, T_CREW);
@@ -941,6 +1266,120 @@ pub fn settle(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>)
     }
 }
 
+/// Ask for one line, starting from `now`.
+pub fn ask(
+    v: &mut MainView,
+    what: crate::projects::Ask,
+    now: &str,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
+    let s = v.inputs.form.ask.clone();
+    set(&s, now.to_string(), window, cx);
+    v.open_form(Form::Ask(what), cx);
+    focus(&s, window, cx);
+}
+
+fn submit_ask(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let what = match &v.form {
+        Some(Form::Ask(a)) => a.clone(),
+        _ => return,
+    };
+    let line = value(&v.inputs.form.ask, cx);
+    if line.is_empty() {
+        return;
+    }
+    v.close_overlay(window, cx);
+    match what {
+        crate::projects::Ask::Folder { box_name } => v.add_project(line, Some(box_name), None, cx),
+        crate::projects::Ask::Rename { id } => v.act(
+            method::SESSION_RENAME,
+            json!({"id": id, "text": line}),
+            "session",
+            |_| None,
+            cx,
+        ),
+    }
+}
+
+fn ask_sheet(v: &MainView, a: &crate::projects::Ask, cx: &mut Context<MainView>) -> Div {
+    let (title, label, go) = match a {
+        crate::projects::Ask::Folder { box_name } => (
+            format!("Open a folder on {box_name}"),
+            "Folder on the box",
+            "Open",
+        ),
+        crate::projects::Ask::Rename { .. } => ("Rename".to_string(), "Name", "Rename"),
+    };
+    div()
+        .child(h3(title))
+        .child(rlab(label))
+        .child(field(v, &v.inputs.form.ask).mt(px(8.)))
+        .child(
+            mrow()
+                .child(cancel(cx))
+                .child(go_button("ask-go", go, false, cx, submit_ask)),
+        )
+}
+
+/// The answer to a sheet that was closed while it was being sent.
+fn late_answer(v: &mut MainView, tag: &str, failed: &str, said: fn(&serde_json::Value) -> String) {
+    match v.model.replies.get(tag).cloned() {
+        Some(Reply::Ok(a)) => {
+            forget(v, tag);
+            crate::toast::push(v, said(&a));
+        }
+        Some(Reply::Err(e)) => {
+            forget(v, tag);
+            crate::toast::error(v, format!("{failed}: {e}"));
+        }
+        _ => {}
+    }
+}
+
+/// Enter anywhere in the sheet.
+fn submit(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    match &v.form {
+        Some(Form::Goal(_)) => submit_goal(v, window, cx),
+        Some(Form::Crew(_)) => submit_crew(v, window, cx),
+        Some(Form::Bot(_)) => submit_bot(v, window, cx),
+        Some(Form::Pr(_)) => submit_pr(v, window, cx),
+        Some(Form::Ask(_)) => submit_ask(v, window, cx),
+        Some(Form::Library(_)) => crate::library_sheets::submit(v, window, cx),
+        None => {}
+    }
+}
+
+/// The new crew is in the status: open it, or go on to the goal that was
+/// asked for before there was a crew.
+fn crew_ready(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let then = match &mut v.form {
+        Some(Form::Crew(f)) => f.then.take(),
+        _ => None,
+    };
+    forget(v, T_CREW);
+    v.close_overlay(window, cx);
+    let i = &v.inputs.form;
+    for s in [
+        i.crew_name.clone(),
+        i.crew_repo.clone(),
+        i.crew_test.clone(),
+    ] {
+        set(&s, "", window, cx);
+    }
+    if then.is_none() {
+        v.go(Page::Session, cx);
+    }
+    v.select(format!("crew:{name}"), cx);
+    match then {
+        Some(t) => {
+            open_goal(v, t.agent, t.pre, window, cx);
+            crate::toast::push(v, format!("Crew {name} is ready"));
+        }
+        None => crate::toast::push(v, format!("Crew {name} is ready. Give it a goal.")),
+    }
+}
+
 // ---------------------------------------------------------------- render
 
 /// The open sheet over a dimmed window, or nothing.
@@ -951,6 +1390,11 @@ pub fn render(v: &MainView, vp: Size<Pixels>, cx: &mut Context<MainView>) -> Opt
         Form::Crew(f) => (600., crew_sheet(v, f, cx)),
         Form::Bot(f) => (640., bot_sheet(v, f, cx)),
         Form::Pr(f) => (600., pr_sheet(v, f, cx)),
+        Form::Ask(a) => (460., ask_sheet(v, a, cx)),
+        Form::Library(o) => (
+            crate::library_sheets::width(o),
+            crate::library_sheets::render(v, o, cx),
+        ),
     };
     // `.modal` + `.mbox`.
     let sheet = div()
@@ -958,56 +1402,86 @@ pub fn render(v: &MainView, vp: Size<Pixels>, cx: &mut Context<MainView>) -> Opt
         .w(px(w))
         .max_h(vp.height - px(80.))
         .overflow_y_scroll()
-        .bg(c(0x1C1C1A))
+        .bg(c(POP))
         .border_1()
         .border_color(c(LINE2))
-        .rounded(px(16.))
+        .rounded(rd(16.))
         .p(px(24.))
         .shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.55),
+            color: mellifer_ui::shade(0.55),
             offset: point(px(0.), px(30.)),
             blur_radius: px(80.),
             spread_radius: px(0.),
             inset: false,
         }])
-        .font_family(SANS)
+        .font_family(sans())
+        .track_focus(&v.inputs.form.sheet)
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            match ev.keystroke.key.as_str() {
+                // Escape closes an open menu first, then the sheet.
+                "escape" if this.pages.menu.take().is_some() => {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                // The text boxes submit by themselves.
+                "enter" if this.inputs.form.sheet.is_focused(window) => {
+                    cx.stop_propagation();
+                    submit(this, window, cx);
+                }
+                _ => {}
+            }
+        }))
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(body.flex().flex_col());
-    Some(
-        div()
-            .id("form-scrim")
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(vp.width)
-            .h(vp.height)
-            .bg(rgba(0x0808_088C))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.close_overlay(window, cx);
-            }))
-            .child(sheet)
-            .into_any_element(),
-    )
+    let scrim = div()
+        .id("form-scrim")
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(vp.width)
+        .h(vp.height)
+        .bg(rgba(0x0808_088C))
+        // Nothing behind the sheet may take its clicks.
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.close_overlay(window, cx);
+        }))
+        .child(motion::rise(sheet, "form-in", 0, 18.));
+    Some(motion::fade(scrim, "form-scrim-in").into_any_element())
 }
 
 /// `.mbox h3`
-fn h3(t: impl Into<SharedString>) -> Div {
+pub(crate) fn h3(t: impl Into<SharedString>) -> Div {
     text(t, 19., INK).font_weight(FontWeight::SEMIBOLD)
 }
 
 /// `.mbox p`
-fn para(t: impl Into<SharedString>) -> Div {
-    text(t, 14.5, INK2).mt(px(6.)).line_height(px(23.))
+pub(crate) fn para(t: impl Into<SharedString>) -> Div {
+    text(t, 14.5, INK2).mt(px(6.)).line_height(ts(23.))
 }
 
 /// `.rlab`
-fn rlab(t: impl Into<SharedString>) -> Div {
+pub(crate) fn rlab(t: impl Into<SharedString>) -> Div {
     text(t, 13., MUTE)
         .font_weight(FontWeight::MEDIUM)
         .mt(px(18.))
+}
+
+/// A text box that takes focus wherever it is clicked, not only on its line
+/// of text.
+pub(crate) fn field(v: &MainView, s: &Entity<InputState>) -> Div {
+    let s = s.clone();
+    text_box(v, &s)
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !window.default_prevented() {
+                focus(&s, window, cx);
+                window.prevent_default();
+            }
+        })
 }
 
 /// A labelled column of a `.g2`/`.g3` row.
@@ -1027,7 +1501,7 @@ fn row() -> Div {
 }
 
 /// `.mrow`
-fn mrow() -> Div {
+pub(crate) fn mrow() -> Div {
     div()
         .flex()
         .justify_end()
@@ -1036,12 +1510,12 @@ fn mrow() -> Div {
         .mt(px(18.))
 }
 
-fn err_line(e: &Option<String>) -> Option<Div> {
+pub(crate) fn err_line(e: &Option<String>) -> Option<Div> {
     e.as_ref()
-        .map(|e| text(e.clone(), 13., RED).mt(px(12.)).line_height(px(19.)))
+        .map(|e| text(e.clone(), 13., RED).mt(px(12.)).line_height(ts(19.)))
 }
 
-fn cancel(cx: &mut Context<MainView>) -> Stateful<Div> {
+pub(crate) fn cancel(cx: &mut Context<MainView>) -> Stateful<Div> {
     button(BtnKind::Ghost)
         .id("form-cancel")
         .cursor_pointer()
@@ -1051,7 +1525,7 @@ fn cancel(cx: &mut Context<MainView>) -> Stateful<Div> {
         }))
 }
 
-fn go_button(
+pub(crate) fn go_button(
     id: &'static str,
     label: impl Into<SharedString>,
     busy: bool,
@@ -1078,7 +1552,7 @@ fn money_box(v: &MainView, s: &Entity<InputState>) -> Div {
         .items_center()
         .gap(px(6.))
         .child(text("$", 14., MUTE))
-        .child(text_box(v, s).flex_1().min_w_0())
+        .child(field(v, s).flex_1().min_w_0())
 }
 
 /// The New goal sheet's pick of who works on it, or the crew to start an
@@ -1086,13 +1560,21 @@ fn money_box(v: &MainView, s: &Entity<InputState>) -> Div {
 fn who_pick(v: &MainView, f: &GoalForm, w: f32, cx: &mut Context<MainView>) -> AnyElement {
     let opts = who_options(v, f.agent);
     if opts.is_empty() {
-        return text("No crews yet", 14., DIM)
+        let why = if v.no_crews() {
+            "No crews yet"
+        } else {
+            "Connecting to Mellifer's background service…"
+        };
+        return text(why, 14., DIM)
             .h(px(36.))
             .flex()
             .items_center()
             .into_any_element();
     }
-    let on = f.who.min(opts.len() - 1);
+    let on = match &f.crew {
+        Some(n) => live_crews(v).iter().position(|c| c == n).unwrap_or(0),
+        None => f.who.min(opts.len() - 1),
+    };
     dropdown_owned(
         "form-who",
         opts,
@@ -1101,26 +1583,23 @@ fn who_pick(v: &MainView, f: &GoalForm, w: f32, cx: &mut Context<MainView>) -> A
         v,
         cx,
         std::rc::Rc::new(|this: &mut MainView, i| {
+            let crew = live_crews(this).get(i).cloned();
             if let Some(Form::Goal(f)) = &mut this.form {
                 f.who = i;
+                f.crew = crew;
             }
         }),
     )
     .into_any_element()
 }
 
-/// Live with no crews: the sheet offers Connect a crew instead.
-fn no_crews(v: &MainView) -> bool {
-    !v.model.demo && live_crews(v).is_empty()
-}
-
 fn connect_instead(cx: &mut Context<MainView>) -> Stateful<Div> {
     button(BtnKind::Primary)
         .id("form-connect")
         .cursor_pointer()
-        .child("Connect a crew")
+        .child("Set up a crew")
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            new_crew(this, false, window, cx);
+            connect_first(this, window, cx);
         }))
 }
 
@@ -1166,13 +1645,13 @@ fn goal_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
         .child(h3("New goal"))
         .child(para(intro))
         .child(rlab("Goal"))
-        .child(text_box(v, &i.goal).mt(px(8.)))
+        .child(field(v, &i.goal).mt(px(8.)))
         .child(rlab("Done when"))
-        .child(text_box(v, &i.done).mt(px(8.)))
+        .child(field(v, &i.done).mt(px(8.)))
         .child(text("Separate checks with ;", 12.5, DIM).mt(px(6.)))
         .child(g3)
         .children(err_line(&f.err))
-        .when(no_crews(v), |d| {
+        .when(v.no_crews(), |d| {
             d.child(
                 text(
                     "No crews yet. A crew is a repository and the agents that work in it.",
@@ -1182,7 +1661,7 @@ fn goal_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
                 .mt(px(12.)),
             )
         })
-        .child(mrow().child(cancel(cx)).child(if no_crews(v) {
+        .child(mrow().child(cancel(cx)).child(if v.no_crews() {
             connect_instead(cx)
         } else {
             go_button("form-go", label, busy, cx, submit_goal)
@@ -1199,17 +1678,27 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
         .h(px(96.))
         .py(px(12.))
         .px(px(14.))
-        .rounded(px(11.))
+        .rounded(rd(11.))
         .border_1()
         .border_color(c(if focused { BORDER_HOLD } else { LINE2 }))
         .bg(c(SEG))
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, {
+            let s = i.prompt.clone();
+            move |_, window: &mut Window, cx: &mut App| {
+                if !window.default_prevented() {
+                    focus(&s, window, cx);
+                    window.prevent_default();
+                }
+            }
+        })
         .child(
             Input::new(&i.prompt)
                 .appearance(false)
                 .p_0()
                 .h(px(23.))
-                .text_size(px(15.))
-                .font_family(SANS),
+                .text_size(ts(15.))
+                .font_family(sans()),
         );
     let est = if v.model.demo {
         let (_, bx) = DEMO_REPOS[f.who.min(DEMO_REPOS.len() - 1)];
@@ -1219,9 +1708,12 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
             ("Own worktree on ", bx.to_string()),
         ]
     } else {
-        let crew = live_crews(v).get(f.who).cloned().unwrap_or_default();
+        let crew = f.crew.clone().or_else(|| live_crews(v).first().cloned());
         vec![
-            ("The lead plans it in ", crew),
+            (
+                "The lead plans it in ",
+                crew.unwrap_or_else(|| "your crew".into()),
+            ),
             ("Each worker gets ", "its own worktree".to_string()),
         ]
     };
@@ -1231,8 +1723,8 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
         .mt(px(16.))
         .py(px(12.))
         .px(px(14.))
-        .rounded(px(10.))
-        .bg(c(0x151514));
+        .rounded(rd(10.))
+        .bg(c(0x070707));
     for (k, b) in est {
         est_row = est_row.child(
             div()
@@ -1254,7 +1746,7 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
                     div()
                         .h(px(26.))
                         .px(px(9.))
-                        .rounded(px(7.))
+                        .rounded(rd(7.))
                         .border_1()
                         .border_color(c(LINE2))
                         .bg(c(RAI))
@@ -1280,7 +1772,7 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
                         .items_center()
                         .gap(px(6.))
                         .child(text("$", 14., MUTE))
-                        .child(text_box(v, &i.budget).w(px(90.)).flex_none())
+                        .child(field(v, &i.budget).w(px(90.)).flex_none())
                         .child(text("then ask you", 13., MUTE)),
                 )),
         )
@@ -1294,7 +1786,7 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
                         .whitespace_nowrap(),
                 )
                 .child(cancel(cx))
-                .child(if no_crews(v) {
+                .child(if v.no_crews() {
                     connect_instead(cx)
                 } else {
                     go_button(
@@ -1311,26 +1803,43 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
 fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
     let i = &v.inputs.form;
     let busy = f.sent.is_some();
-    let intro = if f.for_bot {
-        "Bots are crews here. A crew's lead plans each goal and its workers do the work, each in its own worktree. Create one with Connect a crew."
+    let intro = if f.then.is_some() {
+        "Goals go to a crew, and there isn't one yet. A crew is a repository and the agents that work in it. Set one up and your goal comes next."
     } else {
         "A crew works in one repository: its lead plans each goal, workers do the work in their own worktrees, and your test command proves it before the pull request."
     };
-    let fleet: Vec<String> = v
+    let fleet: Vec<(String, bool)> = v
         .model
         .fleet
         .as_deref()
-        .map(|f| f.boxes.iter().map(|b| b.view.name.clone()).collect())
+        .map(|f| {
+            f.boxes
+                .iter()
+                .map(|b| {
+                    let failing = b.view.health == mellifer_protocol::BoxHealth::Failing;
+                    (b.view.name.clone(), failing)
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let mut boxes = div().flex().flex_wrap().gap(px(8.)).mt(px(8.));
     if fleet.is_empty() {
-        boxes = boxes.child(text(
-            "No boxes yet. Connect one on the Boxes page, or run on this Mac.",
-            13.,
-            DIM,
-        ));
+        boxes = boxes
+            .items_center()
+            .child(text("No boxes yet.", 13., DIM))
+            .child(
+                button_sm(BtnKind::Default)
+                    .id("form-add-box")
+                    .cursor_pointer()
+                    .child("Connect a box")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_overlay(window, cx);
+                        this.go(Page::Boxes, cx);
+                        pages::boxes::open_connect(this, window, cx);
+                    })),
+            );
     }
-    for (ix, name) in fleet.into_iter().enumerate() {
+    for (ix, (name, failing)) in fleet.into_iter().enumerate() {
         let on = f.boxes.contains(&name);
         let n2 = name.clone();
         boxes = boxes.child(
@@ -1338,7 +1847,7 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
                 .id(("form-box", ix))
                 .h(px(30.))
                 .px(px(11.))
-                .rounded(px(8.))
+                .rounded(rd(8.))
                 .border_1()
                 .border_color(c(if on { INK } else { LINE2 }))
                 .bg(c(if on { HI } else { RAI }))
@@ -1348,6 +1857,7 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
                 .cursor_pointer()
                 .when(on, |d| d.child(icon("check", 11., INK)))
                 .child(mono_text(name, 12.5, if on { INK } else { INK2 }))
+                .when(failing, |d| d.child(text("not ready", 12., RED)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(Form::Crew(f)) = &mut this.form {
                         if let Some(p) = f.boxes.iter().position(|b| *b == n2) {
@@ -1361,15 +1871,31 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
         );
     }
     div()
-        .child(h3("New crew"))
+        .child(h3("Set up a crew"))
         .child(para(intro))
         .child(
             row()
-                .child(col("Name", text_box(v, &i.crew_name)))
-                .child(col("Test command", text_box(v, &i.crew_test))),
+                .child(col("Name", field(v, &i.crew_name)))
+                .child(col("Test command", field(v, &i.crew_test))),
         )
         .child(rlab("Repository"))
-        .child(text_box(v, &i.crew_repo).mt(px(8.)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(8.))
+                .child(field(v, &i.crew_repo).flex_1().min_w_0())
+                .child(
+                    button(BtnKind::Default)
+                        .id("form-browse")
+                        .cursor_pointer()
+                        .child("Browse")
+                        .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                            browse_repo(window, cx);
+                        })),
+                ),
+        )
         .child(
             row()
                 .child(col(
@@ -1391,13 +1917,21 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
                     "Workers run on",
                     div().flex().child(seg(
                         "form-mode",
-                        &["This Mac", "Boxes", "Overflow"],
+                        &RUN_ON,
                         f.mode,
                         28.,
                         cx,
                         |v, i| {
+                            // With one box there is nothing to choose.
+                            let only = match v.model.fleet.as_deref().map(|f| &f.boxes[..]) {
+                                Some([b]) => Some(b.view.name.clone()),
+                                _ => None,
+                            };
                             if let Some(Form::Crew(f)) = &mut v.form {
                                 f.mode = i;
+                                if f.boxes.is_empty() {
+                                    f.boxes.extend(only);
+                                }
                             }
                         },
                     )),
@@ -1405,12 +1939,29 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
         )
         .when(f.mode > 0, |d| {
             d.child(rlab(if f.mode == 1 {
-                "Boxes"
+                "Boxes".to_string()
             } else {
-                "Boxes for when this Mac is full"
+                format!("Boxes for when {} is full", mellifer_sys::THIS_MACHINE)
             }))
             .child(boxes)
         })
+        .when(
+            f.mode != 1 && f.agent == 0 && !mellifer_sys::LOCAL_SANDBOX,
+            |d| {
+                d.child(
+                    text(
+                        format!(
+                            "claude has no sandbox on {}, so workers here run with your own access. Give the crew a box to keep them off it.",
+                            mellifer_sys::THIS_MACHINE
+                        ),
+                        13.,
+                        INK2,
+                    )
+                    .mt(px(14.))
+                    .line_height(ts(19.)),
+                )
+            },
+        )
         .child(
             text(
                 "Sign in inside claude or codex yourself; Mellifer runs your own installed binaries.",
@@ -1422,7 +1973,7 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
         .children(err_line(&f.err))
         .child(mrow().child(cancel(cx)).child(go_button(
             "form-go",
-            if busy { "Connecting…" } else { "Connect a crew" },
+            if busy { "Setting up…" } else { "Set up a crew" },
             busy,
             cx,
             submit_crew,
@@ -1441,14 +1992,14 @@ fn bot_sheet(v: &MainView, f: &BotForm, cx: &mut Context<MainView>) -> Div {
                 .w(px(290.))
                 .py(px(12.))
                 .px(px(14.))
-                .rounded(px(12.))
+                .rounded(rd(12.))
                 .border_1()
                 .border_color(c(if on { INK } else { LINE2 }))
                 .bg(c(if on { HI } else { RAI }))
                 .cursor_pointer()
                 .flex()
                 .flex_col()
-                .child(text(*job, 14.5, INK).font_weight(FontWeight::BOLD))
+                .child(text(*job, 14.5, INK).font_weight(FontWeight::SEMIBOLD))
                 .child(text(*what, 13., MUTE).mt(px(3.)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if let Some(Form::Bot(f)) = &mut this.form {
@@ -1471,7 +2022,7 @@ fn bot_sheet(v: &MainView, f: &BotForm, cx: &mut Context<MainView>) -> Div {
             row()
                 .mt(px(4.))
                 .gap(px(14.))
-                .child(col("Name", text_box(v, &i.bot_name)))
+                .child(col("Name", field(v, &i.bot_name)))
                 .child(col(
                     "Team",
                     dropdown_owned(
@@ -1498,7 +2049,7 @@ fn bot_sheet(v: &MainView, f: &BotForm, cx: &mut Context<MainView>) -> Div {
                 .gap(px(20.))
                 .py(px(14.))
                 .px(px(16.))
-                .rounded(px(12.))
+                .rounded(rd(12.))
                 .bg(c(WELL))
                 .border_1()
                 .border_color(c(LINE))
@@ -1511,7 +2062,7 @@ fn bot_sheet(v: &MainView, f: &BotForm, cx: &mut Context<MainView>) -> Div {
                         INK2,
                     )
                     .flex_1()
-                    .line_height(px(21.)),
+                    .line_height(ts(21.)),
                 )
                 .child(
                     div()
@@ -1538,7 +2089,7 @@ fn pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
         .min_h(px(170.))
         .py(px(12.))
         .px(px(14.))
-        .rounded(px(11.))
+        .rounded(rd(11.))
         .border_1()
         .border_color(c(LINE2))
         .bg(c(SEG))
@@ -1548,7 +2099,7 @@ fn pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
         body = body.child(
             mono_text(line, 13., INK)
                 .min_h(px(20.))
-                .line_height(px(20.)),
+                .line_height(ts(20.)),
         );
     }
     let draft = f.draft;
@@ -1579,7 +2130,7 @@ fn pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
             }),
         )))
         .child(rlab("Commit message"))
-        .child(text_box(v, &i.pr_msg).mt(px(8.)))
+        .child(field(v, &i.pr_msg).mt(px(8.)))
         .child(rlab("Pull request"))
         .child(body)
         .child(
@@ -1607,14 +2158,14 @@ fn draft_check(on: bool, cx: &mut Context<MainView>) -> Stateful<Div> {
         .child(
             div()
                 .size(px(15.))
-                .rounded(px(4.))
+                .rounded(rd(4.))
                 .border_1()
                 .border_color(c(if on { INK } else { LINE2 }))
                 .bg(c(if on { INK } else { SEG }))
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(on, |d| d.child(icon("check", 10., 0x121211))),
+                .when(on, |d| d.child(icon("check", 10., 0x000000))),
         )
         .child(text("Open as a draft", 13., MUTE))
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1642,9 +2193,9 @@ fn live_pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
         });
         return head
             .child(para(if any_done {
-                "Crews open their own pull requests: when a goal is done, melliferd merges the work, runs your test command and opens the pull request with your gh. Every finished goal already has one."
+                "Crews open their own pull requests: when a goal is done, Mellifer merges the work, runs your test command and opens the pull request with your gh. Every finished goal already has one."
             } else {
-                "Crews open their own pull requests: when a goal is done, melliferd merges the work, runs your test command and opens the pull request with your gh. No goal has finished yet."
+                "Crews open their own pull requests: when a goal is done, Mellifer merges the work, runs your test command and opens the pull request with your gh. No goal has finished yet."
             }))
             .child(
                 mrow().child(
@@ -1658,15 +2209,15 @@ fn live_pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
                 ),
             );
     }
-    let pick = f.pick.min(cands.len() - 1);
+    let pick = picked(f, &cands);
+    let ids: Vec<i64> = cands.iter().map(|c| c.id).collect();
     let cur = &cands[pick];
-    let cmd = gh_command(cur, f.draft);
     let why = cur
         .note
         .clone()
-        .unwrap_or_else(|| "The daemon left no note. gh may be missing or not signed in.".into());
+        .unwrap_or_else(|| "There is no note. gh may be missing or not signed in.".into());
     head.child(para(
-        "Crews open their own pull requests when a goal is done, with your gh. These goals finished without one, and melliferd has no command to retry it yet, so run this yourself.",
+        "Crews open their own pull requests when a goal is done, with your gh. These goals finished without one. This pushes the goal's branch to origin and opens the pull request with your own git and gh.",
     ))
     .child(rlab("Goal"))
     .child(div().mt(px(8.)).flex().child(dropdown_owned(
@@ -1679,31 +2230,33 @@ fn live_pr_sheet(v: &MainView, f: &PrForm, cx: &mut Context<MainView>) -> Div {
         (550., 36.),
         v,
         cx,
-        std::rc::Rc::new(|this: &mut MainView, i| {
+        std::rc::Rc::new(move |this: &mut MainView, i| {
             if let Some(Form::Pr(f)) = &mut this.form {
-                f.pick = i;
+                f.goal = ids.get(i).copied();
+                f.err = None;
             }
         }),
     )))
     .child(rlab("Why it has none"))
-    .child(text(why, 13.5, INK2).mt(px(8.)).line_height(px(20.)))
-    .child(rlab("Run this in a terminal"))
-    .child(
-        div()
-            .mt(px(8.))
-            .py(px(12.))
-            .px(px(14.))
-            .rounded(px(11.))
-            .border_1()
-            .border_color(c(LINE2))
-            .bg(c(SEG))
-            .child(mono_text(cmd, 12.5, INK).line_height(px(19.))),
-    )
+    .child(text(why, 13.5, INK2).mt(px(8.)).line_height(ts(20.)))
+    .child(rlab("Branch"))
+    .child(mono_text(cur.branch.clone(), 13., INK).mt(px(8.)))
+    .children(err_line(&f.err))
     .child(
         mrow()
             .child(draft_check(f.draft, cx).mr_auto())
             .child(cancel(cx))
-            .child(go_button("form-go", "Copy command", false, cx, submit_pr)),
+            .child(go_button(
+                "form-go",
+                if f.busy {
+                    "Opening…"
+                } else {
+                    "Push and open PR"
+                },
+                f.busy,
+                cx,
+                submit_pr,
+            )),
     )
 }
 
@@ -1740,20 +2293,66 @@ mod tests {
     }
 
     #[test]
-    fn gh_command_quotes_everything() {
+    fn gh_arguments_and_address() {
         let c = NoPr {
             id: 7,
-            goal: "Fix Bob's loop".into(),
+            goal: "Fix Bob's loop\nand more".into(),
             crew: "api".into(),
             repo: "/src/my repo".into(),
             branch: "mellifer/goal-7-fix".into(),
             note: None,
         };
-        let cmd = gh_command(&c, true);
-        assert!(cmd.starts_with("cd '/src/my repo' && git push -u origin 'mellifer/goal-7-fix'"));
-        assert!(cmd.contains("gh pr create --draft --head 'mellifer/goal-7-fix'"));
-        assert!(cmd.contains(r"--title 'Fix Bob'\''s loop'"));
-        assert!(!gh_command(&c, false).contains("--draft"));
+        let a = gh_args(&c, true);
+        assert_eq!(
+            a[2..6],
+            ["--head", "mellifer/goal-7-fix", "--title", "Fix Bob's loop"]
+        );
+        assert_eq!(a.last().unwrap(), "--draft");
+        assert!(!gh_args(&c, false).contains(&"--draft".to_string()));
+        assert_eq!(
+            pr_url("Creating pull request\nhttps://github.com/a/b/pull/3\n").as_deref(),
+            Some("https://github.com/a/b/pull/3")
+        );
+        assert_eq!(pr_url("nothing"), None);
+        assert_eq!(tail("a\nb\nc\n", 2), "b\nc");
+    }
+
+    #[test]
+    fn crew_names_from_folders() {
+        assert_eq!(crew_name_for(std::path::Path::new("/src/My App")), "my-app");
+        assert!(check_crew_name(&crew_name_for(std::path::Path::new("/s/a.b"))).is_ok());
+    }
+
+    #[test]
+    fn a_new_crew_starts_with_the_selected_project() {
+        let project = |id: i64, path: &str, on: Option<&str>| {
+            serde_json::from_value::<mellifer_protocol::ProjectView>(json!({
+                "id": id, "name": "x", "path": path, "box_name": on, "sessions": [],
+            }))
+            .unwrap()
+        };
+        let mut m = crate::model::Model {
+            fleet: Some(std::sync::Arc::new(crate::model::Fleet {
+                projects: vec![
+                    project(1, "/src/My Shop", None),
+                    project(2, "/src/api", None),
+                    project(3, "/home/me/far", Some("gpu")),
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let shop = Some(("my-shop".to_string(), "/src/My Shop".to_string()));
+        // Nothing selected, nothing to suggest.
+        assert_eq!(crew_prefill(&m, "", ""), None);
+        m.selected = Some("project:1".into());
+        assert_eq!(crew_prefill(&m, "", ""), shop);
+        // An untouched suggestion follows the selection; typed text stays.
+        assert_eq!(crew_prefill(&m, "api", "/src/api"), shop);
+        assert_eq!(crew_prefill(&m, "mine", "/src/api"), None);
+        assert_eq!(crew_prefill(&m, "", "/src/other"), None);
+        m.selected = Some("project:3".into());
+        assert_eq!(crew_prefill(&m, "", ""), None);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+[package]
+name = "mellifer-keep"
+description = "Keeps agents and terminals running on a box while the connection comes and goes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "mellifer_keep"
+
+# The helper for the box. It is copied there, so it stays small: std and rustix.
+[[bin]]
+name = "mellifer-box"
+path = "src/main.rs"
+
+[dependencies]
+mellifer-sys = { path = "../sys" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["pty", "process", "termios", "fs", "net"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

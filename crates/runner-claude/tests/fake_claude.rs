@@ -1,5 +1,6 @@
 //! Runner tests against the recorded fixture and a fake `claude` script.
 //! No network and no real `claude` needed.
+#![cfg(unix)] // the fake agent is a shell script
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

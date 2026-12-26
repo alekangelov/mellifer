@@ -3,20 +3,24 @@
 //! it ended and hand over to the lifecycle.
 
 use mellifer_core::plan::{LEAD_SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT};
-use mellifer_core::{Agent, Crew, Id, Run, RunKind, RunStatus, lead_schema, run_branch};
+use mellifer_core::remote::LINK_EVENT;
+use mellifer_core::{
+    Agent, Crew, Id, Run, RunKind, RunStatus, is_repair, lead_schema, run_branch, turn_cost,
+};
 use mellifer_runner_claude::{Event, Outcome, Run as ClaudeRun, RunConfig};
 use mellifer_runner_codex as codex;
 use mellifer_store::RunEnd;
 
 use crate::boxes::{self, RemoteWorker};
-use crate::{Daemon, Error, Result, Stopper, lifecycle};
+use crate::{Daemon, Error, Result, Stopper, lifecycle, limits, repair};
 
 const RESUME_PROMPT: &str =
     "You were interrupted. Continue the task where you left off, then finish as instructed.";
 
 /// Stream lines not worth keeping: the user's own hook output and command list.
-fn keep_event(ev: &Event) -> bool {
+pub(crate) fn keep_event(ev: &Event) -> bool {
     match ev {
+        Event::Other(v) if v["type"] == LINK_EVENT => false,
         Event::Other(v) => !matches!(
             v.get("subtype").and_then(|s| s.as_str()),
             Some("hook_started" | "hook_response" | "commands_changed")
@@ -81,10 +85,15 @@ pub fn run_config(
             ]);
             cfg.disallowed_tools =
                 tools(&["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]);
+            if !mellifer_sys::LOCAL_SANDBOX {
+                // No sandbox here: no commands at all, only reading files.
+                cfg.allowed_tools.retain(|t| !t.starts_with("Bash"));
+                cfg.disallowed_tools.extend(tools(&["Bash", "PowerShell"]));
+            }
             cfg.json_schema = Some(lead_schema().to_string());
             cfg.append_system_prompt = Some(LEAD_SYSTEM_PROMPT.into());
             // Sandboxed too, but Bash is not auto-allowed: the list above rules.
-            cfg.settings = Some(sandbox_settings(false));
+            cfg.settings = mellifer_sys::LOCAL_SANDBOX.then(|| sandbox_settings(false));
         }
         RunKind::Worker => {
             // Workers write and run code, so Bash runs in Claude Code's OS
@@ -108,6 +117,20 @@ pub fn run_config(
     cfg
 }
 
+/// A claude worker on a computer claude can't sandbox (Windows). It keeps
+/// `auto` permission mode, so claude still checks each command by itself, and
+/// the list of commands it may not run now has to hold without a network wall.
+fn run_without_sandbox(cfg: &mut RunConfig) {
+    cfg.settings = None;
+    let shell: Vec<String> = cfg
+        .disallowed_tools
+        .iter()
+        .filter_map(|t| t.strip_prefix("Bash("))
+        .map(|t| format!("PowerShell({t}"))
+        .collect();
+    cfg.disallowed_tools.extend(shell);
+}
+
 /// The `codex app-server` session for a codex worker: same worktree, same
 /// prompt and worker instructions. `approvalPolicy: never` with the
 /// `workspace-write` sandbox: writes only in the worktree, no network, and
@@ -122,8 +145,9 @@ pub fn codex_config(d: &Daemon, run: &Run, crew: &Crew, cwd: &std::path::Path) -
     cfg
 }
 
-/// Where the run works: the main checkout for the lead, a worktree for a worker.
-fn prepare_cwd(run: &Run, crew: &Crew) -> Result<(std::path::PathBuf, Option<String>)> {
+/// Where the run works: the main checkout for the lead, a worktree for a
+/// worker. A repair's worktree starts from the merged work, any other from HEAD.
+fn prepare_cwd(d: &Daemon, run: &Run, crew: &Crew) -> Result<(std::path::PathBuf, Option<String>)> {
     match run.kind {
         RunKind::Lead => Ok((crew.repo.clone(), None)),
         RunKind::Worker => {
@@ -133,14 +157,17 @@ fn prepare_cwd(run: &Run, crew: &Crew) -> Result<(std::path::PathBuf, Option<Str
                 return Ok((wt.clone(), run.branch.clone()));
             }
             let branch = run_branch(run.id, &run.title);
-            let wt = mellifer_worktree::create(&crew.repo, &branch, None)
+            let base = is_repair(run)
+                .then(|| repair::start_of(d, run))
+                .transpose()?;
+            let wt = mellifer_worktree::create(&crew.repo, &branch, base.as_deref())
                 .map_err(|e| Error::Invalid(format!("could not make a worktree: {e}")))?;
             Ok((wt.path, Some(branch)))
         }
     }
 }
 
-fn error_text(o: &Outcome) -> Option<String> {
+pub(crate) fn error_text(o: &Outcome) -> Option<String> {
     if let Some(r) = &o.result {
         if !r.is_error {
             return None;
@@ -189,6 +216,8 @@ struct Ended {
     succeeded: bool,
     /// The agent says it was cut off (SIGINT or `turn/interrupt`).
     aborted: bool,
+    /// The user's plan ran out: when to go on.
+    limited_until: Option<i64>,
     error: Option<String>,
 }
 
@@ -213,17 +242,28 @@ async fn drive_claude(
     if let Some(w) = remote {
         cfg.remote = Some(w.remote.clone());
         cfg.claude_bin = boxes::box_bin(Agent::Claude);
+    } else if run.kind == RunKind::Worker && !mellifer_sys::LOCAL_SANDBOX {
+        run_without_sandbox(&mut cfg);
     }
     let mut proc = ClaudeRun::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
     set_stopper(d, run.id, Stopper::Claude(proc.stopper()));
+    let mut limit = limits::Watch::default();
     let mut session_saved = false;
     let mut pid_saved = false;
+    let mut cost_usd = 0.0;
     while let Some((raw, ev)) = proc
         .next_raw()
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
         save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
+        limit.see(&ev);
+        if let Event::Result(r) = &ev {
+            // Before the line is stored: its total covers the resumed session.
+            let before = d.db(|s| s.run_session_total(run.id, &r.session_id))?;
+            cost_usd += turn_cost(r.total_cost_usd, before);
+        }
+        crate::now::run(d, run.id, &raw);
         if !session_saved && let Event::Init(i) = &ev {
             d.db(|s| s.set_run_session(run.id, &i.session_id))?;
             session_saved = true;
@@ -243,7 +283,7 @@ async fn drive_claude(
     let r = out.result.as_ref();
     Ok(Ended {
         session_id: out.session_id.clone(),
-        cost_usd: out.cost_usd(),
+        cost_usd,
         result_text: r.and_then(|r| r.result.clone()),
         structured: r.and_then(|r| r.structured_output.clone()),
         denials: r
@@ -251,14 +291,17 @@ async fn drive_claude(
             .unwrap_or_else(|| serde_json::json!([])),
         succeeded: out.succeeded(),
         aborted: r.and_then(|r| r.terminal_reason.as_deref()) == Some("aborted_streaming"),
+        limited_until: limit.resume_at(r, mellifer_store::now()),
         error: error_text(&out),
     })
 }
 
 /// Codex messages worth storing: not the account notices (plan and rate
 /// limits of the user's ChatGPT account are theirs, not the run's).
-fn keep_codex_event(ev: &codex::Event) -> bool {
+pub(crate) fn keep_codex_event(ev: &codex::Event) -> bool {
     match ev {
+        codex::Event::Other(v) if v["type"] == LINK_EVENT => false,
+        codex::Event::Helper(_) => false,
         codex::Event::Other(v) => !v
             .get("method")
             .and_then(|m| m.as_str())
@@ -283,12 +326,17 @@ async fn drive_codex(
     set_stopper(d, run.id, Stopper::Codex(proc.stopper()));
     let mut session_saved = false;
     let mut pid_saved = false;
+    let mut reset = None;
     while let Some((raw, ev)) = proc
         .next_raw()
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
         save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
+        crate::now::run(d, run.id, &raw);
+        if let codex::Event::Other(v) = &ev {
+            reset = codex::events::limit_reset(v).or(reset);
+        }
         if !session_saved && let codex::Event::ThreadStarted { thread_id } = &ev {
             d.db(|s| s.set_run_session(run.id, thread_id))?;
             session_saved = true;
@@ -311,6 +359,9 @@ async fn drive_codex(
         denials: serde_json::to_value(&out.denials).unwrap_or_else(|_| serde_json::json!([])),
         succeeded: out.succeeded(),
         aborted: out.interrupted(),
+        limited_until: out
+            .usage_limited()
+            .then(|| limits::resume_after(reset, mellifer_store::now())),
         // May carry a box's stderr: no control characters (terminal escapes).
         error: out
             .error_text()
@@ -318,7 +369,87 @@ async fn drive_codex(
     })
 }
 
-async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, RunEnd)> {
+/// The agent that really runs: the lead always plans on claude.
+fn ran_on(run: &Run) -> Agent {
+    match run.kind {
+        RunKind::Lead => Agent::Claude,
+        RunKind::Worker => run.agent,
+    }
+}
+
+/// How the run is recorded, and when to go on if the user's plan ran out.
+type Finished = (RunStatus, RunEnd, Option<i64>);
+
+/// Commit what a worker left uncommitted (it forgot to or, under codex's
+/// sandbox, couldn't). On a box that happens there, and the branch is then
+/// fetched back here.
+async fn save_work(
+    d: &Daemon,
+    run: &Run,
+    crew: &Crew,
+    remote: Option<&RemoteWorker>,
+    cwd: &std::path::Path,
+    branch: Option<&str>,
+) -> std::result::Result<(), String> {
+    let msg = format!(
+        "mellifer: uncommitted work from run #{} ({})",
+        run.id, run.title
+    );
+    match (remote, branch) {
+        (Some(w), _) => boxes::collect_worker(d, crew, w, &msg)
+            .await
+            .map_err(|e| e.to_string()),
+        (None, Some(b)) => mellifer_worktree::commit_all(&crew.repo, cwd, b, &msg)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (None, None) => Ok(()),
+    }
+}
+
+/// The agent finished this run before, but its work could not be saved. Do
+/// only that, without starting the agent.
+async fn save_again(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
+    d.db(|s| s.start_run(run.id, None, None))?;
+    let end = |error| RunEnd {
+        result_text: run.result_text.clone(),
+        denials: run.denials.clone(),
+        error,
+        ..Default::default()
+    };
+    let failed = |why: String| Ok((RunStatus::Failed, end(Some(why)), None));
+    let gone = || {
+        // Nothing left to save: the task has to be done again.
+        d.db(|s| s.set_run_unsaved(run.id, false))?;
+        failed("the folder with its finished work is gone".into())
+    };
+    let (Some(cwd), Some(branch)) = (&run.worktree, &run.branch) else {
+        return gone();
+    };
+    let remote = match d.db(|s| s.run_box(run.id))? {
+        Some(name) => {
+            match boxes::worker_left(d, crew, &name, branch, &cwd.to_string_lossy()).await {
+                Ok(Some(w)) => Some(w),
+                Ok(None) => return gone(),
+                Err(e) => return failed(e.to_string()),
+            }
+        }
+        None if !cwd.is_dir() => return gone(),
+        None => None,
+    };
+    if let Err(e) = save_work(d, run, crew, remote.as_ref(), cwd, Some(branch)).await {
+        return failed(e);
+    }
+    d.db(|s| s.set_run_unsaved(run.id, false))?;
+    if let Some(w) = &remote {
+        boxes::remove_worktree(d, w, true).await;
+    }
+    Ok((RunStatus::Succeeded, end(None), None))
+}
+
+async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
+    if d.db(|s| s.run_unsaved(run.id))? {
+        return save_again(d, run, crew).await;
+    }
     let crew_agent = d.db(|s| s.crew_agent(crew.id))?;
     // Workers placed on a box run there; the lead always runs here.
     let box_name = match run.kind {
@@ -340,7 +471,7 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
             std::path::PathBuf::from(&w.remote.cwd),
             Some(w.branch.clone()),
         ),
-        None => prepare_cwd(run, crew)?,
+        None => prepare_cwd(d, run, crew)?,
     };
     d.db(|s| s.start_run(run.id, Some(&cwd), branch.as_deref()))?;
     // The lead always plans on claude (it needs `--json-schema`).
@@ -351,52 +482,36 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
     if remote.is_some() {
         d.db(|s| s.set_remote_pid(run.id, None))?;
     }
-    let out = out?;
+    let mut out = out?;
+    // Stopped by the user, it stays stopped when the limit resets.
+    if stop_was_requested(d, run.id) {
+        out.limited_until = None;
+    }
 
     let mut status = if out.succeeded {
         RunStatus::Succeeded
-    } else if stop_was_requested(d, run.id) || out.aborted {
+    } else if stop_was_requested(d, run.id) || out.aborted || out.limited_until.is_some() {
         RunStatus::Stopped
     } else {
         RunStatus::Failed
     };
-    // A worker that forgot to commit (or, under codex's sandbox, couldn't)
-    // still hands over its work. On a box, that commit happens there and the
-    // branch is then fetched back here.
+    let mut unsaved = None;
     if status == RunStatus::Succeeded && run.kind == RunKind::Worker {
-        let msg = format!(
-            "mellifer: uncommitted work from run #{} ({})",
-            run.id, run.title
-        );
-        let committed = match (&remote, branch.as_deref()) {
-            (Some(w), _) => boxes::collect_worker(d, crew, w, &msg)
-                .await
-                .map(|_| true)
-                .map_err(|e| e.to_string()),
-            (None, Some(b)) => {
-                mellifer_worktree::commit_all(&crew.repo, &cwd, b, &msg).map_err(|e| e.to_string())
+        // Noted first, so that whatever happens the agent isn't paid again.
+        d.db(|s| s.set_run_unsaved(run.id, true))?;
+        match save_work(d, run, crew, remote.as_ref(), &cwd, branch.as_deref()).await {
+            Ok(()) => d.db(|s| s.set_run_unsaved(run.id, false))?,
+            Err(e) => {
+                status = RunStatus::Failed;
+                unsaved = Some(e);
             }
-            (None, None) => Ok(false),
-        };
-        if let Err(e) = committed {
-            status = RunStatus::Failed;
-            if let Some(w) = &remote {
-                boxes::remove_worktree(d, w, false).await;
-            }
-            return Ok((
-                status,
-                RunEnd {
-                    session_id: out.session_id.clone(),
-                    cost_usd: out.cost_usd,
-                    error: Some(format!("could not commit the worker's changes: {e}")),
-                    ..Default::default()
-                },
-            ));
         }
     }
-    // A stopped run keeps its worktree on the box to resume in.
+    // A stopped run keeps its worktree on the box to resume in, and one whose
+    // work is only there keeps it too.
     if let Some(w) = &remote
         && status != RunStatus::Stopped
+        && unsaved.is_none()
     {
         boxes::remove_worktree(d, w, status == RunStatus::Succeeded).await;
     }
@@ -407,17 +522,20 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<(RunStatus, Ru
         structured: out.structured,
         denials: out.denials,
         error: match status {
+            RunStatus::Stopped if out.limited_until.is_some() => {
+                Some(format!("{} usage limit", ran_on(run)))
+            }
             RunStatus::Stopped => Some("stopped".into()),
             RunStatus::Succeeded => None,
-            _ => out.error,
+            _ => unsaved.or(out.error),
         },
     };
-    Ok((status, end))
+    Ok((status, end, out.limited_until))
 }
 
 /// Run `run` to the end. Never panics the scheduler: errors become a failed run.
 pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
-    let (status, end) = match exec_inner(&d, &run, &crew).await {
+    let (status, end, limited_until) = match exec_inner(&d, &run, &crew).await {
         Ok(x) => x,
         Err(e) => (
             RunStatus::Failed,
@@ -425,6 +543,7 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
                 error: Some(e.to_string()),
                 ..Default::default()
             },
+            None,
         ),
     };
     let cost = end.cost_usd;
@@ -434,6 +553,11 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
     if let Ok(mut live) = d.inner.live.lock() {
         live.remove(&run.id);
     }
+    if let (Some(at), Some(goal)) = (limited_until, run.goal_id)
+        && let Err(e) = lifecycle::pause_for_limit(&d, goal, ran_on(&run), at)
+    {
+        eprintln!("melliferd: pausing goal #{goal} for its limit: {e}");
+    }
     if let Err(e) = lifecycle::on_run_end(&d, run.id, cost) {
         eprintln!("melliferd: after run {}: {e}", run.id);
     }
@@ -441,7 +565,7 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mellifer_core::{Agent, RunStatus};
 
@@ -483,7 +607,7 @@ mod tests {
         }
     }
 
-    fn daemon() -> (tempfile::TempDir, Daemon) {
+    pub(crate) fn daemon() -> (tempfile::TempDir, Daemon) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("h");
         let cfg = crate::Config {
@@ -497,11 +621,33 @@ mod tests {
             max_live: 1,
             tick: std::time::Duration::from_secs(1),
             keep_awake: false,
+            ssh_mux: false,
+            box_link: None,
+            auto_ports: false,
         };
         (dir, Daemon::new(cfg).unwrap())
     }
 
     #[test]
+    #[cfg(windows)]
+    fn lead_runs_no_commands_without_a_sandbox() {
+        let (_dir, d) = daemon();
+        let cfg = run_config(
+            &d,
+            &run(RunKind::Lead),
+            &crew(),
+            Agent::Claude,
+            std::path::Path::new("/r"),
+        );
+        assert_eq!(cfg.permission_mode, "dontAsk");
+        assert_eq!(cfg.allowed_tools, ["Read", "Glob", "Grep"]);
+        for t in ["Bash", "PowerShell", "Edit", "Write"] {
+            assert!(cfg.disallowed_tools.iter().any(|x| x == t), "{t}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
     fn lead_is_read_only_and_sandboxed() {
         let (_t, d) = daemon();
         let cfg = run_config(
@@ -547,6 +693,28 @@ mod tests {
         assert!(!cfg.allowed_tools.iter().any(|t| t.starts_with("Bash")));
         let args = cfg.args();
         assert_eq!(&args[args.len() - 2..], ["--", "--do it"]);
+    }
+
+    #[test]
+    fn unsandboxed_worker_keeps_auto_mode_and_the_deny_list() {
+        let (_t, d) = daemon();
+        let mut cfg = run_config(
+            &d,
+            &run(RunKind::Worker),
+            &crew(),
+            Agent::Claude,
+            std::path::Path::new("/w"),
+        );
+        run_without_sandbox(&mut cfg);
+        assert_eq!(cfg.settings, None);
+        assert_eq!(cfg.permission_mode, "auto");
+        for t in [
+            "Bash(git push:*)",
+            "PowerShell(git push:*)",
+            "PowerShell(gh:*)",
+        ] {
+            assert!(cfg.disallowed_tools.iter().any(|x| x == t), "{t}");
+        }
     }
 
     #[test]

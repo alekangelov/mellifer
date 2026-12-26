@@ -2,7 +2,8 @@
 //!
 //! Every call runs the user's `ssh` binary (`MELLIFER_SSH` overrides it for
 //! tests) with `BatchMode=yes` and one ControlMaster socket per box under
-//! `~/.mellifer/ssh/`. Mellifer never reads keys or credential files: the
+//! `~/.mellifer/ssh/` (Windows OpenSSH has no ControlMaster, so there every
+//! call connects by itself). Mellifer never reads keys or credential files: the
 //! user's `~/.ssh/config` and agent do the auth. Box names and destinations
 //! are validated before they reach a command line, the destination is always
 //! followed by `--`, and remote commands are one shell-quoted string.
@@ -12,22 +13,20 @@
 //! there with its stdout streamed back through ssh, and afterwards the Mac
 //! fetches the branch back. Lead, merge, proof and PR stay on the Mac.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mellifer_core::remote::{
-    REMOTE_PATH, Remote, check_script, git_url, printable, remote_repo, remote_worktree, sh_c,
-    shell_quote, ssh_options, validate_box_name, validate_destination,
+    Link, REMOTE_PATH, Remote, git_url, printable, remote_repo, remote_worktree, sh_c, shell_quote,
+    ssh_options, ssh_options_plain, validate_box_name, validate_destination,
 };
 use mellifer_core::{Agent, BoxCheck, BoxHost, Crew};
-use mellifer_protocol::ForwardView;
 
 use crate::{Daemon, Error, Result};
 
 /// How long a health check may take.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long setup, commit and clean-up commands on a box may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(300);
 /// ssh's exit status when it couldn't connect (or the remote side died).
@@ -69,6 +68,7 @@ impl Out {
 /// it starts the master. With a long home that doesn't fit, so the sockets
 /// go to `/tmp/mellifer-ssh-<uid>` instead, which must be a real directory
 /// owned by this user with mode 0700.
+#[cfg(unix)]
 pub fn control_dir(d: &Daemon) -> PathBuf {
     let dir = d.inner.cfg.home.join("ssh");
     if fits_socket(&dir) && private_dir(&dir) {
@@ -84,14 +84,16 @@ pub fn control_dir(d: &Daemon) -> PathBuf {
 }
 
 /// Whether ssh's control sockets fit under `dir` (see [`control_dir`]).
+#[cfg(unix)]
 pub fn fits_socket(dir: &Path) -> bool {
     dir.as_os_str().len() + 1 + 40 + 17 < 104
 }
 
 /// Create `dir` with mode 0700 and say whether it is safe for our sockets: a
 /// real directory (not a symlink) owned by this user, with mode 0700.
+#[cfg(unix)]
 fn private_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let _ = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -107,7 +109,14 @@ fn private_dir(dir: &Path) -> bool {
 
 /// The options every ssh call gets.
 pub fn opts(d: &Daemon) -> Vec<String> {
-    ssh_options(&control_dir(d))
+    if !d.inner.cfg.ssh_mux {
+        return ssh_options_plain();
+    }
+    #[cfg(unix)]
+    let dir = control_dir(d);
+    #[cfg(not(unix))]
+    let dir = d.inner.cfg.home.join("ssh");
+    ssh_options(&dir)
 }
 
 /// A launcher for running something in `cwd` on `host`.
@@ -117,22 +126,39 @@ pub fn remote_for(d: &Daemon, host: &BoxHost, cwd: &str) -> Remote {
         ssh_opts: opts(d),
         destination: host.destination.clone(),
         cwd: cwd.to_string(),
+        link: d.inner.cfg.box_link.as_ref().map(|bin| Link {
+            bin: bin.clone(),
+            helpers: mellifer_keep::link::helper_dir(),
+            id: held_id("run"),
+            again: false,
+        }),
     }
 }
 
-fn checked(host: &BoxHost) -> Result<()> {
+/// A name for something that runs on a box, never used twice.
+pub(crate) fn held_id(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    format!("{kind}-{:x}-{:x}-{n}", at.as_nanos(), std::process::id())
+}
+
+pub(crate) fn checked(host: &BoxHost) -> Result<()> {
     validate_box_name(&host.name).map_err(|e| Error::Invalid(e.0))?;
     validate_destination(&host.destination).map_err(|e| Error::Invalid(e.0))
 }
 
 /// Run a command (ssh or git) with a timeout. On timeout the process group
 /// gets SIGINT, never SIGTERM.
-async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout: Duration) -> Out {
+pub(crate) async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout: Duration) -> Out {
     cmd.stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(false);
+    mellifer_sys::isolate(cmd.as_std_mut());
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -157,10 +183,7 @@ async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout: Duration) 
         },
         Err(_) => {
             if let Some(pid) = pid {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGINT,
-                );
+                let _ = mellifer_sys::interrupt_group(pid);
             }
             Out {
                 code: None,
@@ -219,7 +242,7 @@ async fn ssh_sh_with(
 }
 
 /// `ssh <opts> -O <ctl> [extra…] <dest>`: talk to the ControlMaster.
-async fn ssh_ctl(d: &Daemon, host: &BoxHost, ctl: &str, extra: &[String]) -> Out {
+pub(crate) async fn ssh_ctl(d: &Daemon, host: &BoxHost, ctl: &str, extra: &[String]) -> Out {
     if let Err(e) = checked(host) {
         return Out {
             code: None,
@@ -240,80 +263,7 @@ async fn ssh_ctl(d: &Daemon, host: &BoxHost, ctl: &str, extra: &[String]) -> Out
 /// Health check: ssh works, and which of git, claude and codex the box has.
 /// The result is stored on the box.
 pub async fn check(d: &Daemon, name: &str) -> Result<BoxHost> {
-    let host = d.db(|s| s.box_named(name))?;
-    let start = Instant::now();
-    let out = ssh_sh(d, &host, &probe_script(), CHECK_TIMEOUT).await;
-    let latency = start.elapsed().as_millis() as u64;
-    let mut c = if out.ok() {
-        let mut c = BoxCheck::from_probe(&out.stdout);
-        apply_sandbox_gap(&mut c, &out.stdout);
-        c
-    } else {
-        BoxCheck {
-            error: Some(format!("ssh {}: {}", host.destination, out.why())),
-            ..Default::default()
-        }
-    };
-    c.at = mellifer_store::now();
-    c.latency_ms = out.ok().then_some(latency);
-    d.db(|s| s.set_box_check(name, &c))
-}
-
-/// The health probe: [`check_script`] plus the OS and, for claude's sandbox on
-/// Linux, where `bwrap` and `socat` are.
-fn probe_script() -> String {
-    format!(
-        "{}; printf 'os\\t%s\\n' \"$(uname -s 2>/dev/null)\"; \
-         for t in bwrap socat; do printf '%s\\t%s\\n' \"$t\" \"$(command -v \"$t\" 2>/dev/null)\"; done",
-        check_script()
-    )
-}
-
-/// What keeps claude's sandbox from running on the box, if anything: on Linux it
-/// needs bubblewrap (`bwrap`) and `socat`. `None` on other systems or when both exist.
-pub fn sandbox_gap(probe_out: &str) -> Option<String> {
-    let mut os = "";
-    let (mut bwrap, mut socat) = (false, false);
-    for line in probe_out.lines() {
-        let Some((k, v)) = line.split_once('\t') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "os" => os = v,
-            "bwrap" => bwrap = !v.is_empty(),
-            "socat" => socat = !v.is_empty(),
-            _ => {}
-        }
-    }
-    if os != "Linux" {
-        return None;
-    }
-    let what = match (bwrap, socat) {
-        (true, true) => return None,
-        (false, true) => "bubblewrap missing",
-        (true, false) => "socat missing",
-        (false, false) => "bubblewrap and socat missing",
-    };
-    Some(format!(
-        "{what}: claude's sandbox can't run (install with: sudo apt-get install bubblewrap socat)"
-    ))
-}
-
-/// A Linux box without claude's sandbox tools is not healthy for claude workers:
-/// claude counts as missing there (codex, sandboxed by Landlock/seccomp, still counts).
-fn apply_sandbox_gap(c: &mut BoxCheck, probe_out: &str) {
-    let Some(gap) = sandbox_gap(probe_out) else {
-        return;
-    };
-    let msg = match c.claude.take() {
-        Some(v) => format!("{gap}; claude {v} is there but won't be used"),
-        None => gap,
-    };
-    c.error = Some(match c.error.take() {
-        Some(e) => format!("{e}; {msg}"),
-        None => msg,
-    });
+    crate::connect::check(d, name).await
 }
 
 /// Mark a box unreachable after ssh failed to connect during work, so it
@@ -325,6 +275,7 @@ fn mark_unreachable(d: &Daemon, host: &BoxHost, why: &str) {
         reachable: false,
         latency_ms: None,
         error: Some(format!("ssh {}: {why}", host.destination)),
+        trouble: Some(crate::connect::explained(why)),
         ..host.check.clone().unwrap_or_default()
     };
     let _ = d.db(|s| s.set_box_check(&host.name, &c));
@@ -416,7 +367,7 @@ pub struct RemoteWorker {
     rel_repo: String,
 }
 
-fn fail_step(d: &Daemon, host: &BoxHost, what: &str, out: &Out) -> Error {
+pub(crate) fn fail_step(d: &Daemon, host: &BoxHost, what: &str, out: &Out) -> Error {
     if out.code == Some(SSH_FAILED) || out.code.is_none() {
         mark_unreachable(d, host, &out.why());
     }
@@ -508,6 +459,45 @@ pub async fn prepare_worker(
         rel_wt,
         rel_repo,
     })
+}
+
+/// The worktree a finished worker left on its box, without making anything
+/// there. `None` if the box or the folder is gone.
+pub async fn worker_left(
+    d: &Daemon,
+    crew: &Crew,
+    box_name: &str,
+    branch: &str,
+    cwd: &str,
+) -> Result<Option<RemoteWorker>> {
+    let Some(host) = d.db(|s| s.box_by_name(box_name))? else {
+        return Ok(None);
+    };
+    checked(&host)?;
+    let rel_wt = remote_worktree(crew.id, &crew.name, branch);
+    let look = format!(
+        "[ -d \"$HOME\"/{} ] && echo here || echo gone",
+        shell_quote(&rel_wt)
+    );
+    let out = ssh_sh(d, &host, &look, STEP_TIMEOUT).await;
+    if !out.ok() {
+        return Err(fail_step(
+            d,
+            &host,
+            "could not reach the worker's folder",
+            &out,
+        ));
+    }
+    if out.stdout.lines().any(|l| l.trim() == "gone") {
+        return Ok(None);
+    }
+    Ok(Some(RemoteWorker {
+        remote: remote_for(d, &host, cwd),
+        host,
+        branch: branch.to_string(),
+        rel_wt,
+        rel_repo: remote_repo(crew.id, &crew.name),
+    }))
 }
 
 /// After a worker succeeded: commit what it left uncommitted, on the box,
@@ -618,133 +608,7 @@ pub fn box_bin(agent: Agent) -> PathBuf {
     PathBuf::from(agent.as_str())
 }
 
-// ---- ports ----
-
-fn forward_spec(f: &ForwardView) -> String {
-    format!("127.0.0.1:{}:localhost:{}", f.local_port, f.remote_port)
-}
-
-/// Make sure the box's ControlMaster is up (a no-op command starts it).
-async fn ensure_master(d: &Daemon, host: &BoxHost) -> Result<()> {
-    if ssh_ctl(d, host, "check", &[]).await.ok() {
-        return Ok(());
-    }
-    let out = ssh_sh(d, host, "true", CHECK_TIMEOUT).await;
-    if out.ok() {
-        Ok(())
-    } else {
-        Err(fail_step(d, host, "could not connect", &out))
-    }
-}
-
-/// Forward `127.0.0.1:<local>` on this Mac to `localhost:<remote>` on the box,
-/// through the box's ControlMaster.
-pub async fn forward(
-    d: &Daemon,
-    name: &str,
-    remote_port: u16,
-    local_port: u16,
-) -> Result<ForwardView> {
-    if remote_port == 0 || local_port == 0 {
-        return Err(Error::Invalid("ports must be 1-65535".into()));
-    }
-    let host = d.db(|s| s.box_named(name))?;
-    let f = ForwardView {
-        box_name: host.name.clone(),
-        remote_port,
-        local_port,
-    };
-    {
-        let fw = d.inner.forwards.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(other) = fw.iter().find(|x| x.local_port == local_port) {
-            if *other == f {
-                return Ok(f);
-            }
-            return Err(Error::Invalid(format!(
-                "local port {local_port} already forwards to {}:{}",
-                other.box_name, other.remote_port
-            )));
-        }
-    }
-    ensure_master(d, &host).await?;
-    let out = ssh_ctl(d, &host, "forward", &["-L".into(), forward_spec(&f)]).await;
-    if !out.ok() {
-        return Err(Error::Invalid(format!(
-            "could not forward port {remote_port} of box {name}: {}",
-            out.why()
-        )));
-    }
-    d.inner
-        .forwards
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(f.clone());
-    Ok(f)
-}
-
-pub async fn unforward(d: &Daemon, name: &str, local_port: u16) -> Result<ForwardView> {
-    let f = {
-        let mut fw = d.inner.forwards.lock().unwrap_or_else(|p| p.into_inner());
-        let i = fw
-            .iter()
-            .position(|x| x.box_name == name && x.local_port == local_port)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "box {name} has no forward on local port {local_port}"
-                ))
-            })?;
-        fw.remove(i)
-    };
-    if let Ok(host) = d.db(|s| s.box_named(name)) {
-        let _ = ssh_ctl(d, &host, "cancel", &["-L".into(), forward_spec(&f)]).await;
-    }
-    Ok(f)
-}
-
-pub fn forwards(d: &Daemon) -> Vec<ForwardView> {
-    d.inner
-        .forwards
-        .lock()
-        .map(|f| f.clone())
-        .unwrap_or_default()
-}
-
-/// Keep boxes with forwards connected: an idle ControlMaster exits after
-/// ControlPersist (10 min) and takes its forwards with it. A short command
-/// resets that timer; a master that died is started again with its forwards.
-pub async fn keep_forwards(d: &Daemon) {
-    let fw = forwards(d);
-    let mut names: Vec<String> = fw.iter().map(|f| f.box_name.clone()).collect();
-    names.sort();
-    names.dedup();
-    for name in names {
-        let Ok(host) = d.db(|s| s.box_named(&name)) else {
-            continue;
-        };
-        let alive = ssh_ctl(d, &host, "check", &[]).await.ok();
-        if ssh_sh(d, &host, "true", CHECK_TIMEOUT).await.ok() && !alive {
-            for f in fw.iter().filter(|f| f.box_name == name) {
-                let _ = ssh_ctl(d, &host, "forward", &["-L".into(), forward_spec(f)]).await;
-            }
-        }
-    }
-}
-
-/// Close a box's forwards and its ControlMaster (on `box.remove`).
-pub async fn disconnect(d: &Daemon, host: &BoxHost) {
-    let mine: Vec<ForwardView> = {
-        let mut fw = d.inner.forwards.lock().unwrap_or_else(|p| p.into_inner());
-        let (mine, rest) = fw.drain(..).partition(|f| f.box_name == host.name);
-        *fw = rest;
-        mine
-    };
-    for f in mine {
-        let _ = ssh_ctl(d, host, "cancel", &["-L".into(), forward_spec(&f)]).await;
-    }
-    let _ = ssh_ctl(d, host, "exit", &[]).await;
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
