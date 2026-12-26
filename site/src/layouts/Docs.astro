@@ -1,0 +1,21 @@
+---
+import Base from './Base.astro';
+import Next from '../components/Next.astro';
+import { DOCS } from '../site.js';
+const { title, description, lead } = Astro.props.frontmatter ?? Astro.props;
+const path = Astro.url.pathname.replace(/\/?$/, '/');
+const next = DOCS[DOCS.findIndex(([href]) => href === path) + 1] ?? ['/works/', 'What works today?'];
+---
+<Base title={`${title} · Mellifer docs`} description={description} path={path} section="/docs/">
+  <div class="docs">
+    <nav aria-label="Docs">
+      {DOCS.map(([href, name]) => <a href={href} aria-current={path === href ? 'page' : undefined}>{name}</a>)}
+    </nav>
+    <main id="main" class="prose">
+      <h1>{title}</h1>
+      <p class="lead">{lead}</p>
+      <slot />
+      <Next href={next[0]} label={next[1]} />
+    </main>
+  </div>
+</Base>

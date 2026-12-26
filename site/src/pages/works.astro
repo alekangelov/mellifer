@@ -1,0 +1,46 @@
+---
+import Base from '../layouts/Base.astro';
+import Next from '../components/Next.astro';
+// Follows docs/STATUS.md. Change both together, and the date.
+const CHECKED = '26 December 2026';
+const groups = [
+  ['d', 'Works for real', 'We ran it with the real thing and it did what it should.', [
+    ['Claude and Codex chats', 'On Windows, with images, files and both agents at once.'],
+    ['Crews on macOS', 'Plan, workers, merge, tests and push, with real Claude. Codex workers too.'],
+    ['Connecting your own server', 'From Windows, with an explanation when ssh says no.'],
+    ['Terminals that survive', 'Lose the connection or restart the app. The terminal on your server goes on.'],
+    ['Workers on a server', 'Started from macOS, over ssh.'],
+  ]],
+  ['i', 'Works with a stand-in', 'The feature runs. The agent in our test was a fake one, or a part around it was.', [
+    ['The lid test', 'Chats on a server go on without you, not a word lost or doubled.'],
+    ['Moving a chat to a server and back', 'With your uncommitted work.'],
+    ['Reading what an agent changed', 'What stands out, comments, undo, and whether the tests really ran. Being finished now.'],
+    ['Waiting out a usage limit', 'Then going on by itself. We’ve never hit a real one. We’ve tried less hard than you will.'],
+    ['Schedules', 'Once, on certain days or on repeat, with a cap in dollars for Claude.'],
+    ['Chats from your phone’s browser', 'Tried at phone size on a PC. Not on an actual phone yet.'],
+    ['Renting a server on Hetzner', 'On your own account. No real server rented so far.'],
+  ]],
+  ['e', 'Not yet', 'Don’t install Mellifer for these.', [
+    ['Chats and crews with other agents', 'Only Claude and Codex have them so far. A terminal here is a real one, so others should run in it, but we haven’t tried them yet. Being built now.'],
+    ['An installer', 'You build it yourself for now.'],
+    ['A whole goal on Windows with real Claude', 'Next on our list.'],
+    ['Goal at night, pull request in the morning', 'The big one. Each part has run; a whole night hasn’t. Opening the pull request on GitHub is still untested.'],
+    ['Installing packages inside a crew', 'The sandbox has no network, so a first npm install fails.'],
+    ['macOS, again', 'We haven’t rerun the tests there since the Windows work.'],
+    ['The app on Linux', 'Linux gets the service and the command line.'],
+    ['Teams', 'It’s for one person with too many terminals.'],
+  ]],
+];
+---
+<Base title="Mellifer: what works today" description="What Mellifer does for real, what has only run with a stand-in agent, and what it can’t do yet." path="/works/">
+  <main id="main" class="page">
+    <header><h1>What works. What doesn’t. No roadmap poetry.</h1><p class="lead">Mellifer is young. This is where it stands, checked on {CHECKED}.</p></header>
+    {groups.map(([k, h, p, rows]) => (
+      <section class="split state">
+        <div class="head"><h2><svg viewBox="-22 -22 44 44" aria-hidden="true"><polygon class={k} points="17.3,10 0,20 -17.3,10 -17.3,-10 0,-20 17.3,-10" /></svg>{h}</h2><p>{p}</p></div>
+        <dl class="facts">{rows.map(([t, d]) => <div><dt>{t}</dt><dd>{d}</dd></div>)}</dl>
+      </section>
+    ))}
+    <Next href="/start/" label="Still here? Get started." />
+  </main>
+</Base>

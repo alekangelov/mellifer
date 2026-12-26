@@ -1,0 +1,62 @@
+---
+import logo from '../assets/logo.svg?raw';
+import { REPO, PAGES, NAV } from '../site.js';
+import '../styles/site.css';
+
+const { title, description, path = '/', section = path } = Astro.props;
+const mark = logo.replaceAll('rgb(237, 237, 234)', 'currentColor').replace('<svg', '<svg aria-hidden="true"');
+const here = NAV.some(([href]) => href === path) ? path : section;
+const current = (href) => (here === href ? (path === href ? 'page' : 'true') : undefined);
+const url = Astro.site ? new URL(path, Astro.site).href : undefined;
+const og = Astro.site ? new URL('/og.jpg', Astro.site).href : '/og.jpg';
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    {url && <link rel="canonical" href={url} />}
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={og} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/InterDisplay-SemiBold.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/Inter-Regular.woff2" as="font" type="font/woff2" crossorigin />
+    <script is:inline>
+      // Live only where it will be smooth. Everyone else gets the page as stills.
+      (function () {
+        var n = navigator, still = matchMedia('(prefers-reduced-motion: reduce)').matches
+          || (n.connection && n.connection.saveData) || n.deviceMemory <= 2 || n.hardwareConcurrency <= 2;
+        document.documentElement.className = still ? 'still' : 'live';
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the page</a>
+    <header class="bar">
+      <a class="brand" href="/" aria-label="Mellifer, home"><Fragment set:html={mark} /><span>Mellifer</span></a>
+      <nav class="wide" aria-label="Pages">
+        {NAV.map(([href, name]) => <a href={href} aria-current={current(href)}>{name}</a>)}
+      </nav>
+      <details class="menu">
+        <summary>Menu</summary>
+        <nav aria-label="Pages">
+          {NAV.map(([href, name]) => <a href={href} aria-current={current(href)}>{name}</a>)}
+        </nav>
+      </details>
+      <a class="gh" href={REPO} aria-label="Mellifer on GitHub"><svg viewBox="0 0 16 16" width="21" height="21" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8" /></svg></a>
+      <a class="go" href="/start/" aria-current={path === '/start/' ? 'page' : undefined}>Get started</a>
+    </header>
+    <slot />
+    <footer>
+      <p>Mellifer is open source under the MIT licence. The app shown is the real one, with sample chats. Mellifer runs the agents you installed yourself; it is not made or endorsed by the companies behind them.</p>
+      <nav aria-label="All pages">{PAGES.map(([href, name]) => <a href={href}>{name}</a>)}<a href={REPO}>GitHub</a></nav>
+    </footer>
+  </body>
+</html>

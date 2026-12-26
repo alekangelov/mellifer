@@ -1,0 +1,31 @@
+---
+import Base from '../layouts/Base.astro';
+import Next from '../components/Next.astro';
+import { REPO } from '../site.js';
+---
+<Base title="Mellifer: what it can touch" description="Straight answers on logins, your files, your code, your tests and your money, with the places where the answer is not good enough yet." path="/safety/">
+  <main id="main" class="page">
+    <header><h1>You’re letting robots into your repo.</h1><p class="lead">Fair to have questions. Short answers first, including the ones we don’t love.</p></header>
+    <div class="qa">
+      <section><h2>Can Mellifer see my logins?</h2><div><p class="big">No.</p><p>You sign in inside each agent yourself, <code>claude</code> and <code>codex</code> included. Mellifer starts the programs you installed, unchanged, and never reads, copies or passes on their sign-ins. For servers it uses your own <code>ssh</code> and never reads your private keys.</p></div></section>
+      <section><h2>Does my code go through your servers?</h2><div><p class="big">What servers?</p><p>We don’t have any. Mellifer runs on your computer and talks to your boxes over ssh. The agents still send what they read to whoever makes them, exactly as they do without us.</p></div></section>
+      <section>
+        <h2>Can an agent touch files outside my project?</h2>
+        <div>
+          <p class="big">Depends where.</p>
+          <p>This is about crews, which work without you watching. A chat follows the permission you pick for it.</p>
+          <dl class="facts">
+            <div><dt>macOS</dt><dd>No. Workers run in a sandbox. They can write in their own copy of the project, and the network is closed.</dd></div>
+            <div><dt>Linux box</dt><dd>The same rules, using <code>bubblewrap</code>. We haven’t tested the sandbox there with a real agent yet.</dd></div>
+            <div><dt>Windows</dt><dd><strong>Yes, with Claude.</strong> It has no sandbox on Windows, so its workers and your tests run with your own access. Codex brings a sandbox of its own. To keep crews off your PC, give them a box.</dd></div>
+          </dl>
+        </div>
+      </section>
+      <section><h2>Can it push to my main branch?</h2><div><p class="big">Workers can’t push.</p><p>Pushing is blocked for them. Mellifer pushes the goal’s own branch for a pull request, and you decide what gets merged.</p></div></section>
+      <section><h2>What if it says the tests pass, and they don’t?</h2><div><p class="big">We run them ourselves.</p><p>Your test command runs on the finished work, and its output goes in the pull request. If it can’t be run safely on Linux, it isn’t run at all, and the pull request says “Not proved”.</p></div></section>
+      <section><h2>Can it spend all my money overnight?</h2><div><p class="big">Give it a budget.</p><p>Once a goal’s budget is spent, no new run starts. One catch: Codex doesn’t report its cost in dollars, so a budget can’t count it.</p></div></section>
+      <section><h2>Why should I believe any of this?</h2><div><p class="big">Don’t.</p><p>It’s open source under the MIT licence. <a href={REPO}>Read the code</a>, or have an agent read it for you.</p></div></section>
+    </div>
+    <Next href="/works/" label="What works today?" />
+  </main>
+</Base>

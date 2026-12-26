@@ -1,0 +1,206 @@
+---
+import { Picture } from 'astro:assets';
+import Base from '../layouts/Base.astro';
+import work from '../assets/app-work.png';
+import away from '../assets/app-away.png';
+import split from '../assets/app-split.png';
+import { REPO, CTA, CTA_NOTE } from '../site.js';
+
+const formats = ['avif', 'webp'];
+
+// Twelve terminals, the way they really pile up. `to` is the row in the app's
+// sidebar each becomes (share of the picture's height).
+const terms = [
+  ['claude', '~/api', ['> cart total is one cent off', '● Read(src/cart/total.ts)', 'Context left: 4%'], 2, 28, 0.593],
+  ['claude', '~/storefront', ['> add dark mode to checkout', '● Read(src/theme.css)', '● Edit(src/checkout.tsx)', '  ⎿ 41 lines changed'], 4, 9, 0.193],
+  ['codex', '~/storefront', ['images are 3 MB on phones', '• Ran rg -n "srcset" src', '• Edited 6 files'], 56, 4, 0.224],
+  ['ssh gpu-box', 'gpu-box', ['dev@gpu-box:~$ claude --resume', 'client_loop: send disconnect:', '  Broken pipe'], 30, 22, 0.593],
+  ['claude', '~/website', ['> write the changelog', '● Bash(git log --oneline)', '  ⎿ 212 commits'], 71, 30, 0.295],
+  ['ssh gpu-box (2)', 'gpu-box', ['> retry failed webhooks', '● Read(src/hooks/handler.ts)', 'Do you want to proceed?', '❯ 1. Yes', '  2. No'], 8, 46, 0.624],
+  ['tmux: evals', 'gpu-box', ['[0] 0:claude* 1:codex- 2:zsh', '> why did the score drop?', '● Bash(python eval.py)'], 46, 50, 0.727],
+  ['codex', '~/evals', ['cache the test sets', '• Working (4m 12s)'], 20, 70, 0.758],
+  ['ssh build-box', 'build-box', ['dev@build-box:~$ xcodebuild', '** BUILD FAILED **'], 62, 66, 0.429],
+  ['codex', '~/ios-app', ['update to Swift 6.2', '• Edited 14 files', 'You have hit your limit.'], 82, 54, 0.46],
+  ['claude', '~/api', ['> move sessions to Redis', '● Edit(src/session.ts)', '● Bash(pnpm test)'], 36, 2, 0.656],
+  ['zsh', '~', ['$ ps aux | grep claude | wc -l', '11'], 84, 12, 0.069],
+];
+
+// A diff like most diffs: mostly noise.
+const noise = (n, seed) => Array.from({ length: n }, (_, i) => {
+  const w = ['import { Cents } from "../money";', 'import { Cents } from "../../lib/money";', '  "resolved": "https://registry.npmjs.org/decimal.js",', '  const total = cart.total;', '    expect(res.status).toBe(200);', '  "integrity": "sha512-ZVlaL2eqW0Dc1vQ==",', '  return <Price value={total} />;'];
+  return [(i + seed) % 3 === 0 ? '-' : (i + seed) % 3 === 1 ? '+' : ' ', w[(i * 5 + seed) % w.length]];
+});
+const esc = (t) => t.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+const rows = (r) => r.map(([s, t]) => `<span class="${{ '+': 'add', '-': 'del' }[s] ?? ''}">${s} ${esc(t)}</span>`).join('');
+const diff = [
+  { fold: 'pnpm-lock.yaml', why: 'made by a program', n: '+812 −640', rows: noise(9, 1) },
+  { fold: '24 files', why: 'one import renamed', n: '+24 −24', rows: noise(12, 2) },
+  { file: 'src/cart/total.ts', why: 'the change itself', rows: [['-', 'lines.map(l => round(l.net * TAX)).reduce(add);'], ['+', 'const net = lines.reduce((s, l) => s + l.net, 0);'], ['+', 'return round(net * (1 + TAX));']] },
+  { fold: '6 files', why: 'only moved', n: '+118 −118', rows: noise(9, 3) },
+  { file: 'src/db/migrate.ts', why: 'deletes data', rows: [['+', 'db.exec("ALTER TABLE carts DROP COLUMN old_total");']] },
+  { fold: '5 files', why: 'only formatting', n: '+203 −199', rows: noise(8, 4) },
+  { file: 'test/cart.spec.ts', why: 'a test was switched off', rows: [['-', 'it("rounds three lines once", () => {'], ['+', 'it.skip("rounds three lines once", () => {']] },
+];
+---
+<Base
+  title="Mellifer: go to bed, your agents won’t"
+  description="Run all your coding agents on your PC and your servers, from one fast native app. Close the laptop; agents on your servers keep going. Open source, no Mellifer account."
+>
+  <canvas id="hive" aria-hidden="true"></canvas>
+  <main id="main">
+    <!-- 1. Hero -->
+    <section id="hero" data-scene>
+      <div class="stage">
+        <img class="poster" src="/still-hero.webp" alt="" width="1600" height="1000" loading="lazy" />
+        <div class="words">
+          <h1><span>Go to bed.</span> <span>Your agents</span> <span>won’t.</span></h1>
+          <p class="lead">Claude, Codex or any other agent with a command line. On your PC and your servers, in one fast native app.</p>
+          <p class="act"><a class="btn" href={CTA.href}>{CTA.label}</a><a class="link" href="#lid">See the lid test</a></p>
+          <p class="fine">{CTA_NOTE}</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Lies over the comb: the prompt, the boxes, the last light. -->
+    <div class="over">
+      <form class="prompt" id="prompt" autocomplete="off">
+        <label class="vh" for="ask">Try it: type a task and send a bee</label>
+        <input id="ask" type="text" maxlength="60" spellcheck="false" enterkeyhint="send" placeholder="Fix the flaky checkout test" />
+        <button aria-label="Send">↵</button>
+      </form>
+      <ul class="tags" id="boxes" aria-hidden="true">
+        <li><b>studio-pc</b><i></i></li>
+        <li><b>gpu-box</b><i></i></li>
+        <li><b>build-box</b><i></i></li>
+      </ul>
+      <div class="tag" id="last" aria-hidden="true"><b></b></div>
+    </div>
+
+    <!-- 2. The lid test -->
+    <section id="lid" data-scene>
+      <div class="stage">
+        <h2 class="say a">Close the lid.</h2>
+        <p class="say b" role="heading" aria-level="2">Still at it.</p>
+        <p class="say c" role="heading" aria-level="2">Morning. <span>It’s&nbsp;done.</span></p>
+        <div class="laptop" aria-hidden="true">
+          <div class="body3d">
+            <div class="deck"><div class="keys"></div><div class="pad"></div><div class="spill"></div></div>
+            <div class="lip"></div>
+            <div class="lid3d">
+              <div class="shell"></div>
+              <div class="screen">
+                <Picture class="s1" src={work} widths={[900, 1400, 2160]} sizes="(max-width: 700px) 100vw, 60vw" formats={formats} alt="" loading="eager" fetchpriority="low" />
+                <Picture class="s2" src={away} widths={[900, 1400, 2160]} sizes="(max-width: 700px) 100vw, 60vw" formats={formats} alt="" loading="eager" fetchpriority="low" />
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="tag" id="remote" aria-hidden="true"><b>gpu-box</b><i>working</i></div>
+        <p class="clock" id="clock" aria-hidden="true"><span>23</span><span>41</span></p>
+        <p class="note">Your laptop only shows the chat. The agent lives on your server, over your own ssh. So far a stand-in agent has done the night shift; we film the real one next.</p>
+      </div>
+    </section>
+
+    <!-- 3. One window -->
+    <section id="window" data-scene>
+      <div class="stage">
+        <h2><span>Twelve terminals</span> <span>walk into</span> <span>one window.</span></h2>
+        <div class="app">
+          <Picture src={split} widths={[900, 1440, 2160]} sizes="(max-width: 700px) 170vw, 92vw" formats={formats} alt="Mellifer on Windows. On the left, three boxes with their projects and chats. In the middle, a Claude chat on gpu-box that fixed a rounding error; beside it, a Codex chat about webhooks." />
+          {terms.map(([, , , , , to], i) => terms.findIndex((t) => t[5] === to) === i && <span class="row" aria-hidden="true" style={`--to:${to};--i:${i}`}></span>)}
+        </div>
+        <div class="terms" aria-hidden="true">
+          {terms.map(([name, dir, lines, x, y, to], i) => (
+            <div class="term" style={`--x:${x};--y:${y};--to:${to};--i:${i};--r:${((i * 37) % 7) - 3}`}>
+              <p><span>{name}</span><span>{dir}</span></p>
+              <pre set:text={lines.join('\n')} />
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. The swarm -->
+    <section id="swarm" data-scene>
+      <div class="stage">
+        <img class="poster" src="/still-swarm.webp" alt="" width="1600" height="1000" loading="lazy" />
+        <h2><span class="g1">Give it a goal.</span> <span class="g2">Get a pull request, not a pep talk.</span></h2>
+        <div class="tag goal" id="goal" aria-hidden="true"><b data-a="Make checkout twice as fast" data-b="1 pull request">Make checkout twice as fast</b></div>
+        <ul class="tags" id="tasks" aria-hidden="true">
+          <li><b>measure it</b></li>
+          <li><b>batch the queries</b></li>
+          <li><b>cache prices</b></li>
+          <li><b>shrink images</b></li>
+          <li><b>add tests</b></li>
+        </ul>
+        <p class="note">A lead agent splits the goal, workers take a task each in a git worktree of their own, and the results are merged and tested. It has really done this on macOS. Windows, and the last step to GitHub, are still being tested. <a href="/how/">How it works</a></p>
+      </div>
+    </section>
+
+    <!-- 5. Review -->
+    <section id="review" data-scene>
+      <div class="stage">
+        <div class="side">
+          <h2>It says it’s done. Adorable.</h2>
+          <p class="count"><b id="files">3</b> <span id="fileword">worth reading</span></p>
+          <p class="note">So check, but only what matters. This is a drawing. The real screen is almost ready.</p>
+        </div>
+        <div class="diff" aria-label="A drawing of a large diff folding down to the three changes worth reading" role="img">
+          <div class="sheet">
+            {diff.map((d) => (
+              <div class={d.fold ? 'fold' : 'keep'} style={`--rows:${d.rows.length}`}>
+                <p><b>{d.fold ?? d.file}</b><i>{d.why}</i>{d.n && <em>{d.n}</em>}</p>
+                <div class="rows"><pre set:html={rows(d.rows)} /></div>
+              </div>
+            ))}
+            <div class="claim"><p>“All tests pass.”</p><strong>never ran</strong></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Numbers -->
+    <section id="numbers" data-scene>
+      <div class="stage">
+        <h2 class="vh">Numbers</h2>
+        <div class="num n1">
+          <p class="fig"><span class="vh">111 MB</span><b aria-hidden="true"><span class="roll"><i>1</i><i aria-hidden="true">3</i></span><span class="roll"><i>1</i><i aria-hidden="true">2</i></span><span class="roll"><i>1</i><i aria-hidden="true">7</i><i aria-hidden="true">2</i></span><span class="unit"><small>MB</small><small aria-hidden="true">ms</small></span></b></p>
+          <p class="cap c1">for ten idle chats. One idle <code>claude</code> window takes 168 MB to do nothing. One <code>codex</code>: 23 MB. Fair play.</p>
+          <p class="cap c2"><span class="vh">117 </span>frames a second with one answer streaming. Six at once still miss our aim. We’re on it.</p>
+        </div>
+        <div class="num n2" data-at=".8">
+          <p class="fig"><b>322<small>ms</small></b></p>
+          <p class="cap">to open<span class="rt">, shown in real time</span>. We wanted 300. Yes, it bothers us. <a href="/speed/">All results, also where we lose</a></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Yours -->
+    <section id="yours" data-scene>
+      <div class="stage">
+        <img class="poster" src="/still-yours.webp" alt="" width="1600" height="1000" loading="lazy" />
+        <h2><span>Your machines.</span> <span>Your accounts.</span> <span>Your code.</span></h2>
+        <p class="note" data-at=".85">There is no Mellifer account, so there is no password to forget. You sign in inside your agents yourself, and Mellifer never sees those sign-ins. MIT licensed, every line of it <a href={REPO}>on GitHub</a>. <a href="/safety/">What can it touch?</a></p>
+      </div>
+    </section>
+
+    <!-- 8. Close -->
+    <section id="close" data-scene>
+      <div class="stage">
+        <img class="poster" src="/still-close.webp" alt="" width="1600" height="1000" loading="lazy" />
+        <div class="end" data-at=".8">
+          <p class="now" id="now"></p>
+          <h2 id="bye">Good night.</h2>
+          <p class="act"><a class="btn" href={CTA.href}>{CTA.label}</a></p>
+          <p class="fine">{CTA_NOTE}</p>
+        </div>
+      </div>
+    </section>
+  </main>
+  <nav class="dots" aria-label="Scenes">
+    {[['hero', 'Start'], ['lid', 'The lid test'], ['window', 'One window'], ['swarm', 'Goals'], ['review', 'Review'], ['numbers', 'Numbers'], ['yours', 'Yours'], ['close', 'Get it']].map(([id, name]) => <a href={`#${id}`}><span>{name}</span></a>)}
+  </nav>
+  <script>
+    import '../scripts/main.js';
+  </script>
+</Base>

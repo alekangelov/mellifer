@@ -1,0 +1,9 @@
+---
+import Base from '../layouts/Base.astro';
+import Next from '../components/Next.astro';
+// A copy of docs/SPEED.md. Copy it again after measuring again.
+import { Content } from '../speed.md';
+---
+<Base title="Mellifer: all numbers" description="Every speed and memory result for Mellifer, measured on one Windows PC, with the ones it loses and the command to run it yourself." path="/speed/">
+  <main id="main" class="prose"><Content /><Next href="/works/" label="What works today?" /></main>
+</Base>

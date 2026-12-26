@@ -1,0 +1,43 @@
+---
+import Base from '../layouts/Base.astro';
+import Next from '../components/Next.astro';
+import { REPO } from '../site.js';
+const clone = `git clone ${REPO}.git\ncd mellifer`;
+const os = [
+  ['Windows', `${clone}\ncargo build --release\n.\\target\\release\\mellifer-app.exe`, 'Keep the three programs it makes in one folder. Closing the window leaves Mellifer in the notification area.'],
+  ['macOS', `${clone}\nrustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl\nsh scripts/bundle-app.sh\nopen target/release/Mellifer.app`, 'macOS 13 or newer. The two extra targets are for the small helper it puts on your servers. We haven’t retested the Mac build since the Windows work.'],
+  ['Linux', `${clone}\ncargo build --release -p mellifer-daemon -p mellifer-cli`, 'The service and the command line. There’s no app on Linux yet, but any Linux machine makes a good box.'],
+];
+---
+<Base title="Get started with Mellifer" description="Build Mellifer from source on Windows, macOS or Linux, and give your first agent something to do." path="/start/">
+  <main id="main" class="page">
+    <header><h1>Some assembly required.</h1><p class="lead">There’s no installer yet. You need git, Rust and a few minutes that you’d otherwise spend looking for the right terminal.</p></header>
+    <section class="split">
+      <h2>1. Bring your agents.</h2>
+      <div><p>Install the ones you like and sign in to them the normal way. <code>claude</code> and <code>codex</code> get chats and crews; any other command-line agent runs in a terminal. Mellifer uses what’s already there. It has no account of its own.</p><p>You also need <a href="https://rustup.rs">Rust</a> and your system’s C++ build tools.</p></div>
+    </section>
+    <section class="split">
+      <h2>2. Build it.</h2>
+      <div>{os.map(([name, cmd, note]) => <div class="os"><h3>{name}</h3><div class="cmd"><pre tabindex="0"><code>{cmd}</code></pre><button type="button" hidden aria-label={`Copy the ${name} commands`}>Copy</button></div><p class="note">{note}</p></div>)}</div>
+    </section>
+    <section class="split">
+      <h2>3. Open a folder. Say something.</h2>
+      <div><p>Pick a project, start a chat and ask for something small. Then open a second one. You see where this is going.</p></div>
+    </section>
+    <section class="split">
+      <h2>4. Add a server, so you can close the lid.</h2>
+      <div><p>In the app, choose “Connect your own” on the Boxes page. It reads the names from your ssh config, checks the machine and tells you what’s missing. <a href="/docs/boxes/">Step by step</a></p><p>On Windows, read <a href="/safety/">what an agent can touch</a> before you give a crew its first goal.</p></div>
+    </section>
+    <Next href="/docs/" label="Read the manual." />
+  </main>
+</Base>
+<script>
+  if (navigator.clipboard) for (const b of document.querySelectorAll<HTMLButtonElement>('.cmd button')) {
+    b.hidden = false;
+    b.onclick = async () => {
+      try { await navigator.clipboard.writeText(b.parentElement!.querySelector('code')!.textContent!); b.textContent = 'Copied'; }
+      catch { b.textContent = 'Select it instead'; }
+      setTimeout(() => (b.textContent = 'Copy'), 1800);
+    };
+  }
+</script>

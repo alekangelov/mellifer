@@ -1,0 +1,11 @@
+---
+// A small, still piece of comb. One letter per cell, middle first, then round:
+// w = working (lit), d = done (ticked), i = waiting, . = empty.
+const { cells = '.......', class: c } = Astro.props;
+const R = 20, at = [[0, 0], ...[0, 60, 120, 180, 240, 300].map((a) => [Math.cos(a * Math.PI / 180) * R * 1.86, Math.sin(a * Math.PI / 180) * R * 1.86])];
+const hex = (x, y, r) => [30, 90, 150, 210, 270, 330].map((a) => `${(x + r * Math.cos(a * Math.PI / 180)).toFixed(1)},${(y + r * Math.sin(a * Math.PI / 180)).toFixed(1)}`).join(' ');
+---
+<svg class:list={['comb', c]} viewBox="-60 -56 120 112" aria-hidden="true">
+  {at.map(([x, y], i) => <polygon class={{ w: 'w', d: 'd', i: 'i' }[cells[i]] ?? 'e'} points={hex(x, y, R)} />)}
+  {at.map(([x, y], i) => cells[i] === 'd' && <path d={`M${x - 7} ${y}l5 5.5 9-11`} />)}
+</svg>

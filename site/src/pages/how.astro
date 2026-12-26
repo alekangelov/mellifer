@@ -1,0 +1,52 @@
+---
+import Base from '../layouts/Base.astro';
+import Comb from '../components/Comb.astro';
+import Next from '../components/Next.astro';
+const steps = [
+  ['w......', 'You say what you want.', 'One sentence, how you’ll know it’s finished, and what it may cost.', `mellifer goal 'Make checkout twice as fast. done when: pnpm test passes. budget: $5'`],
+  ['wiii...', 'A lead makes a plan.', 'It reads your code and splits the goal into tasks. It may only read. Middle management, but useful.'],
+  ['iwwwwww', 'Workers take a task each.', 'Every worker gets a git worktree: its own copy of your project on its own branch. They can’t trip over each other, or over you.'],
+  ['widdddd', 'The work comes together.', 'Mellifer merges the branches. If two of them disagree, an agent gets one go at sorting it out, inside the budget. If that fails, the goal stops and every branch is kept.'],
+  ['w.d.d.d', 'Your tests run. Really.', 'Mellifer runs your test command on the merged result itself. “I’m confident this works” is not a test result.'],
+  ['d......', 'You get a pull request.', 'With the test output in it. You read it, you merge it. That part is still your job.'],
+];
+---
+<Base title="How Mellifer works" description="From one sentence to a pull request: a lead plans, workers build in separate git worktrees, your tests run, and you decide." path="/how/">
+  <main id="main" class="page">
+    <header><h1><span>One goal in.</span> <span>One pull request out.</span></h1><p class="lead">What happens in between, in six steps and no diagrams with clouds.</p></header>
+    <ol class="steps">
+      {steps.map(([cells, h, p, code]) => (
+        <li><Comb cells={cells} /><div><h2>{h}</h2><p>{p}</p>{code && <pre tabindex="0"><code>{code}</code></pre>}</div></li>
+      ))}
+    </ol>
+    <p class="key"><span class="w">Working</span><span class="d">Done</span><span class="i">Waiting</span></p>
+
+    <section class="split">
+      <h2>Or just chat.</h2>
+      <div><p>Not everything needs a crew. A chat is one agent working right in a folder. Open as many as you like, next to each other, on any of your machines.</p></div>
+    </section>
+    <section class="split">
+      <h2>Bring any agent.</h2>
+      <div><p>If it has a command line, it runs in a Mellifer terminal, on your PC or on a server, and stays there when the connection drops. Claude and Codex go further today: proper chats and crews. We’re building that for the others now.</p></div>
+    </section>
+    <section class="split">
+      <h2>What can sleep, and what can’t.</h2>
+      <div>
+        <dl class="facts">
+          <div><dt>A chat on your server</dt><dd>Close the laptop. The agent runs over there and carries on. Your laptop catches up when it’s back.</dd></div>
+          <div><dt>A chat on this computer</dt><dd>It lives here, so it sleeps when the computer does.</dd></div>
+          <div><dt>A crew with a goal</dt><dd>Your computer has to stay on. Workers can run on a server, but the plan, the merge and the tests happen at home. On a Mac that’s plugged in, Mellifer keeps it awake.</dd></div>
+        </dl>
+      </div>
+    </section>
+    <section class="split">
+      <h2>A server is just ssh.</h2>
+      <div>
+        <p>If you can <code>ssh</code> to it, it can be a box: a rented server, or the old PC under your desk. Mellifer uses your own ssh setup and opens no ports to the internet.</p>
+        <pre tabindex="0"><code>mellifer box add gpu-box dev@gpu-box</code></pre>
+        <p><a href="/docs/boxes/">How to add a box</a></p>
+      </div>
+    </section>
+    <Next href="/safety/" label="What can it touch?" />
+  </main>
+</Base>
