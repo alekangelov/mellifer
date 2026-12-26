@@ -36,9 +36,10 @@ fn fake_claude(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let p = dir.join("claude.cmd");
+        // `>>` fails while another one writes there, so it tries again.
         std::fs::write(
             &p,
-            "@echo off\r\necho %* >> \"%~dp0args.log\"\r\ntype \"%~dp0one\"\r\n\
+            "@echo off\r\n:log\r\necho %* >> \"%~dp0args.log\" || goto log\r\ntype \"%~dp0one\"\r\n\
              echo %* | findstr SLOW >nul && ping -n 3 127.0.0.1 >nul\r\ntype \"%~dp0two\"\r\n",
         )
         .unwrap();

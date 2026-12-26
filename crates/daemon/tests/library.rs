@@ -25,8 +25,9 @@ fn fake_claude(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let p = dir.join("claude.cmd");
+        // `>>` fails while another one writes there, so it tries again.
         let text = format!(
-            "@echo off\r\necho %* >> \"%~dp0args.log\"\r\necho {init}\r\n\
+            "@echo off\r\n:log\r\necho %* >> \"%~dp0args.log\" || goto log\r\necho {init}\r\n\
              echo %* | findstr FAIL >nul && (echo {bad}& exit /b 1)\r\n\
              echo {says}\r\necho {ok}\r\n"
         );
@@ -332,8 +333,14 @@ async fn a_schedule_turns_itself_off() {
     assert!(c.note.unwrap().starts_with("Off: it spent"));
     // The second time only had what was left.
     let calls = e.calls();
-    assert!(calls.iter().any(|c| c.contains("--max-budget-usd=0.40")));
-    assert!(calls.iter().any(|c| c.contains("--max-budget-usd=0.15")));
+    assert!(
+        calls.iter().any(|c| c.contains("--max-budget-usd=0.40")),
+        "{calls:#?}"
+    );
+    assert!(
+        calls.iter().any(|c| c.contains("--max-budget-usd=0.15")),
+        "{calls:#?}"
+    );
 
     let again = schedules::pause(&e.d, bad.id, false, now).unwrap();
     assert_eq!((again.failures, again.next_at), (0, Some(now + 900)));
