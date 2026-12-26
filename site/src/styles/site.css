@@ -157,7 +157,7 @@ footer nav a { display: inline-flex; min-height: 32px; align-items: center; }
 
 /* the lid */
 .live #lid .stage { display: block; }
-.live .say { position: absolute; left: var(--edge); bottom: 7svh; opacity: var(--v, 0); z-index: 4; }
+.live .say { position: absolute; left: var(--edge); bottom: 7svh; z-index: 4; }
 .live .say.b { left: 0; right: 0; text-align: center; bottom: 12svh; font-size: clamp(34px, min(4.6vw, 9svh), 84px); }
 .live #lid .note { position: absolute; right: var(--edge); bottom: 7.6svh; max-width: 25em; opacity: var(--n, 0); }
 .live .laptop { position: absolute; left: 43%; top: 36.5%; width: min(47vw, 82svh); aspect-ratio: 16 / 10; transform: translate(-50%, -50%); perspective: 2400px; perspective-origin: 50% 20%; opacity: clamp(0, var(--in, 0) * 6, 1); }
@@ -195,7 +195,7 @@ footer nav a { display: inline-flex; min-height: 32px; align-items: center; }
 /* the open chats stay dark until every chat has its row */
 .live .app::after { content: ''; position: absolute; inset: 4.4% 0 0 20.7%; background: #000; opacity: calc(1 - var(--pane, 0)); }
 .live #window h2 { z-index: 2; position: absolute; left: var(--edge); top: 12svh; font-size: clamp(40px, min(5.4vw, 10svh), 100px); }
-.live #window h2 span { display: inline-block; opacity: clamp(0, var(--h, 0) * 3 - var(--n), 1); --n: 0; }
+.live #window h2 span { display: inline-block; --v: clamp(0, var(--h, 0) * 2 - var(--n) * .5, 1); --n: 0; }
 .live #window h2 span:nth-child(2) { --n: 1; }
 .live #window h2 span:nth-child(3) { --n: 2; }
 .live .app { --w: max(104vw, 142svh); position: absolute; left: calc(var(--edge) + 0px); top: var(--top); width: var(--w); opacity: var(--app, 0); transform: translate3d(0, calc((1 - var(--app, 0)) * 12vh - (1 - var(--drop, 0)) * 13svh), 0) scale(calc(.94 + .06 * var(--app, 0))); transform-origin: 0 0; box-shadow: 0 -30px 120px #000; }
@@ -208,8 +208,8 @@ footer nav a { display: inline-flex; min-height: 32px; align-items: center; }
 /* the swarm */
 .live #swarm .stage { display: block; }
 .live #swarm h2 span { position: absolute; left: var(--edge); bottom: 7svh; max-width: 6.2em; }
-.live .g1 { opacity: var(--a, 0); }
-.live .g2 { opacity: var(--b, 0); }
+.live .g1 { --v: var(--a, 0); }
+.live .g2 { --v: var(--b, 0); }
 .live #swarm .note { position: absolute; right: var(--edge); bottom: 7.6svh; max-width: 25em; opacity: var(--b, 0); }
 .goal b { font-size: 15px; }
 
@@ -247,7 +247,6 @@ footer nav a { display: inline-flex; min-height: 32px; align-items: center; }
 
 /* yours */
 .live #yours .stage { justify-content: flex-start; padding-top: 15svh; opacity: calc(1 - var(--e, 0)); }
-.live #yours h2 span { opacity: var(--v, 0); }
 .live #yours .note { opacity: var(--n, 0); color: var(--ink); }
 .live #yours .stage::before { content: ''; position: absolute; left: 0; top: 0; width: min(62vw, 1100px); height: 86svh; background: radial-gradient(closest-side at 34% 50%, #000c 40%, #0000); opacity: var(--n, 0); }
 .live #yours .stage > :not(.poster) { position: relative; }
@@ -433,4 +432,72 @@ p + .facts { margin-top: 28px; }
   .docs > nav a { margin: 0; border: 1px solid var(--line); border-radius: 99px; font-size: 15px; }
   .docs .prose { padding-top: 48px; }
   .docs .prose td:first-child { white-space: normal; }
+}
+
+/* ---------------------------------------------------------------- arriving */
+/* Numbers that CSS can move by itself; the page only says on or off. */
+@property --v { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --a { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --b { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --h { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --i { syntax: '<number>'; inherits: true; initial-value: 0; }
+@property --in { syntax: '<number>'; inherits: true; initial-value: 0; }
+.live { --out: cubic-bezier(.16, 1, .3, 1); }
+.live :is(.say, #yours h2 span, #close) { transition: --v var(--v-t, .3s) var(--out); }
+.live #swarm { transition: --a var(--a-t, .3s) var(--out), --b var(--b-t, .3s) var(--out); }
+.live #window { transition: --h var(--h-t, .3s) linear; }
+.live #review { transition: --in var(--in-t, .3s) var(--out); }
+.live .n1 { transition: --i var(--i-t, .3s) var(--out); }
+.live :is(#lid .note, #yours .note) { transition: opacity .6s .15s; }
+/* a headline comes up from behind an edge */
+.live :is(.say, .g1, .g2, #yours h2 span, #window h2 span) { opacity: clamp(0, var(--v, 0) * 4, 1); transform: translateY(calc((1 - var(--v, 0)) * .55em)); clip-path: inset(-.2em -.3em calc((1 - var(--v, 0)) * 1em - .25em) -.3em); }
+.live #swarm .note { transform: translateY(calc((1 - var(--b, 0)) * 24px)); }
+.live #review .side { transform: translateY(calc((1 - var(--in, 0)) * 34px)); }
+.live #review .diff { transform: translateY(calc((1 - var(--in, 0)) * 70px)); }
+.live .n1 .fig { transform: translateY(calc((1 - var(--i, 0)) * 12%)); }
+.live .end > * { transform: translateY(calc((1 - var(--v, 0)) * var(--far, 30px))); }
+.live .end h2 { --far: 60px; }
+
+@keyframes rise { from { transform: translateY(.75em); clip-path: inset(-.2em -.3em 1em -.3em); opacity: 0; } 30% { opacity: 1; } to { transform: none; clip-path: inset(-.2em -.3em -.25em -.3em); opacity: 1; } }
+@keyframes up { from { transform: translateY(22px); opacity: 0; } }
+@keyframes unfold { 0% { clip-path: inset(0 47% 0 47% round 99px); opacity: 0; } 25% { clip-path: inset(0 47% 0 47% round 99px); opacity: 1; } 100% { clip-path: inset(0 0 0 0 round 99px); } }
+.live #hero h1 span, .live .page h1 span { animation: rise 1s cubic-bezier(.16, 1, .3, 1) backwards; }
+.live :is(#hero, .page) h1 span:nth-child(2) { animation-delay: .1s; }
+.live :is(#hero, .page) h1 span:nth-child(3) { animation-delay: .2s; }
+.live :is(.page h1:not(:has(span)), .docs h1) { animation: rise 1s cubic-bezier(.16, 1, .3, 1) backwards; }
+.live :is(#hero .words > :not(h1), .page > header > :not(h1), .docs .lead) { animation: up .9s .32s cubic-bezier(.16, 1, .3, 1) backwards; }
+.live #hero .words > .act { animation-delay: .42s; }
+.live #hero .words > .fine { animation-delay: .52s; }
+.live.first .bar { animation: unfold 1.1s .1s cubic-bezier(.7, 0, .15, 1) backwards; }
+.live .dots { animation: fade 1s 1.2s backwards; }
+@keyframes fade { from { opacity: 0; } }
+
+/* the other pages */
+.rv { opacity: 0; transform: translateY(44px); transition: opacity .8s, transform 1s cubic-bezier(.16, 1, .3, 1); }
+.rv.in { opacity: 1; transform: none; }
+.rv .comb :is(polygon, path) { transform-box: fill-box; transform-origin: center; scale: .3; opacity: 0; transition: scale .7s cubic-bezier(.2, 1.3, .4, 1), opacity .4s; transition-delay: calc(.15s + var(--k) * .07s); }
+.rv .comb path { transition-delay: calc(.45s + var(--k) * .07s); }
+.rv.in .comb :is(polygon, path) { scale: 1; opacity: 1; }
+
+/* from page to page: the header stays, the page changes under it */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+  .bar { view-transition-name: bar; }
+  ::view-transition-old(root) { animation: leave .22s ease-in both; }
+  ::view-transition-new(root) { animation: fade .45s .12s ease-out both; }
+  @keyframes leave { to { opacity: 0; transform: translateY(-18px); } }
+}
+
+/* ------------------------------------------------------------------- loud */
+/* The lines that land with a boom are as big as the window. */
+@property --c { syntax: '<number>'; inherits: true; initial-value: 0; }
+.live #lid { transition: --c var(--c-t, .3s) var(--out); }
+.live .clock { transform: scale(calc(1.5 - .5 * var(--c, 0))); }
+.live .num { transition: --i var(--i-t, .3s) var(--out); }
+.live .num .fig { transform-origin: 0 60%; transform: scale(calc(1.45 - .45 * var(--i, 0))); }
+@media (min-width: 761px) and (min-aspect-ratio: 1/1) {
+  .live :is(.say.a, #swarm .g1) { font-size: min(12.4vw, 27svh); letter-spacing: -.055em; white-space: nowrap; }
+  .live .say.b { font-size: min(7vw, 14svh); bottom: 7svh; }
+  .live #yours h2 { font-size: min(9.4vw, 19svh); }
+  .live #close h2 { font-size: min(12vw, 25svh); }
 }

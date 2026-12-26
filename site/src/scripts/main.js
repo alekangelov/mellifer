@@ -66,6 +66,11 @@ function start() {
     if (!m) vars.set(el, (m = {}));
     if (m[name] !== s) { m[name] = s; el.style.setProperty(name, s); }
   }
+  /** On or off: the CSS takes it there in its own time, and out faster than in. */
+  function step(el, name, v) {
+    set(el, name, v > 0.5 ? 1 : 0);
+    set(el, name + '-t', v > 0.5 ? '.9s' : '.3s');
+  }
   function text(el, t) { if (el.textContent !== t) el.textContent = t; }
 
   // ------------------------------------------------------------- places
@@ -120,6 +125,49 @@ function start() {
     return c;
   }
 
+  // ------------------------------------------------------------- booms
+  // Something lands: the comb lifts in a ring, and the camera feels it.
+  const booms = [], wave = new Float32Array(32);
+  function boom([x, y], pow) {
+    booms.push({ x, y, pow, at: clock });
+    if (booms.length > 8) booms.shift();
+  }
+  /** Each once, as the page passes it on the way down. */
+  const HITS = [
+    [1.3, GPU, 1.1],
+    [2.972, HUB, 1.2],
+    ...TASK.map((t, k) => [3.2 + k * 0.0176, t, 0.4]),
+    [3.608, HUB, 1.5],
+    [4.93, HUB, 0.9],
+    [5.5, HUB, 0.9],
+    [6.035, LINE[0], 0.8],
+    [6.205, LINE[1], 0.9],
+    [6.375, LINE[2], 1.3],
+    [7.06, L, 1.6],
+    [7.53, L, 1.1],
+  ].map(([at, to, pow]) => ({ at, to, pow, last: -9 }));
+  let gone = null;
+  function hits(g, now) {
+    if (gone !== null && g > gone && g - gone < 0.3) for (const h of HITS) {
+      if (gone < h.at && g >= h.at && now - h.last > 0.8) { h.last = now; boom(h.to, h.pow); }
+    }
+    gone = g;
+  }
+  /** The rings for the comb, and how hard the camera is hit. */
+  function shake(cam, now) {
+    let kick = 0;
+    wave.fill(0);
+    booms.forEach((b, i) => {
+      const age = now - b.at;
+      if (age > 3) return;
+      wave.set([b.x, b.y, 26 * (1 - Math.exp(-age * 1.1)), b.pow * Math.min(age * 14, 1) * Math.exp(-age * 1.7)], i * 4);
+      kick += b.pow * Math.exp(-age * 5.5) * Math.cos(age * 17) * Math.min(age * 30, 1);
+    });
+    kick = clamp(kick, -1.6, 1.6);
+    cam.d *= 1 - 0.075 * kick;
+    cam.sy += 0.016 * kick;
+  }
+
   // -------------------------------------------------------------- hero
   const form = $('#prompt'), ask = $('#ask');
   const WORDS = ['Fix the flaky checkout test', 'Why is the build slow?', 'Upgrade to Swift 6.2'];
@@ -127,6 +175,7 @@ function start() {
   const born = performance.now() / 1000;
   function send(now, to) {
     sent.push({ at: now, to });
+    boom(HOME, 1);
     if (sent.length > 14) sent.shift();
   }
   ask.addEventListener('input', () => { own = true; });
@@ -147,7 +196,7 @@ function start() {
     if (n > w.length + 5) {
       typed = -1; ask.value = ''; ask.placeholder = 'Type a task, press Enter';
       form.classList.add('hit');
-      send(clock, [0, 1, 2, 1, 0, 1]);
+      send(clock, [0, 1, 2, 1, 0, 1, 2, 0, 1]);
     }
   }
 
@@ -183,12 +232,12 @@ function start() {
       set(el, '--in', ramp(g, 0.6, 0.94));
       set(el, '--show', ramp(p, 0.8, 0.94));
       const v = [hump(g, 0.86, 0.96, 1.22, 1.29), hump(p, 0.44, 0.49, 0.61, 0.66), hump(g, 1.67, 1.73, 1.79, 1.84)];
-      says.forEach((s, i) => { set(s, '--v', v[i]); set(s, '--d', p > [0.3, 0.55, 0.95][i] ? 1 : -1); });
-      set(el, '--n', v[2]);
+      says.forEach((s, i) => { step(s, '--v', v[i]); });
+      step(el, '--n', v[2]);
       const m = Math.round(23 * 60 + 41 + 462 * lin(p, 0.44, 0.59)) % 1440;
       text(clockEl[0], String(Math.floor(m / 60)).padStart(2, '0'));
       text(clockEl[1], String(m % 60).padStart(2, '0'));
-      set(el, '--c', hump(p, 0.34, 0.41, 0.64, 0.7));
+      step(el, '--c', hump(p, 0.35, 0.4, 0.64, 0.7));
       const state = p > 0.66 ? 'waiting for you' : 'working';
       if (remoteI.textContent !== state) { remoteI.textContent = state; tag.remote.wide = 0; }
     },
@@ -199,21 +248,21 @@ function start() {
       set(el, '--app', ramp(p, 0.02, 0.18));
       set(el, '--pane', ramp(p, 0.56, 0.76));
       set(el, '--drop', ramp(p, 0.6, 0.74));
-      set(el, '--h', ramp(p, 0.73, 0.88));
+      step(el, '--h', ramp(p, 0.72, 0.8));
       set(el, '--pan', ramp(p, 0.84, 1));
       set(el, '--e', ramp(g, 2.75, 2.815));
     },
     swarm(p, g) {
       const el = S.swarm.el;
-      set(el, '--a', hump(p, -0.1, 0.03, 0.5, 0.6));
-      set(el, '--b', ramp(p, 0.76, 0.88) * (1 - ramp(g, 3.77, 3.825)));
+      step(el, '--a', hump(p, -0.1, 0.03, 0.5, 0.6));
+      step(el, '--b', ramp(p, 0.76, 0.84) * (1 - ramp(g, 3.77, 3.825)));
       const done = p > 0.76;
       text(goalB, done ? goalB.dataset.b : goalB.dataset.a);
       tag.goal.classList.toggle('done', done);
     },
     review(p, g) {
       const el = S.review.el;
-      set(el, '--in', ramp(g, 3.95, 4.04) * (1 - ramp(g, 4.75, 4.82)));
+      step(el, '--in', ramp(g, 3.88, 3.94) * (1 - ramp(g, 4.75, 4.82)));
       folds.forEach((f, i) => set(f, '--f', ramp(p, 0.12 + i * 0.07, 0.34 + i * 0.07)));
       const n = Math.round(mix(39, 3, ramp(p, 0.14, 0.56)));
       text($('#files'), String(n));
@@ -232,15 +281,15 @@ function start() {
         set(rolls[k], 'width', `${mix(w[i], w[i + 1], at - i).toFixed(1)}px`);
       });
       const a = [ramp(g, 4.88, 5.0), ramp(g, 5.5, 5.58)], b = [ramp(g, 5.71, 5.785), ramp(g, 5.71, 5.785)];
-      nums.forEach((n, i) => { set(n, '--i', a[i]); set(n, '--e', b[i]); n.classList.toggle('off', a[i] < 0.02 || b[i] > 0.98); });
+      nums.forEach((n, i) => { step(n, '--i', a[i]); set(n, '--e', b[i]); n.classList.toggle('off', a[i] < 0.02 || b[i] > 0.98); });
     },
     yours(p, g) {
-      yoursL.forEach((s, i) => set(s, '--v', ramp(g, 5.97 + i * 0.17, 6.1 + i * 0.17)));
-      set(S.yours.el, '--n', ramp(p, 0.58, 0.72));
+      yoursL.forEach((s, i) => step(s, '--v', ramp(g, 5.97 + i * 0.17, 6.1 + i * 0.17)));
+      step(S.yours.el, '--n', ramp(p, 0.58, 0.72));
       set(S.yours.el, '--e', ramp(g, 6.74, 6.815));
     },
     close(p) {
-      set(S.close.el, '--v', ramp(p, 0.6, 0.76));
+      step(S.close.el, '--v', ramp(p, 0.6, 0.72));
       const d = new Date(), h = d.getHours();
       text($('#bye'), h > 5 && h < 18 ? 'Go outside.' : 'Good night.');
       text($('#now'), `It’s ${d.toTimeString().slice(0, 5)}`);
@@ -260,7 +309,7 @@ function start() {
   const FLIGHT = 1.7;
   // four, three, two, one
   const TEN = [0, 1, 2, 3].flatMap((r) => Array.from({ length: 4 - r }, (_, j) => [HUB[0] + (j - (3 - r) / 2) * Math.sqrt(3), HUB[1] + (r - 1) * 1.5]));
-  let opened = 0;
+  let opened = 0, awakeAt = 0;
 
   const lamp = () => [L[0], L[1] - (portrait ? 12.5 : 9.6)];
 
@@ -273,13 +322,18 @@ function start() {
 
     if (g < 1.02) { // hero
       const o = ramp(g, 0.1, 0.86), t = now - born;
-      fade = Math.max(ramp(t, 0.05, 0.9), 0);
+      fade = ramp(now - awakeAt, 0, 0.8);
       const heard = sent.length ? ramp(now - sent[0].at, 0, 2.2) : 0;
       key = (0.1 + 0.42 * heard) * (1 - o) + 0.05; moon = [4, 5, 5 + 7 * heard];
       veil = portrait ? [0, 1, 0.38, 0.62] : [1, 0, mix(0.4, -0.3, o), mix(0.62, 0, o)];
       const a = 1 - ramp(g, 0.5, 0.95);
       warm(hive.cellAt(...HOME), (0.55 + 0.35 * ramp(t, 0.2, 1.4)) * a);
       lit = [0, 0, 0];
+      const wake = (now - awakeAt - 0.15) * 15;
+      if (wake > 0 && wake < 40) disc(HOME[0], HOME[1], wake + 3, (i, d) => {
+        const e = Math.abs(d - wake);
+        if (e < 3) warm(i, (1 - wake / 40) * a * (1 - e / 3) * (0.3 + 0.6 * hive.pos[i * 4 + 2]));
+      });
       for (const s of sent) {
         const age = now - s.at;
         // the comb hears it: a ring that runs out from the cell
@@ -361,7 +415,7 @@ function start() {
       if (p > 0.755 && g < 4.63) hive.whiten.set(hub, 1);
       if (g < 4) TASK.forEach((t, k) => {
         const from = 0.1 + k * 0.022, back = 0.52 + k * 0.026;
-        for (let b = 0; b < 1; b++) {
+        for (let b = 0; b < 3; b++) {
           const lag = b * 0.02;
           hive.fly(HUB, t, (p - from - lag) / 0.17, 0.35 + b * 0.15, { size: 0.62, high: 1.4 });
           hive.fly(t, HUB, (p - back - lag) / 0.14, 0.65 - b * 0.15, { size: 0.62, high: 1.4 });
@@ -400,7 +454,7 @@ function start() {
       }
       spill = 1 - 0.75 * off;
       warm(hive.cellAt(...lamp()), ramp(p, 0.5, 0.7));
-      for (let k = 0; k < 4; k++) {
+      for (let k = 0; k < 12; k++) {
         const f = (now * 0.09 + k * 0.618) % 1.2, n = Math.floor(now * 0.09 + k * 0.618);
         const a = k * 2.4 + n * 1.9, b = a + 0.9 + (k % 3) * 0.3, X = 21 * (wide / 1.45);
         hive.fly([L[0] + Math.cos(a) * X, L[1] + Math.sin(a) * 14], [L[0] + Math.cos(b) * X, L[1] + Math.sin(b) * 14], f, (k * 0.29) % 1, { size: 0.95, high: 3, fade: (1 - off) * ramp(p, 0.15, 0.4) });
@@ -492,7 +546,7 @@ function start() {
     const at = Math.min(Math.floor(want + 0.12), scenes.length - 1);
     if (at !== here) { dots[here]?.removeAttribute('aria-current'); dots[at].setAttribute('aria-current', 'true'); here = at; dotNav.classList.toggle('away', scenes[at].id === 'window'); }
     if (!hive?.ready()) return;
-    if (!front) { front = true; around = BOX.map((b) => { const l = []; disc(b[0], b[1], 5, (i, d) => l.push([d, i])); return l.sort((x, y) => x[0] - y[0]).map((x) => x[1]); }); root.classList.add('awake'); }
+    if (!front) { front = true; awakeAt = now; boom(HOME, 1.7); around = BOX.map((b) => { const l = []; disc(b[0], b[1], 5, (i, d) => l.push([d, i])); return l.sort((x, y) => x[0] - y[0]).map((x) => x[1]); }); root.classList.add('awake'); }
     const cam = camera(g);
     // The camera is still when the page is. It only leans a little to the pointer.
     const lean = ptr.want ? 1 : 0;
@@ -500,13 +554,18 @@ function start() {
     ptr.ly = mix(ptr.ly ?? 0, (ptr.y / vh - 0.5) * lean, 1 - Math.exp(-dt / 0.6));
     cam.yaw += ptr.lx * 0.03;
     cam.pitch += ptr.ly * 0.02;
+    const settle = g < 1 ? 1 - out(clamp((now - awakeAt) / 2)) : 0;
+    cam.d *= 1 + 0.45 * settle;
+    cam.pitch -= 0.3 * settle;
+    hits(g, now);
+    shake(cam, now);
     hive.camera(cam);
     const l = light(g, now);
     ptr.torch = mix(ptr.torch, ptr.want, 1 - Math.exp(-dt / 0.5));
     const w = hive.unproject(ptr.x, ptr.y, 1.2);
     if (w) { const k = 1 - Math.exp(-dt / 0.14); ptr.w[0] = mix(ptr.w[0], w[0], k); ptr.w[1] = mix(ptr.w[1], w[1], k); }
     l.front = l.front.map(([x, y, z, s]) => { const q = hive.lens(portrait ? x * 0.5 : x * (vw / vh / 1.6), y, z); return [q[0], q[1], s, q[2]]; });
-    hive.render({ ...l, dt, time: now - born, ptr: ptr.w, torch: ptr.torch * (1 - l.hush) });
+    hive.render({ ...l, booms: wave, dt, time: now - born, ptr: ptr.w, torch: ptr.torch * (1 - l.hush) });
     labels(g);
     lastLabel();
 

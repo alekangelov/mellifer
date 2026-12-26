@@ -34,6 +34,8 @@ const og = Astro.site ? new URL('/og.jpg', Astro.site).href : '/og.jpg';
         var n = navigator, still = matchMedia('(prefers-reduced-motion: reduce)').matches
           || (n.connection && n.connection.saveData) || n.deviceMemory <= 2 || n.hardwareConcurrency <= 2;
         document.documentElement.className = still ? 'still' : 'live';
+        // The header unfolds once a visit, not on every page.
+        try { if (!still && !sessionStorage.seen) { sessionStorage.seen = 1; document.documentElement.classList.add('first'); } } catch (e) {}
       })();
     </script>
   </head>
@@ -58,5 +60,20 @@ const og = Astro.site ? new URL('/og.jpg', Astro.site).href : '/og.jpg';
       <p>Mellifer is open source under the MIT licence. The app shown is the real one, with sample chats. Mellifer runs the agents you installed yourself; it is not made or endorsed by the companies behind them.</p>
       <nav aria-label="All pages">{PAGES.map(([href, name]) => <a href={href}>{name}</a>)}<a href={REPO}>GitHub</a></nav>
     </footer>
+    <script>
+      // What is further down arrives when you reach it, once.
+      if (document.documentElement.classList.contains('live') && !document.querySelector('[data-scene]')) {
+        const io = new IntersectionObserver((es) => es.forEach((e) => {
+          if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+        }), { rootMargin: '0px 0px -12% 0px' });
+        for (const el of document.querySelectorAll('.steps li, .split, .qa section, .page > section, .next, .key, .docs .prose > :is(h2, pre, table)')) {
+          if (el.getBoundingClientRect().top < innerHeight * 0.88) { if (el.querySelector('.comb')) el.classList.add('rv', 'in'); continue; }
+          el.classList.add('rv');
+          io.observe(el);
+        }
+        // Someone who tabs or searches never meets an empty place.
+        document.addEventListener('focusin', (e) => (e.target as Element).closest?.('.rv')?.classList.add('in'));
+      }
+    </script>
   </body>
 </html>

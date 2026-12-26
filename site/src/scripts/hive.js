@@ -16,6 +16,8 @@ layout(location=3) in vec4 iA;
 layout(location=4) in vec3 iH;
 uniform mat4 uVP;
 uniform float uTime;
+uniform vec4 uBoom[8]; // x, y, how far it has run, how strong
+out float vB;
 out vec3 vW; out vec3 vN; out vec3 vL;
 flat out float vPart; flat out vec3 vH; flat out float vSeed;
 void main(){
@@ -23,7 +25,14 @@ void main(){
   float fill = mix(-1.25, -.3, smoothstep(0., 1., iH.x));
   if (aPart > 1.5) p.z = fill + .02 * sin(uTime * 1.1 + iA.z * 40.);
   p.z += iA.w;
-  vL = vec3(aP.xy, p.z - iA.w - fill);
+  // a landing: a ring runs out and lifts the cells it passes
+  vB = 0.;
+  for (int i = 0; i < 8; i++) {
+    float e = distance(iA.xy, uBoom[i].xy) - uBoom[i].z;
+    vB += uBoom[i].w * exp(-e * e * (e > 0. ? .5 : .12));
+  }
+  p.z += vB * 1.5;
+  vL = vec3(aP.xy, p.z - iA.w - vB * 1.5 - fill);
   vW = p + vec3(iA.xy, 0.);
   vN = aN; vPart = aPart; vH = iH; vSeed = iA.z;
   gl_Position = uVP * vec4(vW, 1.);
@@ -31,7 +40,7 @@ void main(){
 
 const COMB_FS = `#version 300 es
 precision highp float;
-in vec3 vW; in vec3 vN; in vec3 vL;
+in vec3 vW; in vec3 vN; in vec3 vL; in float vB;
 flat in float vPart; flat in vec3 vH; flat in float vSeed;
 uniform vec3 uEye; uniform vec3 uPtr; uniform vec2 uKey; uniform vec3 uMoon; uniform vec4 uVeil; uniform vec2 uRes; uniform float uSpill; uniform float uFade; uniform float uTime; uniform float uFog; uniform float uFront;
 out vec4 o;
@@ -83,6 +92,8 @@ void main(){
     c += s * HONEY * (.035 + .2 * max(1. - n.z, 0.) + .1 * (1. - inner));
   }
   if (vPart < 1.5) c += s * DEEP * .12 * (vPart < .5 ? 1. : .2 + 1.6 * smoothstep(.1, 1.2, vL.z));
+  if (vPart < .5) c += vB * vec3(.5, .56, .64) * (.1 + .5 * dif + spec);
+  else c += vB * DEEP * .9 * (vPart > 1.5 ? .5 : 1.);
   // finished work waits for you: flat and still, a little brighter
   c *= 1. + .25 * smoothstep(.2, .7, vH.z);
   // the moon and the torch reach only so far; the rest is night
@@ -440,6 +451,7 @@ export class Hive {
     gl.uniform1f(u.uTime, time % 1000);
     gl.uniform1f(u.uFog, this.d + (s.fog ?? 2));
     gl.uniform1f(u.uFront, 0);
+    gl.uniform4fv(u['uBoom[0]'], s.booms);
     gl.uniform1f(u.uSpill, s.spill ?? 1);
     gl.uniform4fv(u.uVeil, s.veil ?? [0, 0, -2, -1]);
     gl.uniform2f(u.uRes, this.canvas.width, this.canvas.height);
