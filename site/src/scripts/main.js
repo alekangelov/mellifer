@@ -134,7 +134,7 @@ function start() {
   }
   /** Each once, as the page passes it on the way down. */
   const HITS = [
-    [1.3, GPU, 1.1],
+    [1.32, GPU, 1.1],
     [2.972, HUB, 1.2],
     ...TASK.map((t, k) => [3.2 + k * 0.0176, t, 0.4]),
     [3.608, HUB, 1.5],
@@ -228,7 +228,7 @@ function start() {
       set(el, '--open', o);
       set(el, '--lit', clamp(ramp(o, 0.1, 0.75)));
       set(el, '--back', p > 0.5 ? 1 : 0);
-      set(el, '--body', Math.max(1 - ramp(p, 0.32, 0.43), ramp(p, 0.66, 0.77)));
+      set(el, '--body', Math.max(1 - ramp(p, 0.32, 0.38), ramp(p, 0.66, 0.77)));
       set(el, '--in', ramp(g, 0.6, 0.94));
       set(el, '--show', ramp(p, 0.8, 0.94));
       const v = [hump(g, 0.86, 0.96, 1.22, 1.29), hump(p, 0.44, 0.49, 0.61, 0.66), hump(g, 1.67, 1.73, 1.79, 1.84)];
@@ -237,7 +237,7 @@ function start() {
       const m = Math.round(23 * 60 + 41 + 462 * lin(p, 0.44, 0.59)) % 1440;
       text(clockEl[0], String(Math.floor(m / 60)).padStart(2, '0'));
       text(clockEl[1], String(m % 60).padStart(2, '0'));
-      step(el, '--c', hump(p, 0.35, 0.4, 0.64, 0.7));
+      step(el, '--c', hump(p, 0.37, 0.42, 0.64, 0.68));
       const state = p > 0.66 ? 'waiting for you' : 'working';
       if (remoteI.textContent !== state) { remoteI.textContent = state; tag.remote.wide = 0; }
     },
@@ -324,9 +324,12 @@ function start() {
       const o = ramp(g, 0.1, 0.86), t = now - born;
       fade = ramp(now - awakeAt, 0, 0.8);
       const heard = sent.length ? ramp(now - sent[0].at, 0, 2.2) : 0;
-      key = (0.1 + 0.42 * heard) * (1 - o) + 0.05; moon = [4, 5, 5 + 7 * heard];
+      key = (0.15 + 0.42 * heard) * (1 - ramp(g, 0.1, 0.62)); moon = [4, 5, 5 + 7 * heard];
       veil = portrait ? [0, 1, 0.38, 0.62] : [1, 0, mix(0.4, -0.3, o), mix(0.62, 0, o)];
-      const a = 1 - ramp(g, 0.5, 0.95);
+      // The laptop comes up on plain black: the comb is gone before it.
+      const bare = ramp(g, 0.35, 0.65);
+      hush = bare; spill = 1 - 0.8 * bare;
+      const a = 1 - ramp(g, 0.3, 0.62);
       warm(hive.cellAt(...HOME), (0.55 + 0.35 * ramp(t, 0.2, 1.4)) * a);
       lit = [0, 0, 0];
       const wake = (now - awakeAt - 0.15) * 15;
@@ -365,13 +368,12 @@ function start() {
     if (g > 0.86 && g < 3) { // the lid, and the light it leaves on
       const p = S.lid.p, m = ramp(g, 0.86, 1.02), c = hive.cellAt(...GPU);
       const dark = hump(p, 0.16, 0.36, 0.65, 0.76), far = ramp(g, 1.84, 2.02);
-      if (g >= 1.02) { fade = 1; key = 0.2 * (1 - dark) * (1 - far); moon = [GPU[0] - 2, GPU[1], 9]; }
+      if (g >= 1.02) { fade = 1; key = 0; }
       // Out with its scene: nothing stays on in a corner.
       warm(c, m * (1 - ramp(g, 1.8, 1.88)));
       // It finished and waits for you.
       if (g > 1.54 && g < 1.88) hive.whiten.set(c, 1);
-      hush = Math.max(dark, far);
-      spill = 1 - 0.8 * Math.max(dark, far);
+      if (g >= 1.02) { hush = 1; spill = 0.2; }
       glow = 0.3 + 0.2 * dark; glowSize = 4.6 + 3.4 * dark;
       if (dark > 0.02) {
         for (let k = 0; k < 1; k++) {
