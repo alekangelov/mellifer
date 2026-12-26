@@ -2492,6 +2492,10 @@ mod tests {
         assert!(cmd.get_argv()[0].to_string_lossy().contains(':'));
         // Not the user's profile: it can print anything.
         cmd.arg("-NoProfile");
+        // A short prompt: for a moment after a resize PowerShell still draws
+        // where its line was before, which shows if a line above wraps now
+        // (docs/LESSONS.md). With the folder in it, its length decides that.
+        cmd.args(["-NoExit", "-Command", "function prompt { 'ready> ' }"]);
         cmd.cwd(&dir);
         let p = TermPane::spawn(
             cmd,
@@ -2513,7 +2517,7 @@ mod tests {
             }
             enter();
         };
-        wait_for(&p, "no prompt", has("mellifer-term-"));
+        wait_for(&p, "no prompt", has("ready>"));
         assert!(p.pid().is_some());
 
         type_in("'a'+'b'+(6*7)");
@@ -2523,8 +2527,6 @@ mod tests {
         enter();
         wait_for(&p, "paste", is("pasted"));
 
-        // At a finished prompt: Windows' console leaves old text behind when it
-        // is resized in the middle of drawing one.
         let ready = |p: &TermPane| {
             let l = p.lines();
             l.iter()

@@ -53,9 +53,9 @@ if [ -r /etc/os-release ]; then p system "$(. /etc/os-release; printf %s "$PRETT
 elif command -v sw_vers >/dev/null 2>&1; then p system "macOS $(sw_vers -productVersion)"; fi
 p cores "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
 if [ -r /proc/loadavg ]; then p load "$(cut -d' ' -f1 /proc/loadavg)"
-else p load "$(sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')"; fi
+else p load "$(PATH="$PATH:/usr/sbin:/sbin"; sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')"; fi
 if [ -r /proc/meminfo ]; then p memory "$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { print t, a }' /proc/meminfo)"
-else p memory "$(sysctl -n hw.memsize 2>/dev/null | awk '{ printf "%d", $1 / 1024 }')"; fi
+else p memory "$(PATH="$PATH:/usr/sbin:/sbin"; sysctl -n hw.memsize 2>/dev/null | awk '{ printf "%d", $1 / 1024 }')"; fi
 p disk "$(df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 { print $2, $4 }')"
 p logind "$(loginctl show-session -p KillUserProcesses 2>/dev/null)"
 [ -e "/var/lib/systemd/linger/$(id -un)" ] && p linger yes"#;
