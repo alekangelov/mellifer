@@ -196,7 +196,10 @@ impl Held {
         let got = self.got.to_le_bytes();
         use rustix::net::{SendFlags, send};
         // Without waiting: a connection can be dead and not know it yet.
-        let how = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
+        let how = SendFlags::DONTWAIT;
+        // A Mac doesn't have this. A Rust program ignores SIGPIPE anyway.
+        #[cfg(not(target_vendor = "apple"))]
+        let how = how | SendFlags::NOSIGNAL;
         self.listeners.retain(|s| match send(s, &got, how) {
             Ok(n) => n == got.len(),
             // Full: it has plenty of news to wake up to.

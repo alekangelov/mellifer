@@ -447,12 +447,13 @@ mod there {
     /// (`any`: whatever it is). All of `new` is here by now, so a lost
     /// connection can't leave half of it.
     fn save(folder: &Folder, path: &str, expect: &str, new: &[u8]) -> Result<String> {
-        let saved = try_save(folder, path, expect, new).and_then(|done| -> Result<bool, Trouble> {
+        let saved = try_save(folder, path, expect, new).map(|done| {
             // The one whose connection was cut may have finished just now.
             let there = || -> Result<Vec<u8>, Trouble> {
-                Ok(all_of(&folder.find(path)?.open(OFlags::RDONLY)?, MAX_SAVE)?)
+                let f = folder.find(path)?.open(OFlags::RDONLY)?;
+                all_of(&f, MAX_SAVE)
             };
-            Ok(done || there().is_ok_and(|b| b == new))
+            done || there().is_ok_and(|b| b == new)
         });
         match saved {
             Ok(true) => Ok(format!("ok {}", version(new))),

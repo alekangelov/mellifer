@@ -2523,6 +2523,15 @@ mod tests {
         enter();
         wait_for(&p, "paste", is("pasted"));
 
+        // At a finished prompt: Windows' console leaves old text behind when it
+        // is resized in the middle of drawing one.
+        let ready = |p: &TermPane| {
+            let l = p.lines();
+            l.iter()
+                .rfind(|l| !l.is_empty())
+                .is_some_and(|l| l.ends_with('>'))
+        };
+        wait_for(&p, "prompt", ready);
         p.shared.resize(GridSize { cols: 70, rows: 20 });
         type_in("'w='+[Console]::WindowWidth");
         wait_for(&p, "resize", is("w=70"));
@@ -2531,12 +2540,7 @@ mod tests {
         wait_for(&p, "sleep", is("started"));
         p.write(&key_bytes(&ks("c", None, true), false).unwrap());
         // The console drops keys typed while it handles the Ctrl-C.
-        wait_for(&p, "Ctrl-C", |p| {
-            let l = p.lines();
-            l.iter()
-                .rfind(|l| !l.is_empty())
-                .is_some_and(|l| l.ends_with('>'))
-        });
+        wait_for(&p, "Ctrl-C", ready);
         type_in("'af'+'ter'");
         wait_for(&p, "after Ctrl-C", is("after"));
         assert!(!p.exited());

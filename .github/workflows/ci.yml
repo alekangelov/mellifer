@@ -17,7 +17,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
   # The helper for boxes builds, and what keeps work alive on them runs on Linux.
   box:
     runs-on: ubuntu-latest
