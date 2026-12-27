@@ -1049,6 +1049,7 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   file with CRLF is stored with LF unless the index knows it already, so the state of a folder is noted
   with what just came in mind. `GIT_CONFIG_GLOBAL` only works since git 2.32: with an older one, a test
   that sets it tests nothing. GitHub's Windows runner has the default (2026-12-27).
-- A port that was switched off can still accept a connection on a Mac: seen once on GitHub, 2026-12-27.
-  Probably a program started in the moment the port was opened inherited it (macOS can't open a socket
-  that is closed in children in one step); not proven. What counts is that nothing answers.
+- On a Mac, a port that was just closed can still be taken or accept a connection for a moment, which the
+  system then resets. `lsof` right after found nobody listening (GitHub, 2026-12-27), so no agent keeps
+  it. Probably a program between fork and exec, which has every open file; the child itself was never
+  seen. So: try a port again for a moment before calling it taken.

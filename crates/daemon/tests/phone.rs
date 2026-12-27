@@ -222,23 +222,30 @@ impl Browser {
         all
     }
 
-    /// Nobody answers or hangs up. On a Mac a program that was started while the port was
-    /// opened can hold it, and the system still accepts for it.
+    /// Nobody answers from the start, and within a second nobody is there and
+    /// it stays so. On a Mac a program that is being started has the port for
+    /// a moment longer: the system accepts for it, and then resets.
     async fn is_gone(&self) -> bool {
-        let Ok(mut tcp) = self.connect().await else {
-            return true;
-        };
-        let ask = self.get_text("/", &self.host, "");
-        let mut said = Vec::new();
-        let _ = tcp.write_all(ask.as_bytes()).await;
-        let end = tcp.read_to_end(&mut said);
-        let end = tokio::time::timeout(Duration::from_secs(2), end).await;
-        let gone = end.is_err() && said.is_empty();
-        if !gone {
-            println!("{end:?} {}", String::from_utf8_lossy(&said));
-            println!("{}", self.held().await);
+        let until = Instant::now() + Duration::from_secs(1);
+        let mut refused = 0;
+        while refused < 3 {
+            if let Ok(mut tcp) = self.connect().await {
+                refused = 0;
+                let ask = self.get_text("/", &self.host, "");
+                let mut said = Vec::new();
+                let _ = tcp.write_all(ask.as_bytes()).await;
+                let end = tcp.read_to_end(&mut said);
+                let _ = tokio::time::timeout(Duration::from_secs(2), end).await;
+                if !said.is_empty() || Instant::now() > until {
+                    println!("{}\n{}", String::from_utf8_lossy(&said), self.held().await);
+                    return false;
+                }
+            } else {
+                refused += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        gone
+        true
     }
 
     /// A form of ours, with its hidden fields.
@@ -390,10 +397,8 @@ async fn it_comes_back_with_the_service() {
     // Something else took its port. It must not move: phones go on asking
     // there, and would be sent on by nobody.
     phone::hang_up(&e.d).await;
-    let other = match TcpListener::bind(&b.host).await {
-        Ok(l) => l,
-        Err(e) => panic!("{e}: {}", b.held().await),
-    };
+    assert!(b.is_gone().await);
+    let other = TcpListener::bind(&b.host).await.unwrap();
     phone::look(&e.d).await.unwrap();
     let v = phone::view(&e.d).unwrap();
     assert_eq!((v.on, v.url), (Some(Way::Here), None));
