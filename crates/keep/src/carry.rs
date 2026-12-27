@@ -1140,8 +1140,12 @@ fn place(
         // What wasn't committed there isn't here, and what was staged is.
         g.run(&["read-tree", &tree])?;
         let _ = g.run(&["update-index", "-q", "--refresh"]);
-        let landed = snapshot(g, m).map_or(p.snapshot.clone(), |s| s.commit);
-        m.landed_as(&p.snapshot, landed);
+        // First what came: a new file with CRLF is only taken as it is with
+        // that in mind, if git changes line ends here (`core.autocrlf`).
+        m.landed_as(&p.snapshot, p.snapshot.clone());
+        if let Ok(s) = snapshot(g, m) {
+            m.landed = Some(s.commit);
+        }
         return m.save(g).map(|()| (None, None));
     }
     // Another project's new folder can have got the same name just now. One
@@ -1221,13 +1225,16 @@ fn place(
         let _ = g.run(&["update-index", "-q", "--refresh"]);
         // What somebody saves from now on is theirs, and the next move into
         // this folder must see that.
+        let was = (m.synced.clone(), m.landed.clone(), m.out.clone());
+        m.landed_as(&p.snapshot, p.snapshot.clone());
         let landed = snapshot(g, m).ok().filter(|s| {
             let ours = names_of(g.changes(&here.commit, &p.snapshot).unwrap_or_default());
             let new = g.changes(&here.commit, &s.commit);
             mv.untouched() && new.is_ok_and(|n| n.iter().all(|c| ours.contains(&c.name)))
         });
-        let was = (m.synced.take(), m.landed.take(), m.out.take());
-        m.landed_as(&p.snapshot, landed.map_or(p.snapshot.clone(), |s| s.commit));
+        if let Some(s) = landed {
+            m.landed = Some(s.commit);
+        }
         m.save(g)
             .inspect_err(|_| (m.synced, m.landed, m.out) = was)?;
         put::step("saved")
@@ -1810,7 +1817,8 @@ mod tests {
         std::fs::create_dir_all(a.join("app")).unwrap();
         write(a.join("app/x"), "x").unwrap();
         let l = send(&a.join("app"), &b, "pc");
-        assert_eq!(l.dir, b.join("app"));
+        let real = |p: &Path| mellifer_sys::canonicalize(p).unwrap();
+        assert_eq!(real(&l.dir), real(&b.join("app")));
         assert!(b.join("app/x").exists() && b.join("a.txt").exists());
         std::fs::create_dir_all(&c).unwrap();
         write(c.join("letter"), "x").unwrap();

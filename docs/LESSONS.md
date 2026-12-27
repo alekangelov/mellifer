@@ -1044,3 +1044,11 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   resize and a line above wraps differently now. Seen in the raw ConPTY output (PowerShell 7.6,
   Windows 26300 and GitHub's Windows 2025), so it isn't our drawing. A test that types right after
   a resize needs a short prompt; otherwise the length of the temp folder decides if it passes.
+
+- **`core.autocrlf=true` is the default of Git for Windows**, and a PC where it is off hides bugs. A new
+  file with CRLF is stored with LF unless the index knows it already, so the state of a folder is noted
+  with what just came in mind. `GIT_CONFIG_GLOBAL` only works since git 2.32: with an older one, a test
+  that sets it tests nothing. GitHub's Windows runner has the default (2026-12-27).
+- A port that was switched off can still accept a connection on a Mac: seen once on GitHub, 2026-12-27.
+  Probably a program started in the moment the port was opened inherited it (macOS can't open a socket
+  that is closed in children in one step); not proven. What counts is that nothing answers.

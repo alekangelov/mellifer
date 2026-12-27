@@ -208,8 +208,18 @@ impl Browser {
         )
     }
 
+    /// Nobody answers or hangs up. On a Mac a program that was started while the port was
+    /// opened can hold it, and the system still accepts for it.
     async fn is_gone(&self) -> bool {
-        self.connect().await.is_err()
+        let Ok(mut tcp) = self.connect().await else {
+            return true;
+        };
+        let ask = self.get_text("/", &self.host, "");
+        let mut said = Vec::new();
+        let _ = tcp.write_all(ask.as_bytes()).await;
+        let end = tcp.read_to_end(&mut said);
+        let end = tokio::time::timeout(Duration::from_secs(2), end).await;
+        end.is_err() && said.is_empty()
     }
 
     /// A form of ours, with its hidden fields.

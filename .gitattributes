@@ -1,0 +1,5 @@
+# Tests and the demo read these as they are, on Windows too.
+*.diff -text
+*.jsonl -text
+**/fixtures/** -text
+*.sh text eol=lf
