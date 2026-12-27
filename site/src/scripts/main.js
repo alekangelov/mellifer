@@ -86,34 +86,55 @@ function start() {
   // g, then where the camera looks, from how far, and how it is tilted.
   // sx and sy move the picture on the screen; the last two are for phones.
   const L = LINE[2];
+  // Between scenes the camera only goes in or out. It changes places in the dark
+  // (CUTS), so the comb never slides past.
+  const at = ([x, y], o, tall) => [{ x, y, yaw: 0, ...o }, tall];
+  const hero = (d, pitch, tall) => at([1.8, 3.6], { d, pitch, yaw: -0.2, sx: 0.36, sy: -0.02 }, { d: tall, sx: -0.1, sy: 0.42 });
+  const side = (d, tall) => at(GPU, { d, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: tall, sx: 0.3, sy: 0.6 });
+  const mid = (d, tall) => at(GPU, { d, pitch: 0.42, yaw: 0.12, sx: 0, sy: 0.14 }, { d: tall, sy: 0.2 });
+  const plan = (d, tall, pitch, up, sy, tallSy) => at([HUB[0], HUB[1] + up], { d, pitch, sx: 0.3, sy }, { d: tall, sx: 0, sy: tallSy });
+  const ten = (d, tall) => at(HUB, { d, pitch: 0.34, yaw: 0.1, sx: 0.66, sy: 0.32 }, { d: tall, sx: 0.36, sy: -0.66 });
+  const land = (d, tall, pitch, up) => at([LAND[0], LAND[1] + up], { d, pitch, sx: 0.12, sy: -0.27 }, { d: tall, sx: 0, sy: -0.3 });
+  const all = (d, tall, pitch) => at(L, { d, pitch, sx: 0, sy: 0 }, { d: tall });
+  const CUTS = [0.66, 1.6, 1.92, 2.8, 3.92, 4.8, 5.76];
   const CAMS = [
-    [0, { x: 1.8, y: 3.6, d: 22, pitch: 0.72, yaw: -0.2, sx: 0.36, sy: -0.02 }, { d: 34, sx: -0.1, sy: 0.42 }],
-    [0.8, { x: 4, y: 5, d: 15, pitch: 0.6, yaw: -0.06, sx: 0.5, sy: 0.24 }, { d: 22, sx: 0.1, sy: 0.5 }],
-    [1, { x: GPU[0], y: GPU[1], d: 16, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: 24, sx: 0.3, sy: 0.6 }],
-    [1.1, { x: GPU[0], y: GPU[1], d: 16, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: 23, sx: 0.3, sy: 0.6 }],
-    [1.34, { x: GPU[0], y: GPU[1], d: 18, pitch: 0.42, yaw: 0.12, sx: 0, sy: 0.14 }, { d: 39, sy: 0.2 }],
-    [1.54, { x: GPU[0], y: GPU[1], d: 18, pitch: 0.42, yaw: 0.12, sx: 0, sy: 0.14 }, { d: 39, sy: 0.2 }],
-    [1.7, { x: GPU[0], y: GPU[1], d: 16, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: 24, sx: 0.3, sy: 0.6 }],
-    [1.82, { x: GPU[0], y: GPU[1], d: 16, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: 24, sx: 0.3, sy: 0.6 }],
-    // a small light at the edge, while the page is about something else
-    [2.06, { x: GPU[0], y: GPU[1], d: 62, pitch: 0.3, yaw: 0.1, sx: 0.88, sy: 0.66 }, { sx: 0.76, sy: 0.74, d: 74 }],
-    [2.76, { x: GPU[0], y: GPU[1], d: 62, pitch: 0.3, yaw: 0, sx: 0.88, sy: 0.66 }, { sx: 0.76, sy: 0.74, d: 74 }],
+    [0, ...hero(22, 0.72, 34)],
+    [0.66, ...hero(9, 0.4, 27)],
+    [0.6601, ...side(34, 48)],
+    [1, ...side(16, 24)],
+    [1.2, ...side(16, 23)],
+    // the lid shuts: into the light, and out again with the clock
+    [1.3, ...mid(8, 18)],
+    [1.37, ...mid(18, 39)],
+    [1.53, ...mid(18, 39)],
+    [1.6, ...mid(34, 60)],
+    [1.6001, ...side(26, 36)],
+    [1.7, ...side(16, 24)],
+    [1.82, ...side(16, 24)],
+    [1.9, ...side(8, 12)],
+    [2.8, ...side(8, 12)],
     // the plan: straight from above, so the split reads as a drawing
-    [3, { x: HUB[0], y: HUB[1] + 0.9, d: 23, pitch: 0.12, yaw: 0, sx: 0.28, sy: 0.04 }, { d: 36, sx: 0, sy: 0.2 }],
-    [3.24, { x: HUB[0], y: HUB[1] + 0.9, d: 27.5, pitch: 0.02, yaw: 0, sx: 0.26, sy: -0.03 }, { d: 42, sx: 0, sy: 0.12 }],
-    [3.56, { x: HUB[0], y: HUB[1] + 0.9, d: 26.5, pitch: 0.02, yaw: 0, sx: 0.26, sy: -0.03 }, { d: 41, sx: 0, sy: 0.12 }],
-    [3.76, { x: HUB[0], y: HUB[1], d: 17, pitch: 0.3, yaw: 0, sx: 0.36, sy: 0.2 }, { d: 21, sx: 0, sy: 0.24 }],
-    [3.835, { x: HUB[0], y: HUB[1], d: 17, pitch: 0.3, yaw: 0, sx: 0.36, sy: 0.2 }, { d: 21, sx: 0, sy: 0.24 }],
-    [3.97, { x: HUB[0], y: HUB[1], d: 62, pitch: 0.3, yaw: -0.1, sx: -0.88, sy: -0.76 }, { d: 74, sx: 0.76, sy: 0.74 }],
-    [4.8, { x: HUB[0], y: HUB[1], d: 62, pitch: 0.3, yaw: 0, sx: -0.88, sy: -0.76 }, { d: 74, sx: 0.76, sy: 0.74 }],
-    [5, { x: HUB[0], y: HUB[1], d: 43, pitch: 0.34, yaw: 0.1, sx: 0.66, sy: 0.32 }, { d: 50, sx: 0.36, sy: -0.66 }],
-    [5.75, { x: HUB[0], y: HUB[1], d: 46, pitch: 0.34, yaw: 0.1, sx: 0.67, sy: 0.32 }, { d: 48, sx: 0.36, sy: -0.66 }],
-    [6, { x: LAND[0], y: LAND[1], d: 15, pitch: 1.14, yaw: 0.1, sx: 0.14, sy: -0.32 }, { d: 22, sx: 0, sy: -0.3 }],
-    [6.8, { x: LAND[0], y: LAND[1] + 2, d: 14, pitch: 1.04, yaw: 0, sx: 0.36, sy: -0.22 }, { d: 22, sx: 0, sy: -0.3 }],
-    [7.06, { x: L[0], y: L[1], d: 17, pitch: 0.7, yaw: -0.1, sx: 0, sy: 0 }, { d: 24 }],
-    [7.66, { x: L[0], y: L[1], d: 50, pitch: 0.36, yaw: 0.1, sx: 0, sy: 0 }, { d: 64 }],
-    [8, { x: L[0], y: L[1], d: 54, pitch: 0.34, yaw: 0.12, sx: 0, sy: 0 }, { d: 68 }],
+    [2.8001, ...plan(64, 80, 0.5, 0.9, 0.04, 0.2)],
+    [3, ...plan(23, 36, 0.12, 0.9, 0.04, 0.2)],
+    [3.24, ...plan(27.5, 42, 0.02, 0.9, -0.03, 0.12)],
+    [3.56, ...plan(26.5, 41, 0.02, 0.9, -0.03, 0.12)],
+    [3.76, ...plan(17, 21, 0.3, 0, 0.2, 0.24)],
+    [3.8, ...plan(17, 21, 0.3, 0, 0.2, 0.24)],
+    [3.9, ...plan(6, 8, 0.1, 0, 0.2, 0.24)],
+    [4.8, ...plan(6, 8, 0.1, 0, 0.2, 0.24)],
+    [4.8001, ...ten(100, 110)],
+    [5, ...ten(43, 50)],
+    [5.66, ...ten(45, 48)],
+    [5.76, ...ten(80, 90)],
+    [5.7601, ...land(46, 60, 0.55, 0)],
+    [6, ...land(15, 22, 1.12, 0)],
+    [6.8, ...land(14, 22, 1.04, 2)],
+    [7.06, ...all(17, 24, 0.7)],
+    [7.66, ...all(50, 64, 0.36)],
+    [8, ...all(54, 68, 0.34)],
   ];
+  /** 0 where the camera changes places, 1 away from it. */
+  const curtain = (g) => CUTS.reduce((v, c) => Math.min(v, ramp(Math.abs(g - c), 0.025, 0.11)), 1);
   function camera(g) {
     let i = 0;
     while (i < CAMS.length - 2 && g >= CAMS[i + 1][0]) i++;
@@ -148,6 +169,8 @@ function start() {
   ].map(([at, to, pow]) => ({ at, to, pow, last: -9 }));
   let gone = null;
   function hits(g, now) {
+    // Changing places in the dark: no light and no ring comes along.
+    if (gone !== null && CUTS.some((c) => (gone < c) !== (g < c))) { hive.heat.fill(0); hive.white.fill(0); booms.length = 0; }
     if (gone !== null && g > gone && g - gone < 0.3) for (const h of HITS) {
       if (gone < h.at && g >= h.at && now - h.last > 0.8) { h.last = now; boom(h.to, h.pow); }
     }
@@ -329,7 +352,7 @@ function start() {
       // The laptop comes up on plain black: the comb is gone before it.
       const bare = ramp(g, 0.35, 0.65);
       hush = bare; spill = 1 - 0.8 * bare;
-      const a = 1 - ramp(g, 0.3, 0.62);
+      const a = 1 - ramp(g, 0.28, 0.5);
       warm(hive.cellAt(...HOME), (0.55 + 0.35 * ramp(t, 0.2, 1.4)) * a);
       lit = [0, 0, 0];
       const wake = (now - awakeAt - 0.15) * 15;
@@ -365,8 +388,8 @@ function start() {
         }
       });
     }
-    if (g > 0.86 && g < 3) { // the lid, and the light it leaves on
-      const p = S.lid.p, m = ramp(g, 0.86, 1.02), c = hive.cellAt(...GPU);
+    if (g > 0.66 && g < 2.8) { // the lid, and the light it leaves on
+      const p = S.lid.p, m = ramp(g, 0.68, 0.84), c = hive.cellAt(...GPU);
       const dark = hump(p, 0.16, 0.36, 0.65, 0.76), far = ramp(g, 1.84, 2.02);
       if (g >= 1.02) { fade = 1; key = 0; }
       // Out with its scene: nothing stays on in a corner.
@@ -386,7 +409,7 @@ function start() {
     if (g > 2.7 && g < 6.1) { // the swarm, and its light through what follows
       const p = S.swarm.p, hub = hive.cellAt(...HUB), rest = ramp(g, 3.84, 4);
       const come = ramp(g, 2.92, 2.99);
-      hive.fly(GPU, HUB, lin(g, 2.76, 2.97), 0.42, { size: 1.1, high: 5 });
+      hive.fly([HUB[0] + 5, HUB[1] + 13], HUB, lin(g, 2.8, 2.97), 0.42, { size: 1.1, high: 5 });
       if (g < 4.02) {
         fade = 1; spill = mix(0.2, 1, come) * (1 - 0.8 * rest); glow = 0.3;
         key = 0.36 * ramp(g, 2.82, 3.0) * (1 - ramp(p, 0.72, 0.9)); moon = [HUB[0], HUB[1] + 1, 11]; hush = clamp(1 - ramp(g, 2.84, 2.96) + rest);
@@ -431,7 +454,7 @@ function start() {
     }
     if (g > 5.74 && g < 7.1) { // yours: moonlight, and three cells
       const go = ramp(g, 6.84, 7.08);
-      hive.fly(HUB, LINE[0], lin(g, 5.755, 5.985), 0.6, { size: 1, high: 2 });
+      hive.fly([LINE[0][0] + 2, LINE[0][1] + 16], LINE[0], lin(g, 5.77, 5.985), 0.6, { size: 1, high: 2 });
       fade = 1; key = mix(1.2 * ramp(g, 5.77, 6.0), 0.05, go); moon = [LAND[0], LAND[1] + 6, 17]; spill = mix(0.2, 1, ramp(g, 5.9, 6)); hush = 1 - ramp(g, 5.84, 5.96);
       veil = go < 0.5 ? (portrait ? [0, -1, -0.78, -0.42] : [1, -1, -0.3, 0.3]) : null;
       LINE.forEach((l, k) => {
@@ -462,6 +485,7 @@ function start() {
         hive.fly([L[0] + Math.cos(a) * X, L[1] + Math.sin(a) * 14], [L[0] + Math.cos(b) * X, L[1] + Math.sin(b) * 14], f, (k * 0.29) % 1, { size: 0.95, high: 3, fade: (1 - off) * ramp(p, 0.15, 0.4) });
       }
     }
+    fade *= curtain(g);
     return { fade, key, moon: moon ?? [0, 0, 1e3], glow, glowSize, ease, front, spill, hush, veil };
   }
 
