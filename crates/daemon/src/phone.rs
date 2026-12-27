@@ -337,7 +337,17 @@ async fn start(d: &Daemon, gate: &mut Option<Running>, a: &Address, search: bool
     let others = (search || before.is_none()).then_some(PORT..=PORT + PORT_SEARCH);
     let mut last = io::Error::from(io::ErrorKind::AddrInUse);
     for port in before.into_iter().chain(others.into_iter().flatten()) {
-        let l = match TcpListener::bind((ip, port)).await {
+        let mut l = TcpListener::bind((ip, port)).await;
+        // A program that is being started can have our last listener for a
+        // moment.
+        for _ in 0..5 {
+            if before != Some(port) || !matches!(&l, Err(e) if in_use(e)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            l = TcpListener::bind((ip, port)).await;
+        }
+        let l = match l {
             Ok(l) => l,
             Err(e) => {
                 last = e;
@@ -680,6 +690,10 @@ impl Drop for Slot {
             }
         }
     }
+}
+
+fn in_use(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::AddrInUse
 }
 
 /// Serve until told to stop. Every connection has ended when this does.

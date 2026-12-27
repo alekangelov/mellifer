@@ -208,6 +208,20 @@ impl Browser {
         )
     }
 
+    /// Who has the port, and for how long: for the message of a test that fails.
+    async fn held(&self) -> String {
+        let port = self.host.rsplit(':').next().unwrap();
+        let mut all = format!("this is {}\n", std::process::id());
+        for wait in [0, 100, 1000] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let mut c = std::process::Command::new("lsof");
+            let out = c.args(["-nP", &format!("-iTCP:{port}")]).output();
+            let out = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            all += &format!("after {wait} ms: {}\n", out.unwrap_or_default());
+        }
+        all
+    }
+
     /// Nobody answers or hangs up. On a Mac a program that was started while the port was
     /// opened can hold it, and the system still accepts for it.
     async fn is_gone(&self) -> bool {
@@ -219,7 +233,12 @@ impl Browser {
         let _ = tcp.write_all(ask.as_bytes()).await;
         let end = tcp.read_to_end(&mut said);
         let end = tokio::time::timeout(Duration::from_secs(2), end).await;
-        end.is_err() && said.is_empty()
+        let gone = end.is_err() && said.is_empty();
+        if !gone {
+            println!("{end:?} {}", String::from_utf8_lossy(&said));
+            println!("{}", self.held().await);
+        }
+        gone
     }
 
     /// A form of ours, with its hidden fields.
@@ -371,7 +390,10 @@ async fn it_comes_back_with_the_service() {
     // Something else took its port. It must not move: phones go on asking
     // there, and would be sent on by nobody.
     phone::hang_up(&e.d).await;
-    let other = TcpListener::bind(&b.host).await.unwrap();
+    let other = match TcpListener::bind(&b.host).await {
+        Ok(l) => l,
+        Err(e) => panic!("{e}: {}", b.held().await),
+    };
     phone::look(&e.d).await.unwrap();
     let v = phone::view(&e.d).unwrap();
     assert_eq!((v.on, v.url), (Some(Way::Here), None));
