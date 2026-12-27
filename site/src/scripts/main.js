@@ -77,7 +77,6 @@ function start() {
   let hive = null;
   const HOME = [0, 0];
   const BOX = [[0.8, 8.4], [6.9, 6.1], [8.6, -0.8]];
-  const GPU = BOX[1];
   const HUB = [-22.5, -9];
   const TASK = [[-5.6, 1.5], [-2.9, 5.8], [2.7, 5.9], [5.6, 1.6], [3.4, -3.6]].map(([x, y]) => [HUB[0] + x, HUB[1] + y]);
   const LAND = [20, -10];
@@ -90,29 +89,16 @@ function start() {
   // (CUTS), so the comb never slides past.
   const at = ([x, y], o, tall) => [{ x, y, yaw: 0, ...o }, tall];
   const hero = (d, pitch, tall) => at([1.8, 3.6], { d, pitch, yaw: -0.2, sx: 0.36, sy: -0.02 }, { d: tall, sx: -0.1, sy: 0.42 });
-  const side = (d, tall) => at(GPU, { d, pitch: 0.5, yaw: 0.12, sx: 0.62, sy: 0.26 }, { d: tall, sx: 0.3, sy: 0.6 });
-  const mid = (d, tall) => at(GPU, { d, pitch: 0.42, yaw: 0.12, sx: 0, sy: 0.14 }, { d: tall, sy: 0.2 });
   const plan = (d, tall, pitch, up, sy, tallSy) => at([HUB[0], HUB[1] + up], { d, pitch, sx: 0.3, sy }, { d: tall, sx: 0, sy: tallSy });
   const ten = (d, tall) => at(HUB, { d, pitch: 0.34, yaw: 0.1, sx: 0.66, sy: 0.32 }, { d: tall, sx: 0.36, sy: -0.66 });
   const land = (d, tall, pitch, up) => at([LAND[0], LAND[1] + up], { d, pitch, sx: 0.12, sy: -0.27 }, { d: tall, sx: 0, sy: -0.3 });
   const all = (d, tall, pitch) => at(L, { d, pitch, sx: 0, sy: 0 }, { d: tall });
-  const CUTS = [0.66, 1.6, 1.92, 2.8, 3.92, 4.8, 5.76];
+  const CUTS = [0.66, 2.8, 3.92, 4.8, 5.76];
   const CAMS = [
     [0, ...hero(22, 0.72, 34)],
     [0.66, ...hero(9, 0.4, 27)],
-    [0.6601, ...side(34, 48)],
-    [1, ...side(16, 24)],
-    [1.2, ...side(16, 23)],
-    // the lid shuts: into the light, and out again with the clock
-    [1.3, ...mid(8, 18)],
-    [1.37, ...mid(18, 39)],
-    [1.53, ...mid(18, 39)],
-    [1.6, ...mid(34, 60)],
-    [1.6001, ...side(26, 36)],
-    [1.7, ...side(16, 24)],
-    [1.82, ...side(16, 24)],
-    [1.9, ...side(8, 12)],
-    [2.8, ...side(8, 12)],
+    // Nothing is drawn behind the lid and the window.
+    [2.8, ...hero(9, 0.4, 27)],
     // the plan: straight from above, so the split reads as a drawing
     [2.8001, ...plan(64, 80, 0.5, 0.9, 0.04, 0.2)],
     [3, ...plan(23, 36, 0.12, 0.9, 0.04, 0.2)],
@@ -155,7 +141,6 @@ function start() {
   }
   /** Each once, as the page passes it on the way down. */
   const HITS = [
-    [1.32, GPU, 1.1],
     [2.972, HUB, 1.2],
     ...TASK.map((t, k) => [3.2 + k * 0.0176, t, 0.4]),
     [3.608, HUB, 1.5],
@@ -225,9 +210,9 @@ function start() {
 
   // ----------------------------------------------------------- the DOM
   const tag = {
-    boxes: $$('#boxes li'), tasks: $$('#tasks li'), remote: $('#remote'), goal: $('#goal'), last: $('#last'),
+    boxes: $$('#boxes li'), tasks: $$('#tasks li'), goal: $('#goal'), last: $('#last'),
   };
-  const goalB = $('b', tag.goal), clockEl = $$('#clock span'), yoursL = $$('#yours h2 span'), remoteI = $('i', tag.remote);
+  const goalB = $('b', tag.goal), clockEl = $$('#clock span'), yoursL = $$('#yours h2 span');
   const rolls = $$('.roll'), folds = $$('.fold'), nums = $$('.num'), says = $$('.say');
   const place = (el, p, a) => {
     set(el, 'opacity', a);
@@ -252,17 +237,15 @@ function start() {
       set(el, '--lit', clamp(ramp(o, 0.1, 0.75)));
       set(el, '--back', p > 0.5 ? 1 : 0);
       set(el, '--body', Math.max(1 - ramp(p, 0.32, 0.38), ramp(p, 0.66, 0.77)));
-      set(el, '--in', ramp(g, 0.6, 0.94));
+      set(el, '--in', ramp(g, 0.6, 0.8));
       set(el, '--show', ramp(p, 0.8, 0.94));
-      const v = [hump(g, 0.86, 0.96, 1.22, 1.29), hump(p, 0.44, 0.49, 0.61, 0.66), hump(g, 1.67, 1.73, 1.79, 1.84)];
+      const v = [hump(g, 0.74, 0.8, 1.22, 1.29), hump(p, 0.44, 0.49, 0.61, 0.66), hump(g, 1.67, 1.73, 1.79, 1.84)];
       says.forEach((s, i) => { step(s, '--v', v[i]); });
       step(el, '--n', v[2]);
       const m = Math.round(23 * 60 + 41 + 462 * lin(p, 0.44, 0.59)) % 1440;
       text(clockEl[0], String(Math.floor(m / 60)).padStart(2, '0'));
       text(clockEl[1], String(m % 60).padStart(2, '0'));
       step(el, '--c', hump(p, 0.37, 0.42, 0.64, 0.68));
-      const state = p > 0.66 ? 'waiting for you' : 'working';
-      if (remoteI.textContent !== state) { remoteI.textContent = state; tag.remote.wide = 0; }
     },
     window(p, g) {
       const el = S.window.el;
@@ -388,24 +371,6 @@ function start() {
         }
       });
     }
-    if (g > 0.66 && g < 2.8) { // the lid, and the light it leaves on
-      const p = S.lid.p, m = ramp(g, 0.68, 0.84), c = hive.cellAt(...GPU);
-      const dark = hump(p, 0.16, 0.36, 0.65, 0.76), far = ramp(g, 1.84, 2.02);
-      if (g >= 1.02) { fade = 1; key = 0; }
-      // Out with its scene: nothing stays on in a corner.
-      warm(c, m * (1 - ramp(g, 1.8, 1.88)));
-      // It finished and waits for you.
-      if (g > 1.54 && g < 1.88) hive.whiten.set(c, 1);
-      if (g >= 1.02) { hush = 1; spill = 0.2; }
-      glow = 0.3 + 0.2 * dark; glowSize = 4.6 + 3.4 * dark;
-      if (dark > 0.02) {
-        for (let k = 0; k < 1; k++) {
-          const f = (now * 0.12 + k * 0.45) % 1.35, ang = k * 2.3 + Math.floor(now * 0.12 + k * 0.45) * 1.7;
-          const out = [GPU[0] + Math.cos(ang) * 9, GPU[1] + Math.sin(ang) * 6];
-          hive.fly(k & 1 ? GPU : out, k & 1 ? out : GPU, f, (k * 0.37 + 0.2) % 1, { size: 0.62, high: 1.4, fade: dark });
-        }
-      }
-    }
     if (g > 2.7 && g < 6.1) { // the swarm, and its light through what follows
       const p = S.swarm.p, hub = hive.cellAt(...HUB), rest = ramp(g, 3.84, 4);
       const come = ramp(g, 2.92, 2.99);
@@ -485,7 +450,8 @@ function start() {
         hive.fly([L[0] + Math.cos(a) * X, L[1] + Math.sin(a) * 14], [L[0] + Math.cos(b) * X, L[1] + Math.sin(b) * 14], f, (k * 0.29) % 1, { size: 0.95, high: 3, fade: (1 - off) * ramp(p, 0.15, 0.4) });
       }
     }
-    fade *= curtain(g);
+    // The laptop, the clock and the window stand on plain black.
+    fade *= g > 0.66 && g < 2.8 ? 0 : curtain(g);
     return { fade, key, moon: moon ?? [0, 0, 1e3], glow, glowSize, ease, front, spill, hush, veil };
   }
 
@@ -499,7 +465,6 @@ function start() {
       place(form, [clamp(h[0], half + 16, vw - half - 16), portrait ? Math.min(h[1], S.hero.words.offsetTop - form.offsetHeight - 14) : h[1]], a);
     }
     form.style.visibility = a > 0.02 ? 'visible' : 'hidden';
-    put(tag.remote, [GPU[0], GPU[1] + 0.95], g > 1 && g < 2 ? hump(g, 1.0, 1.05, 1.17, 1.24) + hump(g, 1.65, 1.71, 1.765, 1.8) : 0, 0, 1);
     const s = g > 2.8 && g < 4;
     put(tag.goal, [HUB[0], HUB[1] + 0.9], s ? hump(g, 2.96, 3.02, 3.81, 3.87) * (p > 0.42 && p < 0.7 ? 1 - hump(p, 0.42, 0.46, 0.66, 0.7) * 0.6 : 1) : 0, 0, 1);
     TASK.forEach((t, k) => put(tag.tasks[k], [t[0], t[1] + 0.9], s ? hump(p, 0.24 + k * 0.022, 0.29 + k * 0.022, 0.53 + k * 0.026, 0.58 + k * 0.026) : 0, 0, 1));

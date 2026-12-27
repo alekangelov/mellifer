@@ -1,4 +1,4 @@
 ---
 const { href, label } = Astro.props;
 ---
-<p class="next"><span>Next</span><a href={href}>{label}</a></p>
+<p class="next"><span>Next</span><a href={href}>{label.slice(0, label.lastIndexOf(' ') + 1)}<span class="last">{label.slice(label.lastIndexOf(' ') + 1)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg></span></a></p>
