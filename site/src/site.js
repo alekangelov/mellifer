@@ -13,6 +13,7 @@ export const DOCS = [
   ['/docs/', 'Start here'],
   ['/docs/agents/', 'Agents'],
   ['/docs/boxes/', 'Boxes'],
+  ['/docs/changes/', 'Reading changes'],
   ['/docs/goals/', 'Goals and crews'],
   ['/docs/commands/', 'Commands'],
   ['/docs/trouble/', 'When something breaks'],
