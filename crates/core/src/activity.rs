@@ -18,6 +18,8 @@ pub enum Doing {
     Editing,
     Reading,
     Searching,
+    /// For something else to end before it can begin.
+    Waiting,
 }
 
 /// A word of a newer version is [`Doing::Working`].
@@ -30,6 +32,7 @@ impl<'de> Deserialize<'de> for Doing {
             "editing" => Self::Editing,
             "reading" => Self::Reading,
             "searching" => Self::Searching,
+            "waiting" => Self::Waiting,
             _ => Self::Working,
         })
     }
@@ -82,6 +85,17 @@ pub struct Tracker {
     background: Vec<String>,
     /// Claude's task ids and the helpers they are.
     tasks: Vec<(String, String)>,
+}
+
+impl Tracker {
+    /// It waits for `what`, or no longer.
+    pub fn waits(&mut self, what: Option<&str>) {
+        self.now.doing = match what {
+            Some(_) => Doing::Waiting,
+            None => Doing::Working,
+        };
+        self.now.target = what.unwrap_or_default().into();
+    }
 }
 
 /// The longest target or task kept.

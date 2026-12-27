@@ -194,15 +194,17 @@ pub fn chat_width() -> Pixels {
 /// What a new chat with `kind` starts with.
 pub fn chat_options(kind: SessionKind) -> ChatOptions {
     let (model, effort) = match kind {
-        SessionKind::Claude => (&prefs::CLAUDE_MODEL, &prefs::CLAUDE_EFFORT),
-        SessionKind::Codex => (&prefs::CODEX_MODEL, &prefs::CODEX_EFFORT),
+        SessionKind::Claude => (Some(&prefs::CLAUDE_MODEL), Some(&prefs::CLAUDE_EFFORT)),
+        SessionKind::Codex => (Some(&prefs::CODEX_MODEL), Some(&prefs::CODEX_EFFORT)),
         SessionKind::Terminal => return ChatOptions::default(),
+        SessionKind::Other(_) => (None, None),
     };
-    let some = |d: &prefs::Def| Some(d.text()).filter(|t| !t.is_empty());
+    let some = |d: Option<&prefs::Def>| Some(d?.text()).filter(|t| !t.is_empty());
+    let plans = kind.agent().is_none_or(|a| a.can().plan || !a.can().known);
     ChatOptions {
         model: some(model),
         effort: some(effort),
-        mode: if prefs::MODE.is("plan") {
+        mode: if prefs::MODE.is("plan") && plans {
             ChatMode::Plan
         } else {
             ChatMode::Edit
@@ -211,11 +213,9 @@ pub fn chat_options(kind: SessionKind) -> ChatOptions {
 }
 
 pub fn chat_agent() -> SessionKind {
-    if prefs::AGENT.is("codex") {
-        SessionKind::Codex
-    } else {
-        SessionKind::Claude
-    }
+    mellifer_core::Agent::parse(&prefs::AGENT.text())
+        .unwrap_or_default()
+        .into()
 }
 
 impl MainView {
@@ -232,7 +232,7 @@ impl MainView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(700))
                     .await;
-                let was = prefs::AGENT.index();
+                let was = prefs::AGENT.text();
                 let start = prefs::AUTOSTART.on();
                 let news = prefs::poll();
                 if !news.changed && news.say.is_none() {
@@ -243,7 +243,7 @@ impl MainView {
                     continue;
                 }
                 let alive = this.update(cx, |this, cx| {
-                    if was != prefs::AGENT.index() {
+                    if was != prefs::AGENT.text() {
                         this.chat_agent = chat_agent();
                     }
                     if start != prefs::AUTOSTART.on() {

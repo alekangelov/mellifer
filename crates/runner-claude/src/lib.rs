@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 pub use mellifer_core::remote::Remote;
 use mellifer_core::session::Media;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use mellifer_runner_acp::wire;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
@@ -22,6 +23,11 @@ pub use events::{Block, Denial, Event, Init, Message, RunResult, parse_line};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("claude is not installed; install it and sign in inside claude")]
+    NotInstalled,
+    /// It is there, but not in a way that is safe to start.
+    #[error(transparent)]
+    Unusable(#[from] mellifer_sys::program::Unusable),
     #[error("could not start {bin}: {source}")]
     Spawn { bin: String, source: std::io::Error },
     #[error("i/o error talking to claude: {0}")]
@@ -309,7 +315,7 @@ impl Outcome {
 /// A live `claude -p` process.
 pub struct Run {
     child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: wire::Lines<BufReader<ChildStdout>>,
     stderr: Option<JoinHandle<String>>,
     record: Option<std::fs::File>,
     session_id: Option<String>,
@@ -321,8 +327,13 @@ pub struct Run {
 impl Run {
     pub fn spawn(cfg: &RunConfig) -> Result<Run> {
         cfg.validate()?;
+        let mut first = Vec::new();
         let (program, args, dir) = match &cfg.remote {
-            None => (cfg.claude_bin.clone(), cfg.args(), cfg.cwd.clone()),
+            None => {
+                let p = mellifer_sys::program::program(&cfg.claude_bin)?;
+                first = p.first;
+                (p.bin, cfg.args(), cfg.cwd.clone())
+            }
             Some(r) => {
                 let r = Remote {
                     cwd: cfg.cwd.to_string_lossy().into_owned(),
@@ -333,7 +344,8 @@ impl Run {
             }
         };
         let mut cmd = Command::new(&program);
-        cmd.args(args)
+        cmd.args(first)
+            .args(args)
             .current_dir(&dir)
             .stdin(if cfg.on_stdin() {
                 Stdio::piped()
@@ -346,9 +358,15 @@ impl Run {
             .kill_on_drop(cfg.remote.as_ref().is_some_and(|r| r.link.is_some()));
         // On its own: a Ctrl-C in the user's terminal must not hit runs.
         mellifer_sys::isolate(cmd.as_std_mut());
-        let mut child = cmd.spawn().map_err(|source| Error::Spawn {
-            bin: program.display().to_string(),
-            source,
+        let mut child = cmd.spawn().map_err(|source| match source.kind() {
+            // A folder that is gone gives the same error.
+            std::io::ErrorKind::NotFound if cfg.remote.is_none() && dir.is_dir() => {
+                Error::NotInstalled
+            }
+            _ => Error::Spawn {
+                bin: program.display().to_string(),
+                source,
+            },
         })?;
         let pid = child.id().unwrap_or_default();
         if let Some(mut stdin) = child.stdin.take() {
@@ -362,12 +380,8 @@ impl Run {
             });
         }
         let stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let stderr = tokio::spawn(async move {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s).await;
-            s
-        });
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = tokio::spawn(wire::tail(stderr));
         let record = match &cfg.record_to {
             Some(p) => Some(
                 std::fs::OpenOptions::new()
@@ -379,7 +393,7 @@ impl Run {
         };
         Ok(Run {
             child,
-            lines: BufReader::new(stdout).lines(),
+            lines: wire::Lines::new(BufReader::new(stdout), wire::MAX_LINE),
             stderr: Some(stderr),
             record,
             session_id: cfg.resume.clone(),
@@ -447,7 +461,7 @@ impl Run {
     /// Like [`Run::next_event`], with the raw JSON line too.
     pub async fn next_raw(&mut self) -> Result<Option<(String, Event)>> {
         loop {
-            let Some(line) = self.lines.next_line().await? else {
+            let Some(line) = self.lines.next().await? else {
                 return Ok(None);
             };
             if line.trim().is_empty() || self.take_pid_line(&line) {

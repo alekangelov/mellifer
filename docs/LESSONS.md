@@ -97,8 +97,9 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - **Protocol methods used:** ping, crew.add, crew.list, crew.update, goal.create, goal.budget,
   status, pause, resume, run.stop, run.events, chat.list, chat.send, daemon.shutdown.
 - **Tests without real agents:** fake `claude`/`codex`/`gh` shell scripts that print recorded
-  JSON and react to SIGINT; write the script to a temp name and rename it into place (avoids
-  ETXTBSY "text file busy" when tests run in parallel).
+  JSON and react to SIGINT; another process has to write the file that is started (`runnable` in the
+  tests), or ETXTBSY "text file busy" comes now and then when tests run in parallel. Renaming it into
+  place doesn't help: it is still the file the test had open.
 - `/crew` plugin: `.claude-plugin/plugin.json` + `commands/crew.md` (frontmatter `description`,
   `argument-hint`, `allowed-tools: Bash(mellifer:*)`) driving the `mellifer` CLI; a root
   `.claude-plugin/marketplace.json` makes it installable; `claude plugin validate .` checks both.
@@ -457,10 +458,11 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - Use System32's ssh, not Git Bash's: only that one talks to the Windows ssh-agent.
 - Ports checked over real ssh to a WSL box: open, dismiss, on/off, tunnel killed and revived,
   close, manual forward. No agent run on a box from Windows yet.
-- Rust won't pass an argument with line breaks to a `.cmd` or `.bat` ("batch file arguments are
-  invalid"), and our prompts have them. So a claude installed by npm (`claude.cmd`) can't run a
-  crew; the native installer's `claude.exe` can. Fakes for crew tests must be real programs too
-  (`daemon/tests/limits.rs` compiles one with rustc).
+- npm installs `claude.cmd` and `codex.cmd`. Arguments to a `.cmd` are read by `cmd.exe` as commands,
+  a line break can't be passed at all, and Windows doesn't even find one when asked for `claude`.
+  So a `.cmd` is never run: `mellifer_sys::program` reads the starter npm wrote and starts what it
+  names (`node.exe` and the script, or an `.exe`). It accepts only npm's exact lines. Any other
+  script, pnpm's too, is refused and the user is told what to install. Start agents only through it.
 - `daemon/tests/lifecycle.rs` is `cfg(unix)`: a green `cargo test` on Windows says nothing about
   goals, merge, PR or boxes. WSL can run it (command in AGENTS.md).
 
@@ -627,12 +629,27 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - Set up the log and the socket before starting the command. After it, a full disk leaves a command
   nobody can reach.
 - Never write to a command's stdin while holding a lock that a hang-up needs.
+- `read-tree -m -u` can fail after it changed half of the files (a git-lfs file whose content isn't there, a
+  file in use), and git doesn't put them back. Make them elsewhere first, and keep copies as bytes, not
+  through git: the filter that failed would fail again.
+- git also only warns about a file that it couldn't delete, and goes on. Look afterwards.
+- `read-tree -m -u` compares all files first and then writes them: a save in between is lost, and so is one that
+  a restore from copies writes over. For files of a user: move the old one aside, compare it there, and give
+  the new one its name with a hard link, which fails if something is there (`put.rs`, `undo.rs`).
+- `checkout-index --prefix` reads `.gitattributes` from the folder, `read-tree -u` from the index. To see what
+  git will write, run `read-tree -u` with `GIT_WORK_TREE` on an empty folder.
+- `File::try_lock` with `File::create` empties the file of whoever has the lock. Open it without truncating.
+- `git read-tree <tree>` makes a new index: `assume-unchanged` and `skip-worktree` are gone, and with them
+  what hid the user's own edits. `update-index --index-info` does the same to single files.
+- What is staged can be nowhere else (`MM` with the file on disk as in the last commit). A snapshot has it as
+  its second parent, as in `git stash`.
+- `git lfs clean` takes content on stdin, stores it and prints its SHA-256: that checks a large file from a box.
 
 ## Motion and colours (2026-12-26, gpui 0.3.0, Windows)
 - GPUI 0.3 has no way to add a shader; its pipelines are fixed. Effects are computed per frame in
   `ui/fx/` and drawn as tinted sprites: `paint_svg` with bytes of our own is one quad from the
   atlas, may lie between pixels, and a blurred light is a sprite too. A comb with 20 bees is about
-  900 sprites, 0.5 ms a frame (release). `MELLIFER_FX_STATS=1` prints it each second.
+  900 sprites, 0.5 to 0.9 ms a frame (release). `MELLIFER_FX_STATS=1` prints it each second.
 - `HighlightStyle.color` is blended over the text's own colour, so a see-through white stays white.
   Use an opaque mix.
 - `with_animation` keeps its state while its id is drawn in every frame. Leave a tab and come back,
@@ -652,6 +669,43 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - Colours go through `c`, `ca` or `hsla`, never `rgb`: the constants in `color` are roles, and those
   functions turn them into the user's theme. `raw` is for a terminal's own colours and swatches.
 - A debug build opens a console, so `MainWindowHandle` is the console. Find the window by title.
+
+### Blur (gpui 0.3.0)
+- GPUI can't blur: no backdrop, no filter, no drawing into a picture. But `Application::with_platform`
+  takes any `Platform`, and its window gets each finished `Scene`, whose lists are public. `ui/glass`
+  is such a platform around the real one. It changes the scene of a frame that has a `glass::fade` or
+  `glass::pane` in it, and leaves all others alone. No fork, no `unsafe`.
+- **On a new GPUI version**, compare `glass/forward.rs` with the traits `Platform` and
+  `PlatformWindow`: it passes on every call. One with a default body that is missing there compiles,
+  and silently does nothing. `attach_native_view` is left out (it is `unsafe`).
+- Text is not drawn many times. The pixels of a glyph are seen as they go into the atlas; each is
+  blurred once per strength (a true gaussian) and goes in as a tile of its own. A soft letter is one
+  or two sprites. Pictures the same. Boxes, borders and underlines become `Shadow`s, which GPUI
+  blurs in the shader, in slices down a fade. Cost: about 0.25 ms a frame, and about 1.5 MB.
+- Blurring many new letters at once took 3 ms. Now 0.4 ms of a frame go into it: first what is in
+  sight, then the letters above the fade before they get there. What is late shows the nearest
+  strength, and the same scene is presented again (`require_presentation`), without a layout.
+- The feed goes on under the message box, so its end padding is the box's height and part of the
+  haze. The view below the box is cached: when the box grows, the feed must be told.
+- Following the end must not guess who scrolled from the offset alone: a far scroll up finds messages
+  that were only a guess, which looks like growth below. The list's scroll handler says it was the
+  user (`Feed::moved`).
+- The marks in the feed are painted by `fx::Layer`, after the fade. They are painted between two marks
+  (`glass::softly`) to get soft too. Bent lines (`PaintedPath`) are closed to us and go out instead.
+- An opaque ground that ends where the glass ends must not get a soft edge: what is behind shines
+  through as pale light. Glass of other panes cuts such a ground in parts, so ask its own bounds.
+  Whatever a pane leaves for the layer ends with that pane (`Board::haze`, with a test).
+- A quad with round corners arrives as up to five quads with the same bounds and different masks.
+  Put them together before blurring, or each part fades at its own edges.
+- Quads may share the order of a quad below them, and shadows of an order are drawn before its quads.
+  What stands for a place in the order must therefore be a sprite: nothing painted later over a
+  sprite shares its order. And the ground under blurred boxes must become a shadow too.
+- `fx::Layer` paints last, but its light belongs under the message box. Shapes named `under/...` get
+  the order of the mark that `fx::stage` leaves, so the box, its text and menus lie over them.
+- Wide faint light shows bands on black. The shapes in `fx/light.rs` have about 2% noise in them, and
+  a wide one is drawn at most four times its size, or the noise shows as blotches.
+- On a light theme the accent is dark, for words; light in that colour looks like smoke
+  (`shine_in`).
 
 ## Phone pages (2026-12-26, `crates/daemon/src/phone.rs`, Edge only)
 - Live text without scripts: keep the response open and send more HTML. What was sent can't be
@@ -770,8 +824,8 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - `gpui::list` draws its rows while its state is borrowed. Asking the list for its bounds or offset, or
   scrolling it, from a `canvas` inside a row panics ("RefCell already mutably borrowed"). Scroll
   before the list is built (`feed.rs`, `jump_first`).
-- A `.cmd` can't take a line break in an argument: Rust refuses with "batch file arguments are invalid".
-  A fake agent for messages with several lines must be an `.exe`, or the text must go on stdin.
+- A fake agent on Windows must be an `.exe` (`daemon/tests/fake/mod.rs`): a `.cmd` of our own is
+  refused like any other.
 - claude's `--fork-session` only continues from the end, and Codex's `thread/fork` has no documented way
   to an earlier message. So a branch is a new agent session that gets the conversation as text.
 - `npm run test` also runs `pretest` and `posttest`, and a make target its prerequisites. To see whether
@@ -797,6 +851,16 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - `Path::file_name` and `PathBuf` are fine for `box://` names on Windows, `canonicalize` is not: the
   file isn't here.
 
+## Security review of the service and the tunnels (2026-12-26, Windows)
+
+- **Every read from a box, an agent or a test has a limit.** The service runs all agents, so one that never
+  stops talking would take the others with it. Use `boxes::run`, `link::finish` and `runner_acp::wire::Lines`,
+  not `wait_with_output`, `lines()` or `read_to_string`.
+- `ForwardAgent yes` in the user's ssh config also held for the service's own connections: whatever runs on
+  the box could then sign in elsewhere with the user's keys. `ssh_options` says no, and an option on the command
+  line wins over the config (`ssh -G` shows it). Terminals the user opens keep their setting; a chat that
+  pushes from a box needs a key or a sign-in there.
+
 ## Speed (2026-12-26, Windows, `crates/bench`; numbers in `docs/SPEED.md`)
 
 - **Asking Windows for a font that doesn't exist takes 0.6 s.** `gpui_component::init` does that when the mono
@@ -807,8 +871,21 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   half a second a frame. Keep each `TextViewState`; making one parses the text again.
 - `TextViewState::set_text` parses only the last block when the new text begins with the old one. `prepare` put
   a line end after the last line, so it never did. A test in `markdown.rs` keeps that so.
-- `cx.notify()` or `request_animation_frame()` in `MainView` rebuilds every pane. Things that only move belong
-  in the layer (`ui/src/fx`). With three or more answers on screen words don't fade in and the feed doesn't glide.
+- **The window is drawn in parts** (`app/src/parts.rs`): each pane, its message box, its tabs, the bar, the
+  sidebar and so on are cached views beside each other. `cx.notify()` in `MainView` still draws all of them;
+  what happens many times a second says which: `redraw`. State of one pane belongs in `Slot` and `swap`.
+- GPUI draws every view inside a cached view it draws again, whether it has news or not. So parts are never
+  inside each other. `window.refresh()` draws all of them; `window.request_animation_frame()` only the one it
+  is called in. One `refresh` after each word made a third of the frames full ones.
+- A cached view needs a size that doesn't come from what is in it. The message box is measured when it is drawn
+  and gets its new height one frame later, standing on its lower edge.
+- `TextView` draws itself every 33 ms while words light up, and nothing can move that beat. Panes that once got
+  in step stay in step, so what counts is the cost of a frame with all panes in it.
+- A long answer is cut into pieces (`app/src/pieces.rs`): only those on screen are laid out, only the last is
+  parsed. A piece that still grows must not use the height it had, or each word costs a second frame.
+- With three or more answers at once the feed stays at its end without gliding. It goes there before it is laid
+  out; after it, that is again a second frame.
+- The test of the parts needs gpui's `test-support`, a dev-dependency of the app only.
 - Wake the window (`Bell` in `live.rs`), don't poll for news. Publish only what changed, or an idle window draws
   each second.
 - `SUM` over all events each second is what made the service busy. The two indexes for it hold only the rows
@@ -823,5 +900,147 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   until it showed that it always had the quieter machine.
 - Six panes made by splitting the last one again and again are 40 px wide at the end, and measure nothing real:
   every letter is a line. Measure an even grid.
-- An idle window costs about 0.5-1 % of one core because gpui wakes it at every refresh of the screen, on Windows
-  also when it is hidden. That is not ours.
+- An idle window costs about 0.5-1 % of one core: gpui's vsync thread on Windows (`begin_vsync_thread`) marks
+  every window for painting at each refresh of the screen, also hidden ones, and has no setting for it. Without
+  changing gpui that stays.
+
+## Reading changes (2026-12-26, `crates/keep/src/look.rs`, `crates/daemon/src/review.rs`)
+
+- With `-w`, git 2.56 doesn't name a file where only spaces changed, not even with `--raw`; 2.31
+  does. The names are asked without `-w`.
+- `-U3` turns the patch on, also next to `--raw` alone.
+- On Windows most of the time goes to starting git and to writing one object per changed file (200
+  files: 0.75 s; on Linux 0.1 s). Four `update-index` at once were hardly faster.
+- A chat's number is given again after it is deleted, so its comments must go with it.
+- `core.fsmonitor=false` is only a switch since git 2.36. Before, it is a program named `false`, and
+  git starts it twice in each call: 40 ms on Windows. An empty value works everywhere.
+- A hunk that looks the same can be another one: undo it, do it somewhere else, and an id made of its
+  text says "seen". An id needs the line and the tree it is a line of. In another tree the line is
+  followed through the diff of both trees, and only if its text is there once: with two such places
+  git's diff picks one, and it can be the wrong one.
+- Git says nothing about files marked `assume-unchanged` or `skip-worktree`, about edits inside a
+  submodule (with the safe settings) and about a new repository in the folder. `git rm --cached` looks
+  like a deletion. All of it is looked for in `crates/keep/src/aside.rs`.
+- What is laid over the diff (steps, claims, comments) has its own half of the version. The number of
+  the last event is no version: a working agent would send the whole review again each second.
+- Most lines are not unique. A comment on `}` is only moved when there is one place for it, or it
+  is still where it was.
+- What goes to another company needs other rules than what is flagged on screen. `core/review/flags.rs`
+  must be quiet; `redact.rs` and `private.rs` hide too much on purpose. Don't share rules between them.
+- A password has no shape: `MAIL_KEY=abcdefghijkl` has no digit, `-pabc` no name. Go by the name and the
+  place, and leave files for secrets out as a whole.
+- A line can be secret because of one far above it (`kind: Secret`, a CSV header, `INSERT INTO`), which
+  the diff doesn't show. Rules for that need the whole file, of both sides.
+- Rules that look at every word of a line take minutes on a minified file. Read long lines in pieces
+  that overlap.
+- Claude's results say which files a command changed (`bashEditDiff`: `changedFiles`, `moreFiles`), but
+  not always, and never for a command that was stopped. Codex doesn't say it at all.
+
+## The Changes screen (2026-12-26, `crates/app/src/pages/changes`, gpui 0.3.0)
+
+- `ListState::splice` puts in rows of height 0 until they are drawn, and `reset` forgets every
+  height. For a long list use `reset_with_uniform_height`, and splice only the rows that differ.
+- When the rows at the top are spliced away, the list jumps to where the splice began. Find the
+  same line in the new rows first and scroll there (`rows::same_place`).
+- The code font has ligatures: `<=` was drawn as one sign, `->` as an arrow. In a diff that hides
+  what changed: `FontFeatures::disable_ligatures()`.
+- After an undo, ask again at once. Waiting until the files are noticed left the part on screen for
+  two seconds.
+
+## Agents that speak the Agent Client Protocol (2026-12-26, `crates/runner-acp`, stand-ins only)
+
+- Read from the specification and the agents' own pages, never tried against a real one.
+- Version 1 ends an answer with the response to `session/prompt`; in version 2 that response only
+  says "received", and `state_update` `idle` ends it. An `idle` from before the prompt is no end.
+- `session/load` tells the whole history again before it answers, `session/resume` doesn't. What
+  comes before the prompt is never stored.
+- After `session/cancel` every open question has to be answered with `cancelled`, or the agent waits.
+- An agent's own word for a tool isn't proof: one can say "read" and carry a command. A question
+  with a command is a command, whatever its kind says.
+- `~`, `..`, a name that starts with a dot, `a:b` and links are never "inside the project" for the
+  yes that "can edit" gives. On Windows check the real path too: `GIT~1` is `.git`.
+- When the service is killed, its `box-link` sees the end of its stdin and used to pass it on: an
+  agent that waits for an answer took that for the end. The mode `talk` ends input only with the
+  byte 4. **codex on a box still uses `run`**, so a hard kill of the service probably ends its answer.
+- "This is not a package from Mellifer" when a chat is moved: the box's helper is an older build than
+  the service. And `mellifer_moved` also tells of moves that failed: read its text.
+- `~/.mellifer/empty` on a box is a file of the review code, not a free name.
+- The daemon's `goals` tests run into their time limits when all 22 run beside other builds:
+  `--test-threads=4` before believing a failure.
+
+## Undo, commits and checks of tests (2026-12-26, `crates/keep/src/{snap,undo,commit,prove}.rs`, fakes only)
+
+- **A copy of git's index must keep the original's time.** git compares files by size and second,
+  and looks into one only if it is as young as the index. With a younger copy, an edit of the same
+  size in the second of the last commit is not seen. Windows copies the time along, Linux doesn't,
+  so only Linux showed it. `carry.rs` had the same bug: that edit would not have moved to the box.
+- Writing the user's files: never over one. The old file is moved aside, looked at again there,
+  and the new one gets its name with a hard link, which fails if anything is there. That finds an
+  edit saved in any moment before, and a crash leaves either name with its whole content.
+- Paths are walked folder by folder without following links (`mellifer_sys::spot`). On Windows a
+  folder opened without `FILE_SHARE_DELETE` can't be moved or replaced while it is held.
+- Undo works on bytes and line numbers. The text a screen shows has lost line ends and odd bytes.
+  Where git stores a file differently (UTF-16, a filter), its lines aren't those on the disk: then
+  only the whole file can be taken back, through `git checkout-index` into a folder of ours.
+- `git commit` runs hooks and settings that an agent could have written. `commit::runs` notes what
+  would run; if that differs from before the first message, nothing runs until the user agrees.
+- The index after a commit of some lines looks as if the rest had been taken back, unless the
+  committed version is put into the user's own index too. A note in git's folder settles that
+  after a crash.
+- Python takes a source file of the same second and size as unchanged, and runs the old `.pyc`.
+  Between the two runs of a check there are two seconds.
+- A link in `node_modules` to the user's folder (npm workspaces) would show the tests the change
+  after all. In the copy it leads into the copy.
+- Closing stdin tells the helper on a box to stop. Killing `ssh` doesn't do it when that is a
+  wrapper: its child keeps the pipe open.
+- A snapshot counts only if it was ready before the agent started; a later one has the agent's
+  changes in it. A message waits 2 seconds for it (4 on a box) and then goes out. After two late
+  ones in a row that folder isn't tried for 5 minutes. The review then says that it can't tell.
+- A message without a snapshot also marks the commit scripts as unknown. Otherwise the next one
+  would note a script that the agent left meanwhile as if it had always been there.
+- A stop during the snapshot must not end the turn before the agent starts: the chat would have no
+  agent session, and the next message would carry the whole conversation as text.
+- Tests that need a snapshot call `Daemon::wait_for_snapshots`; on a busy machine git takes seconds.
+- **No refs of ours in the user's repository.** `push --mirror`, `clone --mirror` and `bundle --all` take
+  every ref along, `refs/worktree/*` too, and with it files that were never committed. Our objects are
+  in a store of our own with the user's as its alternate, never the other way round.
+- `hash-object -w` writes nothing when an alternate has the object. What the user's repository is to
+  keep must be written without ours as an alternate, or it breaks once we clear up.
+- What a commit runs belongs to the repository (git's common folder), not to the folder that was
+  opened: a subfolder or a worktree has the same hooks.
+- On Windows and macOS `a.txt` and `A.txt` are one file. Ask for the spelling on the disk before one of
+  them is taken as "new" and deleted.
+- What a box sends is not trusted: `git config <key> <value>` takes a value with `-` in front for an
+  option, and a stream has no end by itself. `Packed::read` refuses the first, `keep/src/room.rs` stops
+  the second. A small package can also unpack to a full disk, so sizes are added up before files go out.
+- **`claude -p` never asks whether a folder is trusted.** The project's hooks run, and with
+  `enableAllProjectMcpServers` in the same settings its servers too, before the first word (2.1.358, tried on
+  Windows). `--setting-sources=user` stops both, but drops the user's own project settings. So such files must
+  not come from a box unseen: `keep/src/starts.rs`.
+- **Never start codex with `danger-full-access`.** It then writes `trust_level = "trusted"` for the folder into
+  the user's config by itself, and starts the servers of the project's `.codex/config.toml`. With
+  `workspace-write` and `read-only` it leaves an untrusted project's config, hooks and servers off; skills load
+  (0.179, tried on Windows with an empty `CODEX_HOME`).
+- **git-lfs puts its hooks into `core.hooksPath`, also while it only reads a file.** On Windows it takes
+  `/dev/null` for a folder in the project and makes `dev/null/pre-push` there. Use
+  `mellifer_sys::NO_HOOKS`.
+- After a crash in the middle of an undo, the user may have run `git reset --hard`. The files then look as if
+  the undo had placed them. What tells: git's index, `HEAD`, its log and `ORIG_HEAD`, noted before the undo
+  begins, and files that are in their place while ours for those places still wait. One such file is no sign:
+  a kill can come between its new name and the end of its old one, and on Windows it often does.
+- A folder of ours in the project has a `.gitignore` with `*` from its first moment, which also covers itself.
+- "Run it anyway" is an answer about what was shown. It carries a sum over those scripts, not a yes.
+- A test program counts a test as failed that broke on a missing file. If new files are missing in the run
+  without the change, only an output that compares something is a proof.
+- Tests that can't start fail as well. Only an output that tells of a failed test shows that the
+  tests noticed something; without it the check says that it doesn't know.
+- `git diff-tree --raw -w` names a file with only space changes in 2.31, and no longer in 2.56.
+- Another question can appear under the pointer or the key that was meant for the one before. The app takes
+  an answer only after the question has been on screen for 0.6 seconds (`app/src/asks.rs`).
+- What an agent can do is only known after it ran once. Until then its models and plan mode are not shown
+  as missing, and a menu for a box nobody asked yet always has "More agents…".
+
+- PowerShell draws its line where it was before if a key arrives within about 10 to 30 ms after a
+  resize and a line above wraps differently now. Seen in the raw ConPTY output (PowerShell 7.6,
+  Windows 26300 and GitHub's Windows 2025), so it isn't our drawing. A test that types right after
+  a resize needs a short prompt; otherwise the length of the temp folder decides if it passes.

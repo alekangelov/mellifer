@@ -180,6 +180,10 @@ pub async fn options(d: &Daemon, project: Id, kind: SessionKind) -> Result<Agent
         }),
         SessionKind::Codex => codex_options(d, &project).await,
         SessionKind::Terminal => Err(Error::Invalid("a terminal has no models".into())),
+        SessionKind::Other(_) => {
+            let a = crate::agents::of_chat(d, kind)?;
+            crate::agents::options(d, &a, project.box_name.as_deref())
+        }
     }
 }
 

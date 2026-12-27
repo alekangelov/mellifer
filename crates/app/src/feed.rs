@@ -8,16 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
-    ListAlignment, ListState, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ListAlignment, ListState,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, canvas, div,
 };
-use gpui_component::text::TextViewState;
 use mellifer_ui::{BtnKind, button, color::*, dn, motion, px, text};
 
 use crate::context::RightClick;
 use crate::model::FeedItem;
 use crate::pages;
+use crate::pieces::Pieces;
 use crate::view::{MainView, decision_card, feed_item, retry, space};
 
 /// Built above and below what is on screen, so a flick of the wheel finds it.
@@ -28,9 +27,6 @@ const GUESS: f32 = 48.;
 /// last stay when there are more.
 const KEEP: usize = 300;
 const NEAR: usize = 60;
-/// Longer texts are parsed beside the window's thread, so their height is not
-/// known in the first frame.
-const PARSED_LATER: usize = 4 * 1024;
 
 /// The list of one pane: how far it is scrolled, and what it holds.
 #[derive(Clone)]
@@ -39,14 +35,8 @@ pub struct Feed {
     held: Rc<RefCell<Held>>,
     /// When the user asked for the end.
     asked: Rc<Cell<Option<Instant>>>,
-}
-
-struct Text {
-    said: SharedString,
-    ready: SharedString,
-    state: Entity<TextViewState>,
-    /// It has had its height once.
-    parsed: bool,
+    /// The user scrolled since the last frame.
+    moved: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -58,7 +48,9 @@ struct Held {
     tools: Vec<usize>,
     /// The first message of the last ones to arrive, and when.
     fresh: Option<(usize, Instant)>,
-    texts: HashMap<usize, Text>,
+    texts: HashMap<usize, Pieces>,
+    /// How wide it is in the frame being laid out.
+    width: Pixels,
 }
 
 impl Default for Feed {
@@ -68,15 +60,16 @@ impl Default for Feed {
         let h = held.clone();
         list.set_item_measurement_readiness(move |ix, cx| {
             let mut h = h.borrow_mut();
-            h.texts.get_mut(&ix).is_none_or(|t| {
-                t.parsed |= t.ready.len() <= PARSED_LATER || !t.state.read(cx).is_parsing();
-                t.parsed
-            })
+            h.texts.get_mut(&ix).is_none_or(|t| t.ready(cx))
         });
+        let moved = Rc::<Cell<bool>>::default();
+        let m = moved.clone();
+        list.set_scroll_handler(move |_, _, _| m.set(true));
         let feed = Feed {
             list,
             held,
             asked: Default::default(),
+            moved,
         };
         feed.scroll_to_bottom();
         feed
@@ -95,11 +88,22 @@ impl Feed {
         self.list.scroll_px_offset_for_scrollbar()
     }
 
+    /// Did the user scroll since the last call?
+    pub fn moved(&self) -> bool {
+        self.moved.take()
+    }
+
+    /// The message at the upper edge, and how much of it is above.
+    pub fn top(&self) -> (usize, Pixels) {
+        let at = self.list.logical_scroll_top();
+        (at.item_ix, at.offset_in_item)
+    }
+
     pub fn max_offset(&self) -> Point<Pixels> {
         self.list.max_offset_for_scrollbar()
     }
 
-    pub fn set_offset(&self, to: Point<Pixels>) {
+    pub fn glide_to(&self, to: Point<Pixels>) {
         self.list.set_offset_from_scrollbar(to);
     }
 
@@ -178,31 +182,17 @@ impl Feed {
         &self,
         ix: usize,
         t: &SharedString,
+        fade: bool,
         cx: &mut Context<MainView>,
-    ) -> Entity<TextViewState> {
+    ) -> AnyElement {
         let mut h = self.held.borrow_mut();
         if h.texts.len() > KEEP {
             h.texts.retain(|i, _| i.abs_diff(ix) < NEAR);
         }
-        if let Some(x) = h.texts.get_mut(&ix) {
-            if x.said != *t {
-                x.said = t.clone();
-                x.ready = crate::markdown::prepare(t).into();
-                let ready = x.ready.clone();
-                x.state.update(cx, |s, cx| s.set_text(&ready, cx));
-            }
-            return x.state.clone();
-        }
-        let ready: SharedString = crate::markdown::prepare(t).into();
-        let state = cx.new(|cx| TextViewState::markdown(&ready, cx));
-        let new = Text {
-            said: t.clone(),
-            ready,
-            state: state.clone(),
-            parsed: false,
-        };
-        h.texts.insert(ix, new);
-        state
+        let width = h.width;
+        let text = h.texts.entry(ix).or_insert_with(|| Pieces::new(t, cx));
+        text.set(t, cx);
+        text.draw(width, fade, cx)
     }
 
     fn is_fresh(&self, ix: usize) -> bool {
@@ -238,7 +228,18 @@ impl MainView {
                 .flatten()
                 .unwrap_or_else(|| div().into_any_element())
         });
-        rows.size_full().into_any_element()
+        // Known before the rows are built.
+        let held = self.feed_scroll.held.clone();
+        let wide = canvas(
+            move |at, _, _| held.borrow_mut().width = at.size.width,
+            |_, (), _, _| (),
+        );
+        div()
+            .relative()
+            .size_full()
+            .child(wide.absolute().size_full())
+            .child(rows.size_full())
+            .into_any_element()
     }
 
     /// Entry `ix` of the list, with the width and the space around it.
@@ -254,7 +255,7 @@ impl MainView {
             row = row.pt(px(24.));
         }
         if ix >= items.len() {
-            row = row.pb(px(self.feed_end()));
+            row = row.pb(self.feed_end());
         }
         row.child(col.w_full().max_w(crate::looks::chat_width()).mx_auto())
             .into_any_element()
@@ -305,17 +306,11 @@ impl MainView {
                     .into_any_element()
             }
             FeedItem::Prose(t) => {
-                // Each frame of the fade draws the whole window again: fine for
-                // two answers at once, not for six.
-                let fade = !self.pages.settings.reduce_motion() && self.writing <= 2;
-                let state = self.feed_scroll.text(ix, t, cx);
+                let fade = !self.pages.settings.reduce_motion();
+                let text = self.feed_scroll.text(ix, t, fade, cx);
                 let id = SharedString::from(format!("said:{pane}:{key}:{ix}"));
                 row.px(px(16.))
-                    .child(
-                        div()
-                            .id(id)
-                            .child(crate::markdown::parsed(&state, t, fade, cx)),
-                    )
+                    .child(div().id(id).child(text))
                     .into_any_element()
             }
             FeedItem::End { stopped, .. } if !self.model.demo => {

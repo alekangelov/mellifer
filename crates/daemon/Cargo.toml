@@ -22,6 +22,7 @@ mellifer-box-hetzner = { version = "0.1.0", path = "../box-hetzner" }
 mellifer-keep = { path = "../keep" }
 mellifer-core = { version = "0.1.0", path = "../core" }
 mellifer-protocol = { version = "0.1.0", path = "../protocol" }
+mellifer-runner-acp = { version = "0.1.0", path = "../runner-acp" }
 mellifer-runner-claude = { version = "0.1.0", path = "../runner-claude" }
 mellifer-runner-codex = { version = "0.1.0", path = "../runner-codex" }
 mellifer-store = { version = "0.1.0", path = "../store" }

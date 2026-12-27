@@ -8,7 +8,7 @@ use crate::Id;
 use crate::attention::clean_line;
 
 /// Most files kept of one answer.
-const MAX_FILES: usize = 200;
+pub const MAX_FILES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,7 +138,7 @@ pub fn told<'a>(events: impl IntoIterator<Item = &'a Value>, root: &str) -> Told
 }
 
 /// `path` relative to `root`, with `/`. Agents on Windows write either slash.
-fn inside(path: &str, root: &str) -> String {
+pub(crate) fn inside(path: &str, root: &str) -> String {
     let (p, r) = (path.replace('\\', "/"), root.replace('\\', "/"));
     let starts = p.get(..r.len()).is_some_and(|start| {
         // A drive letter can have either case.

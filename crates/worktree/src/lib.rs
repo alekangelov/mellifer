@@ -195,7 +195,7 @@ pub const HARDENED: [&str; 6] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    mellifer_sys::NO_HOOKS.1,
     "-c",
     "core.attributesFile=/dev/null",
 ];

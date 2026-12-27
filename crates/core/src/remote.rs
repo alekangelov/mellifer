@@ -88,6 +88,8 @@ impl BoxCheck {
             && match agent {
                 crate::Agent::Claude => self.claude.is_some(),
                 crate::Agent::Codex => self.codex.is_some(),
+                // Not asked in this check, and not for crews.
+                crate::Agent::Other(_) => false,
             }
     }
 
@@ -208,6 +210,11 @@ pub fn shell_quote(s: &str) -> String {
     out
 }
 
+/// Never lend a box the user's ssh keys or screen, whatever their ssh config
+/// says: agents work there with nobody watching, and could sign in anywhere
+/// with a forwarded ssh-agent. Terminals the user opens keep their settings.
+const NOT_LENT: [&str; 2] = ["ForwardAgent=no", "ForwardX11=no"];
+
 /// The options every ssh call gets: never prompt, and share one connection
 /// per box through a ControlMaster socket under `control_dir`.
 pub fn ssh_options(control_dir: &Path) -> Vec<String> {
@@ -218,7 +225,10 @@ pub fn ssh_options(control_dir: &Path) -> Vec<String> {
         format!("ControlPath={}/%C", control_dir.display()),
         "ControlPersist=10m".to_string(),
         "ConnectTimeout=15".to_string(),
-    ] {
+    ]
+    .into_iter()
+    .chain(NOT_LENT.map(String::from))
+    {
         v.push("-o".to_string());
         v.push(o);
     }
@@ -235,6 +245,7 @@ pub fn ssh_options_plain() -> Vec<String> {
         "ConnectTimeout=15",
     ]
     .into_iter()
+    .chain(NOT_LENT)
     .flat_map(|o| ["-o".to_string(), o.to_string()])
     .collect()
 }
@@ -252,6 +263,14 @@ pub const PID_TAG: &str = "mellifer-pid";
 /// `sh -c '<script>'` as one shell word list, for after `ssh … --`.
 pub fn sh_c(script: &str) -> String {
     format!("sh -c {}", shell_quote(script))
+}
+
+/// A program for a shell on a box, quoted: `~/` is the home folder there.
+pub fn program_word(bin: &str) -> String {
+    match bin.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{}", shell_quote(rest)),
+        None => shell_quote(bin),
+    }
 }
 
 /// Where a run executes on a box, and how to reach it.
@@ -300,7 +319,7 @@ impl Remote {
     /// `mellifer-pid <pid> <pgid>` and then execs the agent, so the pid is
     /// the agent's own and stopping it is `kill -INT <pid>`.
     fn wrap(&self, bin: &str, args: &[String]) -> String {
-        let mut cmd = shell_quote(bin);
+        let mut cmd = program_word(bin);
         for a in args {
             cmd.push(' ');
             cmd.push_str(&shell_quote(a));
@@ -328,6 +347,17 @@ impl Remote {
         a.push("--".into());
         a.push(if l.again { String::new() } else { script });
         (l.bin.clone(), a)
+    }
+
+    /// [`Remote::launch`] for a program that is answered while it runs: with
+    /// a link, the end of its input has to be said (`link::TALK_END`), and
+    /// it outlives whoever talks to it.
+    pub fn talk(&self, bin: &str, args: &[String]) -> (PathBuf, Vec<String>) {
+        let (bin, mut a) = self.launch(bin, args);
+        if self.link.is_some() {
+            a[1] = "talk".into();
+        }
+        (bin, a)
     }
 
     /// `kill -INT <pid>` on the box. Never SIGTERM.
@@ -453,6 +483,16 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), nasty);
+    }
+
+    #[test]
+    fn a_box_never_gets_the_users_keys() {
+        for v in [ssh_options(Path::new("/h/ssh")), ssh_options_plain()] {
+            for o in NOT_LENT {
+                let at = v.iter().position(|x| x == o).unwrap();
+                assert_eq!(v[at - 1], "-o");
+            }
+        }
     }
 
     #[test]
@@ -587,5 +627,6 @@ mod tests {
         // Going on with it never starts it a second time.
         r.link.as_mut().unwrap().again = true;
         assert_eq!(r.launch("claude", &[]).1.last().unwrap(), "");
+        assert_eq!(r.talk("claude", &[]).1[..2], ["box-link", "talk"]);
     }
 }

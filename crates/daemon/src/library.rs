@@ -340,6 +340,11 @@ pub fn export(d: &Daemon, id: Id) -> Result<Exported> {
         SessionKind::Claude => "Claude",
         SessionKind::Codex => "Codex",
         SessionKind::Terminal => return Err(Error::Invalid("a terminal has no messages".into())),
+        // Also one that was removed since.
+        SessionKind::Other(_) => match crate::agents::of_chat(d, s.kind) {
+            Ok(a) => &a.name.clone(),
+            Err(_) => s.kind.as_str(),
+        },
     };
     let events: Vec<Value> = events
         .iter()

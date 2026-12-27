@@ -9,6 +9,9 @@ use mellifer_core::{SessionKind, SessionState};
 use mellifer_daemon::{Config, Daemon, chats};
 use mellifer_protocol::{ChatMessage, USER_MESSAGE};
 
+#[cfg(windows)]
+mod fake;
+
 /// Writes its arguments to `args.log`; a message with SLOW takes a while and
 /// one with FAIL fails. Like claude, a resumed session counts its cost on
 /// from what it had.
@@ -24,24 +27,18 @@ fn fake_claude(dir: &Path) -> PathBuf {
     let limit = bad.replace("over", "You've hit your session limit");
     #[cfg(windows)]
     {
-        let p = dir.join("claude.cmd");
-        // `>>` fails while another one writes there, so it tries again.
-        std::fs::write(
-            &p,
-            format!(
-                "@echo off\r\n:log\r\necho %* >> \"%~dp0args.log\" || goto log\r\necho {init}\r\n\
-                 echo %* | findstr SLOW >nul && ping -n 3 127.0.0.1 >nul\r\n\
-                 echo %* | findstr FAIL >nul && (echo {bad}& exit /b 1)\r\n\
-                 echo %* | findstr LIMIT >nul && (echo {limit}& exit /b 1)\r\n\
-                 echo %* | findstr resume >nul && (echo {more}& exit /b 0)\r\necho {ok}\r\n"
-            ),
-        )
-        .unwrap();
-        p
+        let rules = [
+            ("", format!("say {init}")),
+            ("SLOW", "wait 2000".into()),
+            ("FAIL", format!("end {bad}")),
+            ("LIMIT", format!("end {limit}")),
+            ("--resume", format!("last {more}")),
+            ("", format!("say {ok}")),
+        ];
+        fake::claude(dir, &rules)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("claude");
         std::fs::write(
             &p,
@@ -55,7 +52,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable(&p);
         p
     }
 }
@@ -318,4 +315,14 @@ async fn a_chat_goes_on_when_the_usage_limit_is_back() {
     );
     chats::stop(&e.d, s.id);
     assert_eq!(chats::feed(&e.d, s.id, 0, 500).unwrap().resumes_at, None);
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

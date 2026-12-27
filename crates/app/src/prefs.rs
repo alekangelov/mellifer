@@ -75,6 +75,11 @@ fn any(s: &str) -> bool {
     s.len() < 200 && !s.chars().any(char::is_control)
 }
 
+/// Any agent: it may come back once it is installed again.
+fn agent(s: &str) -> bool {
+    mellifer_core::Agent::parse(s).is_some()
+}
+
 fn colour(s: &str) -> bool {
     mellifer_ui::theme::parse_hex(s).is_some()
 }
@@ -422,7 +427,7 @@ pub static AGENT: Def = def(
     "Agent",
     "",
     "default claude codex new chat",
-    Choice(&[("claude", "Claude"), ("codex", "Codex")], 0),
+    Text(agent, "claude"),
 );
 pub static CLAUDE_MODEL: Def = def(
     "claude_model",
@@ -471,6 +476,30 @@ pub static TOOLS: Def = def(
     "Folded, several in a row are one line until you click it.",
     "fold collapse steps commands",
     Choice(&[("open", "One line each"), ("folded", "Folded")], 0),
+);
+pub static DIFF: Def = def(
+    "changes_columns",
+    Chats,
+    "Changes",
+    "Before and after beside each other, where there is room for both.",
+    "diff review split unified side by side column",
+    Choice(&[("one", "One column"), ("two", "Side by side")], 0),
+);
+pub static DIFF_WRAP: Def = def(
+    "changes_wrap",
+    Chats,
+    "Wrap long lines in changes",
+    "",
+    "diff review",
+    Bool(false),
+);
+pub static DIFF_SPACE: Def = def(
+    "changes_ignore_space",
+    Chats,
+    "Leave out changes in spaces only",
+    "",
+    "diff review whitespace indentation ignore",
+    Bool(false),
 );
 pub static WORKING: Def = def(
     "show_working",
@@ -539,6 +568,9 @@ pub static ALL: &[&Def] = &[
     &MODE,
     &SEND,
     &TOOLS,
+    &DIFF,
+    &DIFF_WRAP,
+    &DIFF_SPACE,
     &WORKING,
     &COST,
 ];

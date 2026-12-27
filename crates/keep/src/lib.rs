@@ -7,9 +7,26 @@
 //! `ssh`: it connects again by itself and goes on where it was, and its own
 //! stdout never shows the seam.
 
+pub mod aside;
 pub mod carry;
+pub mod commit;
+pub mod edit;
 pub mod files;
 pub mod frame;
 #[cfg(unix)]
 pub mod held;
+mod large;
 pub mod link;
+pub mod look;
+mod moves;
+#[cfg(target_os = "linux")]
+pub mod proof;
+pub mod prove;
+mod put;
+pub mod review;
+pub mod room;
+pub mod shelf;
+pub mod snap;
+pub mod starts;
+pub mod staying;
+pub mod undo;

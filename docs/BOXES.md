@@ -33,6 +33,12 @@ encrypted, key-authenticated and on every machine.
   exit code is used.
 - While the Boxes page is on screen each box is asked every 10 s how busy it is, one ssh at a time.
 
+**Your ssh keys stay here.** The service's own connections never forward your ssh-agent or X11, also when your
+ssh config says `ForwardAgent yes`: an agent works there with nobody watching, and could use a forwarded key
+for any server you can reach. If agents on a box pushed that way before, give the box a deploy key for that
+repository, sign in to git there, or push from this computer. Terminals you open on a box yourself still follow
+your ssh config.
+
 ## Nothing ends with the connection (`crates/keep`)
 
 - `mellifer-box` is one static file of about 0.6 MB. Mellifer copies it to `~/.mellifer/bin/` over the
@@ -58,10 +64,38 @@ encrypted, key-authenticated and on every machine.
 - The folder there is `~/mellifer/<name>`, or the one it was in before.
 - A folder with changes of its own is never written over: the chat stays, and its work is put there
   on the branch `mellifer/from-<place>`.
-- An ignored file that is in the way there counts as such a change. The folder as it was before the
-  last move is kept in `refs/worktree/mellifer/before`.
+- An ignored file that is in the way there counts as such a change, and so does an edit that git was told
+  to ignore (`assume-unchanged`, `skip-worktree`). The marks stay.
+- A move into a folder with work is done for all files or for none (`keep/src/put.rs`). git makes the new
+  files beside the user's, the old ones are moved aside and compared once more, and a new one only gets a
+  name that is free. If it fails, all is put back. A file that is not exactly what was there or what we put
+  there is never replaced or deleted: it stays, and the copy of what was there is in `kept-<time>` under
+  `snapshots/carry/<folder>/` for 30 days. The chat names both.
+- A move that was killed is put back at the next look at the folder, when the service starts and when a chat
+  there is opened (on a box: at most every 10 minutes). What can't be put back is said in Changes and, once,
+  in the chat.
+- A new folder is made as `.mellifer-new-…` next to its place and gets its name when all is there.
+- One move of a folder at a time, on each side: a lock that the system lets go of when a process ends. Another
+  one waits up to 60 seconds. Two chats of one folder end up in the same new folder; a chat of another project
+  that wanted the same name is told to move again.
+- What is staged arrives staged, also when the file on disk is another one.
+- Files that git-lfs keeps go along with their content. Without git-lfs on the other computer, or without
+  the content here, the move is refused before it starts, with their names.
+- Edits that git was told to ignore, and repositories inside this one, stay behind. The chat names them and
+  isn't moved; moving it once more goes on without them.
+- A project of more than 20 GB, or one that the disk has no room for, isn't moved. Both ends stay as they are.
+- What moves need to know, and the snapshots of a chat's folder, are in `~/.mellifer/snapshots/`, here and
+  on the box, never in the repository. They go with the chat. Only the user can read them.
 - A repository with a filter of its own (git-crypt) is refused: its files would travel unencrypted.
 - git runs with hooks, the repository's filters and every other command from its config turned off.
+- Work from a box that could start programs here is stopped before a file is touched (`keep/src/starts.rs`):
+  new, changed or deleted files in the agents' folders (`.claude`, `.codex`, `.agents`, ...), `.mcp.json`,
+  `opencode.json` and the like, and scripts that these name. It looks at the files, at what is staged and at
+  the last commit. The chat stays on the box and names the files. If the folder is here already, the work
+  is put on a branch in it. Moving the chat here once more allows exactly these files, once.
+- What that doesn't see: a script that the settings name in another way than by its full file name; files that
+  are only in older commits; what an agent runs because it decides to, such as the project's tests. A move
+  from one box to another isn't stopped.
 - Needs a git repository with a commit, and not a shallow one. New files over 500 MB are refused.
 
 ## Files (`crates/keep/src/files.rs`, `daemon/src/box_files.rs`)
@@ -69,6 +103,8 @@ encrypted, key-authenticated and on every machine.
 - Files, Changes, the editor and Download work for a project on a box through the helper there. Only files
   in the project's folder are read or written; git's own files and sign-in files never are.
 - A save goes only over the version that was opened. The old file stays whole if the connection is cut.
+- What the user undoes in a folder on a box is kept in `~/.mellifer/undo/`, for 30 days, so that it can
+  be brought back. Only the box's user can read it.
 - A file dropped on a chat or a terminal goes to `~/.mellifer/uploads/`, which is emptied after 30 days.
   Images and short text stay inside the message.
 - An upload or download goes on where it was after a cut.

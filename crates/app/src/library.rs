@@ -13,7 +13,7 @@ use gpui::{
 };
 use mellifer_core::library::{ProjectCommand, ProjectSettings, Prompt, blanks};
 use mellifer_core::session::ChatOptions;
-use mellifer_core::{Agent, Id, Session, SessionKind};
+use mellifer_core::{Id, Session, SessionKind};
 use mellifer_protocol::library::{Library, method};
 use mellifer_protocol::{ChatMessage, ProjectView, method as main_method};
 use mellifer_ui::{BtnKind, button_sm, c, ca, color::*, hsla, icon, px, rd, text};
@@ -563,6 +563,14 @@ impl MainView {
             cx.notify();
         });
         let branch = cx.listener(move |v, _: &ClickEvent, _, cx| v.branch_chat(id, seq, cx));
+        // Only below the last one: earlier answers' changes may be gone.
+        let changes = ix + 1 == s.feed.len() && crate::inspect::badge(&self.model, 2).is_some();
+        let changes = changes.then(|| {
+            let read = |v: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                crate::pages::changes::open_answer(v, cx)
+            };
+            small("read-changes", "diff", "Read what it changed").on_click(cx.listener(read))
+        });
         Some(
             div()
                 .flex()
@@ -572,7 +580,8 @@ impl MainView {
                 .child(
                     small("branch", "branch", "New chat from here. This one stays")
                         .on_click(branch),
-                ),
+                )
+                .children(changes),
         )
     }
 
@@ -660,8 +669,8 @@ impl MainView {
         let other = self.partner(s.id)?;
         let (id, project) = (s.id, p.project.id);
         let (me, them) = match s.kind {
-            SessionKind::Claude => ("Claude", "Codex"),
-            _ => ("Codex", "Claude"),
+            SessionKind::Claude => (crate::projects::agent_label(s.kind), "Codex"),
+            k => (crate::projects::agent_label(k), "Claude"),
         };
         let shown = self
             .panes_on_screen()
@@ -824,12 +833,11 @@ pub fn palette(v: &MainView) -> Vec<(&'static str, &'static str, String, String,
     out
 }
 
-/// CC, CX or a terminal.
+/// The agent's mark, or a terminal.
 pub fn chat_mark(kind: SessionKind) -> AnyElement {
-    match kind {
-        SessionKind::Claude => crate::view::agent_mark(Agent::Claude).into_any_element(),
-        SessionKind::Codex => crate::view::agent_mark(Agent::Codex).into_any_element(),
-        SessionKind::Terminal => icon("terminal", 12., MUTE).into_any_element(),
+    match kind.agent() {
+        Some(a) => crate::view::agent_mark(a).into_any_element(),
+        None => icon("terminal", 12., MUTE).into_any_element(),
     }
 }
 

@@ -40,10 +40,10 @@ const LOOK: Duration = Duration::from_millis(100);
 
 /// A file as it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Disk {
+pub(crate) struct Disk {
     raw: Vec<u8>,
     /// Without the byte order mark, and with `\n` when every line had `\r\n`.
-    text: String,
+    pub(crate) text: String,
     bom: bool,
     crlf: bool,
     /// What a box calls this version of the file.
@@ -122,7 +122,7 @@ fn read_raw(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-fn load(src: &FilesSrc, path: &str) -> Result<Disk, String> {
+pub(crate) fn load(src: &FilesSrc, path: &str) -> Result<Disk, String> {
     match src {
         FilesSrc::Dir { dir, .. } => decode(read_raw(dir, path)?),
         FilesSrc::Branch { repo, branch } => {
@@ -229,7 +229,7 @@ fn is_gone(dir: &Path, path: &str) -> bool {
 }
 
 /// The grammar for a file name; "text" has none.
-fn language(path: &str) -> &'static str {
+pub(crate) fn language(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name {
         "Makefile" | "makefile" | "GNUmakefile" => return "make",

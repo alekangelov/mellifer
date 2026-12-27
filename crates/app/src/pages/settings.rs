@@ -8,6 +8,7 @@
 //! are saved in `~/.mellifer/app-settings.json`, and sections with nothing
 //! behind them (see [`visible`]) are left out.
 
+pub mod agents;
 mod rows;
 mod themes;
 
@@ -204,7 +205,7 @@ fn keywords_live(sec: Sec) -> &'static str {
         Sec::Layout => "layout",
         Sec::Chats => "chats behaviour",
         Sec::Agents => {
-            "default agent model budget test command proof check-in runs at once claude codex crews"
+            "default agent model budget test command proof check-in runs at once claude codex crews add your own sign in install version gemini copilot opencode goose"
         }
         Sec::Policies => "policy policies rules sandbox budgets",
         Sec::Boxes => "boxes ssh rent connect where workers run runs at once overflow",
@@ -639,12 +640,17 @@ fn live_start(projects: &[mellifer_protocol::ProjectView]) -> Vec<(&'static str,
             .flat_map(|p| &p.sessions)
             .any(|s| s.kind == k)
     };
-    let (claude, codex) = (has(SessionKind::Claude), has(SessionKind::Codex));
+    let mut used: Vec<SessionKind> = Vec::new();
+    for s in projects.iter().flat_map(|p| &p.sessions) {
+        if s.kind.is_chat() && !used.contains(&s.kind) {
+            used.push(s.kind);
+        }
+    }
     vec![
         ("Open a folder", !projects.is_empty()),
-        ("Send a first message", claude || codex),
+        ("Send a first message", !used.is_empty()),
         ("Open a terminal", has(SessionKind::Terminal)),
-        ("Try the other agent", claude && codex),
+        ("Try another agent", used.len() > 1),
     ]
 }
 
@@ -1378,25 +1384,21 @@ fn crew_card(v: &MainView, cr: &Crew, row: CrewRow, cx: &mut Context<MainView>) 
     }
     let agent = crew_info(&v.model.replies, &cr.name, "agent").map(|i| i.agent);
     let name = cr.name.clone();
+    let able = crate::agents::for_crews();
     let agent_drop = super::dropdown_owned(
         format!("set-agent-{name}"),
-        vec!["claude".into(), "codex".into()],
+        able.iter()
+            .map(|a| crate::agents::label(*a).into())
+            .collect(),
         // Out of range until `crew.list` answers: nothing is chosen.
-        match agent {
-            Some(Agent::Claude) => 0,
-            Some(Agent::Codex) => 1,
-            None => usize::MAX,
-        },
+        able.iter()
+            .position(|a| Some(*a) == agent)
+            .unwrap_or(usize::MAX),
         (130., CTL_H),
         v,
         cx,
         Rc::new(move |this: &mut MainView, i| {
-            crew_update(
-                this,
-                &name,
-                "agent",
-                json!({"agent": if i == 1 { "codex" } else { "claude" }}),
-            );
+            crew_update(this, &name, "agent", json!({"agent": able[i]}));
         }),
     );
     let cents = (cr.default_budget_usd.max(0.) * 100.).round() as u32;
@@ -1506,15 +1508,6 @@ pub(super) fn offline(v: &MainView, cx: &mut Context<MainView>) -> Div {
     super::empty_with("Not connected yet", why, super::retry_button(cx)).min_h(px(260.))
 }
 
-/// "Leads 2 crews", or that nothing uses it.
-fn use_pill(verb: &str, n: usize) -> Div {
-    match n {
-        0 => pill_tone("Not used yet", Tone::Mute),
-        1 => pill_tone(format!("{verb} 1 crew"), Tone::Sage),
-        n => pill_tone(format!("{verb} {n} crews"), Tone::Sage),
-    }
-}
-
 fn agents_live(v: &MainView, cx: &mut Context<MainView>) -> Div {
     ask_crews(v);
     let out = div()
@@ -1522,19 +1515,11 @@ fn agents_live(v: &MainView, cx: &mut Context<MainView>) -> Div {
         .flex_col()
         .child(h2("Agents & models"))
         .child(lead2(
-            "Mellifer runs your installed claude and codex, unmodified, with your own sign-ins. Each crew picks its agent and model.",
+            "Mellifer runs the agents you installed, unmodified, with your own sign-ins. You sign in inside each of them.",
         ));
     let Some(s) = v.model.live.as_deref() else {
         return out.child(offline(v, cx));
     };
-    let codex = s
-        .crews
-        .iter()
-        .filter(|cv| {
-            crew_info(&v.model.replies, &cv.crew.name, "agent")
-                .is_some_and(|i| i.agent == Agent::Codex)
-        })
-        .count();
     let crews = if s.crews.is_empty() {
         super::empty_with(
             "No crews yet",
@@ -1555,52 +1540,35 @@ fn agents_live(v: &MainView, cx: &mut Context<MainView>) -> Div {
         Some(Reply::Err(e)) => Some(e.clone()),
         _ => None,
     };
-    out.child(scard(vec![
-        agc(
-            agi("CC", AGENT_CLAUDE_BG, AGENT_CLAUDE_FG, 36.),
-            "claude",
-            Some("Anthropic"),
-            None,
-            "Your own claude binary plans every goal, and does the work unless a crew uses codex. You sign in inside claude.",
-            use_pill("Leads", s.crews.len()),
-        ),
-        agc(
-            agi("CX", 0x22303A, 0xBFD6E8, 36.),
-            "codex",
-            Some("OpenAI"),
-            None,
-            "Your own codex binary can do a crew's work: open the crew below and set “Workers use”. You sign in inside codex.",
-            use_pill("Works for", codex),
-        ),
-    ]))
-    .child(h3("Crews"))
-    .when_some(list_err, |d, e| {
-        d.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .mb(px(10.))
-                .child(
-                    note_el((
-                        format!("Couldn't read which agent each crew uses: {e}"),
-                        true,
-                    ))
-                    .flex_1()
-                    .min_w_0(),
-                )
-                .child(
-                    btn_sm(BtnKind::Default, "Try again")
-                        .id("set-crews-again")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.pages.settings.listed.replace(None);
-                            cx.notify();
-                        })),
-                ),
-        )
-    })
-    .child(crews)
+    out.child(agents::section(v, cx))
+        .child(h3("Crews"))
+        .when_some(list_err, |d, e| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .mb(px(10.))
+                    .child(
+                        note_el((
+                            format!("Couldn't read which agent each crew uses: {e}"),
+                            true,
+                        ))
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        btn_sm(BtnKind::Default, "Try again")
+                            .id("set-crews-again")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pages.settings.listed.replace(None);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        .child(crews)
 }
 
 const MODES: [RunMode; 3] = [RunMode::Local, RunMode::Box, RunMode::Overflow];
@@ -3122,18 +3090,20 @@ fn start_step(v: &mut MainView, ix: usize, window: &mut gpui::Window, cx: &mut C
         1 => v.new_chat(window, cx),
         2 => v.new_terminal_here(window, cx),
         _ => {
-            let used_claude = v.model.fleet.as_ref().is_some_and(|f| {
-                f.projects
-                    .iter()
-                    .flat_map(|p| &p.sessions)
-                    .any(|s| s.kind == SessionKind::Claude)
-            });
-            v.chat_agent = if used_claude {
-                SessionKind::Codex
-            } else {
-                SessionKind::Claude
-            };
-            v.new_chat(window, cx);
+            // One that has no chat yet: those never used come last.
+            let (on, _) = v.agents_at("");
+            let mut chats = on.iter().rev().filter(|a| a.agent.can.chat);
+            match chats.next() {
+                Some(a) => {
+                    v.chat_agent = a.agent.id.into();
+                    v.new_chat(window, cx);
+                }
+                None => {
+                    v.agents.more = true;
+                    v.pages.settings.sec = Sec::Agents;
+                    cx.notify();
+                }
+            }
         }
     }
 }

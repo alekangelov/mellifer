@@ -178,7 +178,7 @@ impl Store {
         let Some(q) = query(q) else {
             return Ok(Vec::new());
         };
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT t.session_id, t.seq, t.at, t.who, \
              snippet(chat_fts, 0, char(2), char(3), '…', 24) \
              FROM chat_fts JOIN chat_text t ON t.id=chat_fts.rowid \
@@ -203,7 +203,7 @@ impl Store {
     pub fn prompts(&self) -> Result<Vec<Prompt>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, project_id, name, text FROM prompts ORDER BY name, id")?;
+            .prepare_cached("SELECT id, project_id, name, text FROM prompts ORDER BY name, id")?;
         let rows = st.query_map([], |r| {
             Ok(Prompt {
                 id: r.get(0)?,
@@ -267,7 +267,7 @@ impl Store {
     pub fn all_project_settings(&self) -> Result<Vec<(Id, ProjectSettings)>> {
         let mut st = self
             .conn
-            .prepare("SELECT project_id, json FROM project_settings ORDER BY project_id")?;
+            .prepare_cached("SELECT project_id, json FROM project_settings ORDER BY project_id")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         let rows: Vec<(Id, String)> = rows.collect::<rusqlite::Result<_>>()?;
         Ok(rows
@@ -326,7 +326,7 @@ impl Store {
     pub fn pairs(&self) -> Result<Vec<(Id, Id)>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, pair FROM sessions WHERE pair IS NOT NULL ORDER BY id")?;
+            .prepare_cached("SELECT id, pair FROM sessions WHERE pair IS NOT NULL ORDER BY id")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -360,7 +360,7 @@ impl Store {
     pub fn schedules(&self) -> Result<Vec<Schedule>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, json FROM schedules ORDER BY id")?;
+            .prepare_cached("SELECT id, json FROM schedules ORDER BY id")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         let rows: Vec<(Id, String)> = rows.collect::<rusqlite::Result<_>>()?;
         Ok(rows

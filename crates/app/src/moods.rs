@@ -21,7 +21,7 @@ pub(crate) fn tool(d: Doing) -> Tool {
         Doing::Editing => Tool::Edit,
         Doing::Reading => Tool::Read,
         Doing::Searching => Tool::Search,
-        Doing::Working | Doing::Thinking | Doing::Writing => Tool::Any,
+        Doing::Working | Doing::Thinking | Doing::Writing | Doing::Waiting => Tool::Any,
     }
 }
 
@@ -279,11 +279,12 @@ pub(crate) fn words(d: Doing, target: &str) -> Option<String> {
         Doing::Editing => "Editing",
         Doing::Reading => "Reading",
         Doing::Searching => "Searching",
+        Doing::Waiting => "Waiting",
     };
     let names = !matches!(d, Doing::Thinking | Doing::Writing);
     Some(match cut(target.trim(), MOST) {
         t if !names || t.is_empty() => verb.into(),
-        t if d == Doing::Searching => format!("Searching for {t}"),
+        t if matches!(d, Doing::Searching | Doing::Waiting) => format!("{verb} for {t}"),
         t => format!("{verb} {t}"),
     })
 }
@@ -348,6 +349,14 @@ mod tests {
             },
             ..Now::default()
         }
+    }
+
+    #[test]
+    fn it_says_what_it_waits_for() {
+        let mut n = now(Doing::Waiting, 0);
+        n.activity.target = "the commit in this folder".into();
+        let s = sentence(&n, "Claude").unwrap();
+        assert_eq!(s, "Waiting for the commit in this folder");
     }
 
     #[test]

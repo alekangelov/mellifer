@@ -14,6 +14,7 @@ use mellifer_core::{
     usd,
 };
 
+use crate::boxes::{MAX_OUTPUT, all_of};
 use crate::own;
 use crate::repair::{self, Repair, Verdict};
 use crate::{Daemon, Result};
@@ -36,6 +37,7 @@ async fn run(dir: &Path, prog: &Path, args: &[&str], timeout: Duration) -> Cmd {
 
 /// Environment variables the proof command may see. Everything else the
 /// daemon inherited (tokens, keys, agent settings) is left out.
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 const TEST_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
 ];
@@ -198,41 +200,34 @@ fn linux_test_command(
     cmd: &str,
     deny: &[PathBuf],
 ) -> std::result::Result<tokio::process::Command, String> {
-    let bwrap = crate::proof::bwrap().ok_or(
-        "bubblewrap is not installed. Install the `bubblewrap` package to have it run here",
-    )?;
-    let empty = d.inner.cfg.home.join("empty");
-    std::fs::write(&empty, "").map_err(|e| e.to_string())?;
     let common = mellifer_worktree::common_dir(repo).ok();
     let home = real_home().unwrap_or_else(|| PathBuf::from("/var/empty"));
-    let args = crate::proof::bwrap_args(&crate::proof::Places {
+    let places = mellifer_keep::proof::Places {
         wt,
         home: &home,
         common: common.as_deref(),
         deny,
-        empty: &empty,
-    });
-    let build = |cmd: &str| {
-        let mut c = std::process::Command::new(&bwrap);
-        c.args(&args).args(["/bin/sh", "-c", cmd]).env_clear();
-        for k in TEST_ENV.iter().filter(|k| **k != "TMPDIR") {
-            if let Some(v) = std::env::var_os(k) {
-                c.env(k, v);
-            }
-        }
-        c.env("CI", "1");
-        c
+        empty: &d.inner.cfg.home.join("empty"),
     };
-    // Some systems don't let bubblewrap make a sandbox (AppArmor, containers).
-    let probe = build("true").output().map_err(|e| e.to_string())?;
-    if !probe.status.success() {
-        let why = String::from_utf8_lossy(&probe.stderr);
-        return Err(format!(
-            "bubblewrap can't make a sandbox here ({})",
-            why.trim().lines().last().unwrap_or("no reason given")
-        ));
+    mellifer_keep::proof::command(&places, cmd).map(Into::into)
+}
+
+/// `cmd` in `wt` with what this computer has for a sandbox. An error says why
+/// it must not be run here.
+pub(crate) fn sandboxed(
+    d: &Daemon,
+    repo: &Path,
+    wt: &Path,
+    cmd: &str,
+) -> std::result::Result<tokio::process::Command, String> {
+    let mut deny = vec![d.inner.cfg.home.clone()];
+    if let Ok(common) = mellifer_worktree::common_dir(repo) {
+        deny.push(common.join("config"));
     }
-    Ok(build(cmd).into())
+    #[cfg(target_os = "linux")]
+    return linux_test_command(d, repo, wt, cmd, &deny);
+    #[cfg(not(target_os = "linux"))]
+    Ok(test_command(wt, cmd, &deny))
 }
 
 /// What the test command said about the merged work.
@@ -241,7 +236,6 @@ enum Proved {
     /// The crew has no test command.
     NoCommand,
     /// This computer can't run it in a sandbox, so it was not run: why.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NoSandbox(String),
     Ran(Cmd),
 }
@@ -250,17 +244,10 @@ async fn prove(d: &Daemon, crew: &Crew, goal: &Goal, wt: &Path) -> Result<Proved
     let Some(cmd) = crew.test_cmd.as_deref().filter(|t| !t.trim().is_empty()) else {
         return Ok(Proved::NoCommand);
     };
-    let mut deny = vec![d.inner.cfg.home.clone()];
-    if let Ok(common) = mellifer_worktree::common_dir(&crew.repo) {
-        deny.push(common.join("config"));
-    }
-    #[cfg(target_os = "linux")]
-    let command = match linux_test_command(d, &crew.repo, wt, cmd, &deny) {
+    let command = match sandboxed(d, &crew.repo, wt, cmd) {
         Ok(c) => c,
         Err(why) => return Ok(Proved::NoSandbox(why)),
     };
-    #[cfg(not(target_os = "linux"))]
-    let command = test_command(wt, cmd, &deny);
     say(
         d,
         goal,
@@ -412,7 +399,7 @@ async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duratio
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     mellifer_sys::isolate(cmd.as_std_mut());
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return Cmd {
@@ -422,19 +409,34 @@ async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duratio
         }
     };
     let pid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => {
-            let mut out = String::from_utf8_lossy(&o.stdout).into_owned();
-            out.push_str(&String::from_utf8_lossy(&o.stderr));
+    // Agents write the tests: one that never stops talking must not fill the
+    // memory all agents share.
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let end = async {
+        tokio::try_join!(
+            all_of(out, MAX_OUTPUT),
+            all_of(err, MAX_OUTPUT),
+            child.wait()
+        )
+    };
+    match tokio::time::timeout(timeout, end).await {
+        Ok(Ok((out, err, status))) => {
+            let mut out = String::from_utf8_lossy(&out).into_owned();
+            out.push_str(&String::from_utf8_lossy(&err));
             Cmd {
-                ok: o.status.success(),
+                ok: status.success(),
                 out,
             }
         }
-        Ok(Err(e)) => Cmd {
-            ok: false,
-            out: e.to_string(),
-        },
+        Ok(Err(e)) => {
+            if let Some(pid) = pid {
+                let _ = mellifer_sys::interrupt_group(pid);
+            }
+            Cmd {
+                ok: false,
+                out: e.to_string(),
+            }
+        }
         Err(_) => {
             if let Some(pid) = pid {
                 let _ = mellifer_sys::interrupt_group(pid);

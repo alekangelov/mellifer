@@ -2371,7 +2371,10 @@ fn proof(v: &MainView, gv: &GoalView, cx: &mut Context<MainView>) -> Stateful<Di
                         .overflow_hidden()
                         .text_ellipsis(),
                 )
-                .child(mono_text(usd(r.cost_usd), 12., DIM).flex_none())
+                .children(
+                    crate::agents::cost(r.agent, r.cost_usd)
+                        .map(|t| mono_text(t, 12., DIM).flex_none()),
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.go(Page::Session, cx);
                     this.select(key.clone(), cx);

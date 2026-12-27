@@ -31,6 +31,7 @@ pub mod access;
 pub mod animations;
 pub mod audit;
 pub mod boxes;
+pub mod changes;
 pub mod connect;
 pub mod crews;
 pub mod goal;
@@ -68,6 +69,8 @@ pub enum Page {
     Search,
     Prompts,
     Schedules,
+    /// What a goal changed (a chat has a tab for it), and the demo of both.
+    Changes,
     /// Every effect side by side, in the demo.
     Animations,
 }
@@ -131,6 +134,7 @@ impl Page {
             Page::Search,
             Page::Prompts,
             Page::Schedules,
+            Page::Changes,
             Page::Animations,
         ];
         all.into_iter()
@@ -149,6 +153,7 @@ pub struct States {
     pub review: review::State,
     pub ship: ship::State,
     pub boxes: boxes::State,
+    pub changes: changes::State,
     pub team: team::State,
     pub usage: usage::State,
     pub access: access::State,
@@ -186,6 +191,11 @@ pub struct Inputs {
     /// command.
     pub crew_model: Entity<InputState>,
     pub crew_test: Entity<InputState>,
+    /// The list of agents in the message box's menu.
+    pub agent_find: Entity<InputState>,
+    /// Settings › Agents: name and command of one of the user's own.
+    pub own_name: Entity<InputState>,
+    pub own_command: Entity<InputState>,
     /// The page text box that has keyboard focus, for its focus border.
     pub focused: Option<gpui::EntityId>,
 }
@@ -220,6 +230,28 @@ impl Inputs {
             cx.subscribe_in(i, window, |this, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     settings::save_crew_text(this, cx);
+                }
+            })
+            .detach();
+        }
+        let agent_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find an agent"));
+        cx.subscribe_in(
+            &agent_find,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.picker_typed(cx),
+                InputEvent::PressEnter { .. } => this.picker_enter(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        let own_name = cx.new(|cx| InputState::new(window, cx).placeholder("My agent"));
+        let own_command =
+            cx.new(|cx| InputState::new(window, cx).placeholder("program --with arguments"));
+        for i in [&own_name, &own_command] {
+            cx.subscribe_in(i, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    settings::agents::save(this, cx);
                 }
             })
             .detach();
@@ -287,6 +319,7 @@ impl Inputs {
         // The focus border (`.fi:focus`).
         for i in [&name, &search, &invite, &crew_model, &crew_test]
             .into_iter()
+            .chain([&agent_find, &own_name, &own_command])
             .chain(crew.iter())
             .chain(bx.all())
             .chain(lib.all())
@@ -321,6 +354,9 @@ impl Inputs {
             form,
             crew_model,
             crew_test,
+            agent_find,
+            own_name,
+            own_command,
             focused: None,
         }
     }
@@ -371,6 +407,7 @@ pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElemen
         Page::Search => search::render(v, cx),
         Page::Prompts => prompts::render(v, cx),
         Page::Schedules => schedules::render(v, cx),
+        Page::Changes => changes::render(v, cx),
         Page::Animations => animations::render(v, cx),
     }
 }

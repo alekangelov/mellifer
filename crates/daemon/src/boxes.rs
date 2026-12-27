@@ -22,6 +22,7 @@ use mellifer_core::remote::{
     ssh_options, ssh_options_plain, validate_box_name, validate_destination,
 };
 use mellifer_core::{Agent, BoxCheck, BoxHost, Crew};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{Daemon, Error, Result};
 
@@ -29,6 +30,9 @@ use crate::{Daemon, Error, Result};
 pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long setup, commit and clean-up commands on a box may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(300);
+/// The most that is read of what a command on a box says. The longest honest
+/// answer is a list of files.
+pub(crate) const MAX_OUTPUT: u64 = 64 << 20;
 /// ssh's exit status when it couldn't connect (or the remote side died).
 const SSH_FAILED: i32 = 255;
 
@@ -151,15 +155,39 @@ pub(crate) fn checked(host: &BoxHost) -> Result<()> {
     validate_destination(&host.destination).map_err(|e| Error::Invalid(e.0))
 }
 
-/// Run a command (ssh or git) with a timeout. On timeout the process group
-/// gets SIGINT, never SIGTERM.
-pub(crate) async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout: Duration) -> Out {
+/// Everything `from` says, or an error when that is more than `max`.
+pub(crate) async fn all_of(
+    from: Option<impl AsyncRead + Unpin>,
+    max: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    if let Some(f) = from {
+        f.take(max + 1).read_to_end(&mut all).await?;
+    }
+    if all.len() as u64 > max {
+        return Err(std::io::Error::other("it said more than it may"));
+    }
+    Ok(all)
+}
+
+/// Run a command (ssh or git) with a timeout. On timeout, and when it never
+/// stops talking, the process group gets SIGINT, never SIGTERM.
+pub(crate) async fn run(cmd: tokio::process::Command, input: Stdio, timeout: Duration) -> Out {
+    run_up_to(cmd, input, timeout, MAX_OUTPUT).await
+}
+
+async fn run_up_to(
+    mut cmd: tokio::process::Command,
+    input: Stdio,
+    timeout: Duration,
+    max: u64,
+) -> Out {
     cmd.stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false);
     mellifer_sys::isolate(cmd.as_std_mut());
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return Out {
@@ -170,17 +198,24 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, input: Stdio, timeout:
         }
     };
     let pid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => Out {
-            code: o.status.code(),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let end = async { tokio::try_join!(all_of(out, max), all_of(err, max), child.wait()) };
+    match tokio::time::timeout(timeout, end).await {
+        Ok(Ok((out, err, status))) => Out {
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
         },
-        Ok(Err(e)) => Out {
-            code: None,
-            stdout: String::new(),
-            stderr: e.to_string(),
-        },
+        Ok(Err(e)) => {
+            if let Some(pid) = pid {
+                let _ = mellifer_sys::interrupt_group(pid);
+            }
+            Out {
+                code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+            }
+        }
         Err(_) => {
             if let Some(pid) = pid {
                 let _ = mellifer_sys::interrupt_group(pid);
@@ -627,5 +662,25 @@ mod tests {
         let link = t.path().join("link");
         std::os::unix::fs::symlink(&mine, &link).unwrap();
         assert!(!private_dir(&link), "a symlink is not ours");
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_that_says_too_much_is_an_error() {
+        let git = || {
+            let mut c = tokio::process::Command::new("git");
+            c.arg("--version");
+            c
+        };
+        let wait = Duration::from_secs(20);
+        let all = run_up_to(git(), Stdio::null(), wait, 1000).await;
+        assert!(all.code == Some(0) && all.stdout.starts_with("git version"));
+        let cut = run_up_to(git(), Stdio::null(), wait, 5).await;
+        assert_eq!((cut.code, &cut.stdout[..]), (None, ""));
+        assert!(cut.stderr.contains("more than it may"), "{}", cut.stderr);
     }
 }

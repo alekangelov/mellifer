@@ -45,7 +45,17 @@ pub fn parts(e: &Value) -> Vec<Said> {
             }
             out.extend(trimmed(&e["text"]).map(Said::User));
         }
-        Some(BRANCHED | "mellifer_moved") => out.extend(trimmed(&e["text"]).map(Said::Note)),
+        Some(BRANCHED | "mellifer_moved" | "mellifer_looked_over" | crate::asks::NOTE) => {
+            out.extend(trimmed(&e["text"]).map(Said::Note))
+        }
+        Some(crate::asks::ASKED) => {
+            if let Ok(q) = serde_json::from_value::<crate::asks::Question>(e.clone()) {
+                out.push(Said::Note(q.words()));
+            }
+        }
+        Some(crate::asks::ANSWERED) => {
+            out.extend(trimmed(&e["name"]).map(|n| Said::Note(format!("Answered: {n}"))));
+        }
         // What a subagent says is not part of the conversation.
         Some("assistant") if e["parent_tool_use_id"].is_null() => {
             let blocks = e.pointer("/message/content").and_then(Value::as_array);

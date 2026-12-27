@@ -14,9 +14,12 @@ const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
 const LIMIT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":@RESET@,"isUsingOverage":false}}"#;
 const HIT: &str = r#"{"type":"result","subtype":"success","is_error":true,"result":"limit","session_id":"s1","total_cost_usd":@TOTAL@}"#;
 
+#[cfg(windows)]
+mod fake;
+
 /// Hits the limit on every call and logs its arguments. Each call costs $0.25;
-/// like claude's, the total it gives covers the whole session. A compiled
-/// program, because Windows can't pass a prompt of several lines to a `.cmd`.
+/// like claude's, the total it gives covers the whole session. On Windows it
+/// is started as npm installs it.
 fn fake_claude(dir: &Path, reset: i64) -> PathBuf {
     let src = dir.join("fake.rs");
     let limit = LIMIT.replace("@RESET@", &reset.to_string());
@@ -39,6 +42,8 @@ fn main() {{
     let exe = dir.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
     let built = Command::new("rustc").arg(&src).arg("-o").arg(&exe).status();
     assert!(built.unwrap().success());
+    #[cfg(windows)]
+    let exe = fake::npm(&exe);
     exe
 }
 

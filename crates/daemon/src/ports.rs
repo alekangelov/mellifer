@@ -342,11 +342,18 @@ async fn start_tunnel(d: &Daemon, host: &BoxHost, f: &Fwd) -> Result<Child> {
     if let Some(err) = child.stderr.take() {
         let last = last.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                if !l.trim().is_empty() {
-                    *lock(&last) = l;
+            let mut err = BufReader::new(err);
+            let mut l = Vec::new();
+            // It lives as long as the tunnel, so no line may grow for ever.
+            while matches!(
+                (&mut err).take(MAX_LINE).read_until(b'\n', &mut l).await,
+                Ok(1..)
+            ) {
+                let text = String::from_utf8_lossy(&l);
+                if !text.trim().is_empty() {
+                    *lock(&last) = text.trim().to_string();
                 }
+                l.clear();
             }
         });
     }

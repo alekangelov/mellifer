@@ -7,8 +7,10 @@
 //! for the bytes it doesn't have yet.
 //!
 //! Modes: `run` for agents (stdin, stdout and exit code are the command's;
-//! `{"type":"mellifer_link","state":…}` lines tell of the connection) and
-//! `term` for terminals (stdin takes [`frame`]s, stderr tells of the
+//! `{"type":"mellifer_link","state":…}` lines tell of the connection),
+//! `talk` for agents that are answered while they run (the same, but their
+//! input only ends with [`TALK_END`]: when who talks to them is killed, they
+//! wait for the next one) and `term` for terminals (stdin takes [`frame`]s, stderr tells of the
 //! connection). The end of a terminal's stdin leaves the shell running;
 //! [`frame::HANG`] ends it.
 
@@ -37,6 +39,9 @@ pub const EXIT_GONE: i32 = 98;
 pub const EXIT_PLAIN: i32 = 97;
 /// ssh's own exit code when it could not connect.
 pub const EXIT_SSH: i32 = 255;
+
+/// The last byte of a `talk`'s input. JSON never holds it.
+pub const TALK_END: u8 = 4;
 
 /// The stderr lines of a terminal's link.
 pub const LOST: &str = "mellifer-link: lost";
@@ -69,14 +74,32 @@ fn helper_for(dir: &Path, uname: &str) -> Option<PathBuf> {
 
 /// Names the helpers by what is in them: another build is another file on the
 /// box, and what runs under the old one is left alone.
+///
+/// Every call to a box needs it, so it is remembered while the files are the
+/// same.
 fn version(dir: &Path) -> String {
+    type Seen = Option<(u64, SystemTime)>;
+    static LAST: Mutex<Option<(PathBuf, [Seen; 2], String)>> = Mutex::new(None);
+    let files = ["x86_64", "aarch64"].map(|a| dir.join(format!("mellifer-box-{a}")));
+    let seen = files.each_ref().map(|f| {
+        let m = std::fs::metadata(f).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    });
+    if let Some((d, s, v)) = &*lock(&LAST)
+        && d == dir
+        && *s == seen
+    {
+        return v.clone();
+    }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for arch in ["x86_64", "aarch64"] {
-        for b in std::fs::read(dir.join(format!("mellifer-box-{arch}"))).unwrap_or_default() {
+    for f in &files {
+        for b in std::fs::read(f).unwrap_or_default() {
             h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    format!("{h:016x}")
+    let v = format!("{h:016x}");
+    *lock(&LAST) = Some((dir.into(), seen, v.clone()));
+    v
 }
 
 fn quote(s: &str) -> String {
@@ -85,6 +108,7 @@ fn quote(s: &str) -> String {
 
 struct Spec {
     term: bool,
+    talk: bool,
     helpers: PathBuf,
     id: String,
     from: String,
@@ -114,6 +138,7 @@ impl Spec {
         }
         Some(Spec {
             term: mode == "term",
+            talk: mode == "talk",
             helpers: helpers.into(),
             id: id.clone(),
             from: from.clone(),
@@ -182,7 +207,7 @@ impl Spec {
             // ssh says why it ended early.
             let _ = i.write_all(&bytes);
         }
-        let out = c.wait_with_output()?;
+        let out = finish(c)?;
         if out.status.success() {
             return Ok(());
         }
@@ -199,6 +224,7 @@ fn one_call(helpers: &Path, ssh: &[String], args: &[&str]) -> Option<(Spec, Stri
     let [bin, to @ ..] = ssh else { return None };
     let s = Spec {
         term: false,
+        talk: false,
         helpers: helpers.into(),
         id: String::new(),
         from: String::new(),
@@ -245,7 +271,7 @@ pub fn call(
             .stdout(output)
             .stderr(Stdio::piped())
             .spawn()
-            .and_then(Child::wait_with_output)
+            .and_then(finish)
             .map_err(text)?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
@@ -450,7 +476,7 @@ impl Input {
     }
 }
 
-fn read_input(term: bool, input: &Mutex<Input>) {
+fn read_input(term: bool, talk: bool, input: &Mutex<Input>) {
     let mut stdin = io::stdin().lock();
     if term {
         while let Ok(Some((k, d))) = frame::read(&mut stdin) {
@@ -475,8 +501,15 @@ fn read_input(term: bool, input: &Mutex<Input>) {
     let mut buf = vec![0; CHUNK];
     loop {
         match stdin.read(&mut buf) {
+            Ok(n) if talk && buf[..n].contains(&TALK_END) => {
+                let end = buf[..n].iter().position(|b| *b == TALK_END);
+                lock(input).add(&buf[..end.unwrap_or(n)]);
+                break;
+            }
             Ok(n) if n > 0 => lock(input).add(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Nobody is there to talk to it. What it does goes on.
+            _ if talk => std::process::exit(0),
             _ => break,
         }
     }
@@ -506,6 +539,47 @@ impl Drop for Conn {
         let _ = self.ssh.wait();
     }
 }
+
+/// The most a command on a box may answer. A box can say anything, and what
+/// is read here is the memory of the service that runs all agents.
+const MAX_ANSWER: u64 = 32 << 20;
+
+/// Like [`Child::wait_with_output`], with an end: a box that says more than
+/// [`MAX_ANSWER`] is hung up on. Of stderr the start is kept.
+pub fn finish(c: Child) -> io::Result<std::process::Output> {
+    finish_at(c, MAX_ANSWER)
+}
+
+fn finish_at(mut c: Child, max: u64) -> io::Result<std::process::Output> {
+    drop(c.stdin.take());
+    let said = c.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = (&mut r).take(MAX_ERR).read_to_end(&mut all);
+            // Read on, or it waits for us for ever.
+            let _ = io::copy(&mut r, &mut io::sink());
+            all
+        })
+    });
+    let mut stdout = Vec::new();
+    if let Some(r) = c.stdout.take() {
+        let read = r.take(max + 1).read_to_end(&mut stdout);
+        if read.is_err() || stdout.len() as u64 > max {
+            let _ = c.kill();
+            let _ = c.wait();
+            read?;
+            return Err(io::Error::other("the box said more than it may"));
+        }
+    }
+    let status = c.wait()?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: said.and_then(|t| t.join().ok()).unwrap_or_default(),
+    })
+}
+
+const MAX_ERR: u64 = 1 << 20;
 
 /// Keeps the end of what ssh says on stderr.
 fn listen(mut r: impl Read + Send + 'static) -> Arc<Mutex<String>> {
@@ -657,8 +731,8 @@ fn keep(s: &Spec) -> io::Result<i32> {
         ..Input::default()
     }));
     {
-        let (input, term) = (input.clone(), s.term);
-        std::thread::spawn(move || read_input(term, &input));
+        let (input, term, talk) = (input.clone(), s.term, s.talk);
+        std::thread::spawn(move || read_input(term, talk, &input));
     }
     let mut stdout = io::stdout();
     let mut tell = Teller {
@@ -809,6 +883,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_box_that_says_too_much_is_hung_up_on() {
+        let git = || {
+            Command::new("git")
+                .arg("--version")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let all = finish(git()).unwrap();
+        assert!(all.status.success() && all.stdout.starts_with(b"git version"));
+        let e = finish_at(git(), 5).unwrap_err();
+        assert!(e.to_string().contains("more than it may"), "{e}");
+    }
+
+    #[test]
+    fn another_helper_is_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = version(dir.path());
+        std::fs::write(dir.path().join("mellifer-box-x86_64"), "one").unwrap();
+        let one = version(dir.path());
+        assert_ne!(none, one);
+        assert_eq!(one, version(dir.path()));
+        std::fs::write(dir.path().join("mellifer-box-x86_64"), "three").unwrap();
+        assert_ne!(one, version(dir.path()));
+    }
+
+    #[test]
     fn input_is_sent_again_from_what_the_box_has() {
         let (to, sent) = channel();
         let mut i = Input {
@@ -843,7 +945,11 @@ mod tests {
         assert!(helper_for(d.path(), "Linux aarch64").is_none(), "no file");
         assert!(helper_for(d.path(), "Darwin arm64").is_none());
         let v = version(d.path());
-        std::fs::write(d.path().join("mellifer-box-x86_64"), b"y").unwrap();
+        let mut f = std::fs::File::create(d.path().join("mellifer-box-x86_64")).unwrap();
+        f.write_all(b"y").unwrap();
+        // The clock of the disk may not have moved since the first one.
+        let later = SystemTime::now() + Duration::from_secs(1);
+        f.set_modified(later).unwrap();
         assert_ne!(v, version(d.path()));
     }
 

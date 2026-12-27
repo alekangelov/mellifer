@@ -635,6 +635,11 @@ pub fn main() -> i32 {
         // It says what is wrong in its answer.
         return i32::from(crate::files::main(rest).is_err());
     }
+    if let Some(("review", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        crate::review::main(&rest);
+        return 0;
+    }
     let cut = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let cmd = args.get(cut + 1..).unwrap_or_default();
     let head: Vec<&str> = args[..cut].iter().map(String::as_str).collect();

@@ -22,7 +22,7 @@ use mellifer_core::probe::{HELLO, PONG, answered, check_script, facts_script};
 use mellifer_core::remote::{sh_c, ssh_options_plain, validate_box_name, validate_destination};
 use mellifer_core::{BoxCheck, BoxHost};
 use mellifer_protocol::{ConnectView, StepState, StepView};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use crate::boxes::{self, Out};
@@ -134,7 +134,14 @@ fn read_lines(from: impl AsyncRead + Unpin + Send + 'static, err: bool, tx: mpsc
         let mut r = BufReader::new(from);
         let mut buf = Vec::new();
         // Not `lines()`: ssh on Windows doesn't always write UTF-8.
-        while matches!(r.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+        // A line without an end comes in pieces, not all at once.
+        while matches!(
+            (&mut r)
+                .take(MAX_TEXT as u64)
+                .read_until(b'\n', &mut buf)
+                .await,
+            Ok(1..)
+        ) {
             let l = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
             if tx

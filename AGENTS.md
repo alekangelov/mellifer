@@ -41,6 +41,7 @@ so change rules here. What works, what doesn't and what's next: `docs/STATUS.md`
 | `protocol` | JSON-RPC types and the client, over `~/.mellifer/d.sock` | |
 | `daemon` | `melliferd`: scheduler, crews, chats, boxes, merge, proof, PR | know about UI |
 | `runner-claude`, `runner-codex` | start the agent, parse its events, stop it | fail on unknown events |
+| `runner-acp` | the same for every agent that speaks the Agent Client Protocol; hands out its questions | answer a question by itself, offer files or terminals |
 | `worktree` | git worktrees and the checks that make them safe to run git in | |
 | `box-hetzner` | rent and release servers on the user's own account | log the token |
 | `sys` | everything that differs between macOS, Linux and Windows | |
@@ -52,7 +53,8 @@ so change rules here. What works, what doesn't and what's next: `docs/STATUS.md`
 `sys` is the only crate with `unsafe`. Elsewhere, OS differences go through it, not new `cfg`s.
 
 In the daemon: `lifecycle.rs` is goal → plan → workers → merge, `exec.rs` one run, `merge.rs`
-merge, proof and PR, `limits.rs` usage limits, `chats.rs` chats without a crew, `boxes.rs` and
+merge, proof and PR, `agents.rs` which agents there are, `acp.rs` one answer of a protocol agent and
+its questions, `limits.rs` usage limits, `chats.rs` chats without a crew, `boxes.rs` and
 `ports.rs` ssh. In the app: one file per page in `pages/`, `live.rs` is the daemon connection.
 
 ## Easy to get wrong

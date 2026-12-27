@@ -3,6 +3,7 @@
 use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, parse_chat};
 use mellifer_protocol::files::TransferParams;
 use mellifer_protocol::phone::PhoneOnParams;
+use mellifer_protocol::review;
 use mellifer_protocol::{
     APP_ERROR, AgentOptionsParams, AwayParams, BoxAddParams, BoxAutoPortsParams, BoxConnectParams,
     BoxConnectingParams, BoxForwardParams, BoxNameParams, BoxReleaseParams, BoxRentParams,
@@ -192,6 +193,16 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             ok(catalog::files(d, p.id).await?)
         }
         method::PROJECT_CHANGES => ok(box_files::changes(d, params(p)?).await?),
+        review::method::LOOK => ok(crate::review::look(d, params(p)?).await?),
+        review::method::COMMENT => ok(crate::review::comment(d, params(p)?)?),
+        review::method::SEEN => ok(crate::review::seen(d, params(p)?)?),
+        review::method::UNDO => ok(crate::acts::undo(d, params(p)?).await?),
+        review::method::REDO => ok(crate::acts::redo(d, params(p)?).await?),
+        review::method::COMMIT => ok(crate::acts::commit(d, params(p)?).await?),
+        review::method::PROVE => ok(crate::prove::prove(d, params(p)?).await?),
+        review::method::PROOF => ok(crate::prove::follow(d, params(p)?).await?),
+        review::method::SECOND_LOOK => ok(crate::second_look::second_look(d, params(p)?).await?),
+        review::method::SEND => ok(crate::review::send(d, params(p)?).await?),
         method::FILE_READ => ok(box_files::read(d, params(p)?).await?),
         method::FILE_SAVE => ok(box_files::save(d, params(p)?).await?),
         method::FILE_DIFF => ok(box_files::diff(d, params(p)?).await?),
@@ -224,11 +235,15 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
         }
         method::SESSION_EVENTS => {
             let p: SessionEventsParams = params(p)?;
+            if p.after_seq == 0 {
+                crate::carry::opened(d, p.id);
+            }
             ok(chats::feed(d, p.id, p.after_seq, p.limit.min(5000))?)
         }
         method::SESSION_SEEN => {
             let p: SessionSeenParams = params(p)?;
             d.db(|s| s.see_chat(p.id, p.end))?;
+            crate::carry::opened(d, p.id);
             ok(true)
         }
         method::AWAY => {
@@ -254,6 +269,12 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
         method::BOX_RELEASE => {
             let p: BoxReleaseParams = params(p)?;
             ok(rent::release(d, p).await?)
+        }
+        _ if m.starts_with("agents.") || m == mellifer_protocol::agents::ANSWER => {
+            match crate::agents::handle(d, m, &p).await {
+                Some(r) => r,
+                None => handle(d, m, p),
+            }
         }
         _ => match crate::library::handle(d, m, &p).await {
             Some(r) => r,
@@ -345,6 +366,7 @@ pub fn status_info(d: &Daemon) -> Result<StatusInfo, Error> {
         library: crate::library::view(d)?,
         chats_now: chats::now(d)?,
         runs_now: crate::now::runs(d),
+        questions: crate::acp::questions(d),
     })
 }
 
@@ -362,6 +384,7 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
             c.test_cmd = p.test_cmd.filter(|s| !s.trim().is_empty());
             c.model = p.model.filter(|s| !s.trim().is_empty());
             c.agent = p.agent.unwrap_or_default();
+            crate::agents::for_crew(c.agent)?;
             if let Some(v) = p.checkin_minutes {
                 c.checkin_minutes = v.max(1);
             }
@@ -388,6 +411,9 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
         })?),
         method::CREW_UPDATE => {
             let p: CrewUpdateParams = params(p)?;
+            if let Some(a) = p.agent {
+                crate::agents::for_crew(a)?;
+            }
             let crew = d.db(|s| {
                 let mut c = s
                     .crew_by_name(&p.name)?

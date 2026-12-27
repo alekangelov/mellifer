@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod autostart;
+pub mod program;
+pub mod spot;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -29,6 +31,22 @@ pub use uds_windows::{UnixListener, UnixStream};
 /// Native Windows has neither claude's sandbox nor `sandbox-exec`: there they
 /// run with the user's own access (codex has its own Windows sandbox).
 pub const LOCAL_SANDBOX: bool = !cfg!(windows);
+
+/// Whether `a.txt` and `A.txt` are one file, as a rule.
+pub const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The folder of hooks for git to have none, and the setting for it. Nothing
+/// can be made in there: git-lfs puts its hooks into the folder it is told,
+/// and takes `/dev/null` on Windows for one in the user's project.
+#[cfg(not(windows))]
+pub const NO_HOOKS: (&str, &str) = ("/dev/null", "core.hooksPath=/dev/null");
+#[cfg(windows)]
+pub const NO_HOOKS: (&str, &str) = ("NUL", "core.hooksPath=NUL");
+
+/// How many bytes this user can still write where the folder `dir` is.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    os::free_space(dir)
+}
 
 /// Whether the system's `ssh` can share one connection (ControlMaster).
 /// Windows OpenSSH can't.
@@ -88,9 +106,19 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
 /// Start `cmd` apart from the user's terminal, so a Ctrl-C there doesn't
 /// reach it: its own process group on Unix, its own hidden console on Windows.
 /// Processes started this way can be stopped with [`interrupt`].
+///
+/// Agents start here, so what is only for Mellifer is taken out of their
+/// environment: see [`OUR_SECRETS`].
 pub fn isolate(cmd: &mut Command) -> &mut Command {
+    for name in OUR_SECRETS {
+        cmd.env_remove(name);
+    }
     os::isolate(cmd)
 }
+
+/// Variables that hold a secret the service needs and nothing it starts does.
+/// With the Hetzner token an agent could rent servers, or delete them.
+pub const OUR_SECRETS: [&str; 1] = ["HCLOUD_TOKEN"];
 
 /// Keep a short helper command (git, ssh) from flashing a console window when
 /// the app starts it. Does nothing on Unix.
@@ -110,6 +138,12 @@ pub fn interrupt(pid: u32) -> io::Result<()> {
 /// reaches every process on that console.
 pub fn interrupt_group(pid: u32) -> io::Result<()> {
     os::interrupt_group(pid)
+}
+
+/// End what [`isolate`] started, with everything it started in turn. For test
+/// commands that go on after [`interrupt_group`], never for agents.
+pub fn end_group(pid: u32) {
+    os::end_group(pid);
 }
 
 /// End the process `pid` at once, if it is a `name` and not another program
@@ -214,6 +248,17 @@ mod tests {
         assert_eq!(stem.to_lowercase(), name);
         end_stuck(child.id(), &stem).unwrap();
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn what_we_start_does_not_get_our_secrets() {
+        let mut c = Command::new("agent");
+        c.env("HCLOUD_TOKEN", "x").env("OTHER", "y");
+        isolate(&mut c);
+        let all: Vec<_> = c.get_envs().collect();
+        // Named without a value: also not taken over from the service.
+        assert!(all.contains(&("HCLOUD_TOKEN".as_ref(), None)));
+        assert!(all.contains(&("OTHER".as_ref(), Some("y".as_ref()))));
     }
 
     #[test]

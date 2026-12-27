@@ -3,6 +3,8 @@
 
 use std::f32::consts::{PI, TAU};
 
+use std::cell::Cell;
+
 use gpui::{
     App, Bounds, ContentMask, Hsla, Path, PathBuilder, Pixels, Point, Window, point, px, size,
 };
@@ -11,6 +13,12 @@ use super::field::{breath, hash, smooth};
 use super::sprite::{Shape, put};
 use super::{Mood, Tool, hot, tint};
 use crate::{color, hsla};
+
+thread_local! {
+    /// How strong bent lines are. They can't be blurred, so they go out where
+    /// all else gets soft.
+    pub(super) static BENT: Cell<f32> = const { Cell::new(1.) };
+}
 
 /// Corner `i` of a hexagon with a corner at the top, clockwise from there.
 fn corner(mid: Point<Pixels>, r: f32, i: usize) -> Point<Pixels> {
@@ -62,7 +70,7 @@ pub(crate) fn mark(
     let light = |from: f32, len: f32, k: f32, window: &mut Window| {
         let w = (d * 0.13).max(1.4);
         if let Some(p) = run(mid, r * 0.88, from.rem_euclid(6.), len, w) {
-            window.paint_path(p, a(acc, k));
+            window.paint_path(p, a(acc, k * BENT.get()));
         }
     };
     let hex = |at: Point<Pixels>, k: f32, c: Hsla, window: &mut Window| {

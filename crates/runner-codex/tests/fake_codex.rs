@@ -3,7 +3,6 @@
 //! No network and no real `codex` needed.
 #![cfg(unix)] // the fake agent is a shell script
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,8 +13,7 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/codex")
 }
 
-/// A `codex` that runs the fake server on `fixture`. Written under a temp
-/// name and renamed into place, so a parallel test can't hit ETXTBSY.
+/// A `codex` that runs the fake server on `fixture`. Made with [`runnable`].
 fn fake_codex(dir: &Path, fixture: &str) -> PathBuf {
     let tmp = dir.join(".codex.tmp");
     std::fs::write(
@@ -28,7 +26,7 @@ fn fake_codex(dir: &Path, fixture: &str) -> PathBuf {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runnable(&tmp);
     let path = dir.join("codex");
     std::fs::rename(&tmp, &path).unwrap();
     path
@@ -276,4 +274,14 @@ async fn mismatched_request_fails_loudly() {
     assert_eq!(out.exit_code, Some(3));
     assert!(out.stderr.contains("expected"), "{}", out.stderr);
     assert!(out.error_text().unwrap().contains("got"));
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

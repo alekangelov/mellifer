@@ -9,7 +9,7 @@ use gpui::{
     ClickEvent, Context, Div, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, relative,
 };
-use mellifer_core::{Id, SessionKind};
+use mellifer_core::Id;
 use mellifer_protocol::files::{Transfer, on_box};
 use mellifer_protocol::method;
 use mellifer_ui::{c, color::*, icon, mono_text, px, rd, text};
@@ -257,9 +257,7 @@ fn ended(v: &mut MainView, n: u64, t: Transfer, cx: &mut Context<MainView>) {
 /// message goes in it; anything else is sent to the box first.
 pub fn attach(v: &mut MainView, on: String, path: PathBuf, cx: &mut Context<MainView>) {
     let (chat, pane) = (v.model.selected.clone(), v.panes.cur);
-    let codex = v
-        .chat_target()
-        .is_some_and(|t| t.kind == SessionKind::Codex);
+    let no_pdfs = v.chat_target().is_some_and(|t| !v.can(t.kind).pdfs);
     let stamp = v.stamp("image");
     v.comp.reading += 1;
     cx.notify();
@@ -269,7 +267,7 @@ pub fn attach(v: &mut MainView, on: String, path: PathBuf, cx: &mut Context<Main
         if !p.is_file() {
             return Err(Some("only files can be sent, not folders"));
         }
-        if codex && pdf {
+        if no_pdfs && pdf {
             return Err(None);
         }
         crate::composer::read_file(&p, &stamp).map_err(|_| None)

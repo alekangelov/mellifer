@@ -19,10 +19,11 @@ use crate::{Dot, color, hsla, px, sans, text, theme, ts};
 
 mod field;
 mod layer;
+pub(crate) mod light;
 mod marks;
 mod sprite;
 
-pub use layer::{Layer, begin};
+pub use layer::{Layer, begin, part};
 
 use layer::{Slot, What, leave};
 
@@ -200,7 +201,15 @@ pub fn comb(id: impl Hash, mood: Mood, n: usize, d: f32, level: f32) -> Canvas<(
 /// large as the light may reach. Give the box itself an [`edge`] with the
 /// same `id`.
 pub fn stage(id: impl Hash, scene: Scene) -> Canvas<()> {
-    slot(key(("stage", id)), 1., What::Stage(scene)).absolute()
+    let key = key(("stage", id));
+    canvas(
+        |_, _, _| (),
+        move |at, (), window, cx| {
+            crate::glass::under(at, window, cx);
+            leave_at(key, 1., What::Stage(scene), at, window, cx);
+        },
+    )
+    .absolute()
 }
 
 /// The edge of the box with corners of `round` that a [`stage`] is around.
@@ -264,12 +273,25 @@ fn leave_at(
 /// The first child of something that floats over the window: what is below it
 /// isn't drawn on top of it.
 pub fn cover() -> Canvas<()> {
-    canvas(|_, _, _| (), |at, (), _, _| layer::cover(at))
+    canvas(|_, _, _| (), |at, (), window, _| layer::cover(at, window))
         .absolute()
         .top_0()
         .left_0()
         .right_0()
         .bottom_0()
+}
+
+/// What is left in the feed for the layer gets softer down `at` too. From
+/// there to `end` the message box hides it; what is further down is not of
+/// this pane.
+pub(crate) fn haze(
+    at: Bounds<Pixels>,
+    end: Pixels,
+    most: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    leave_at(0, 1., What::Haze { most, end }, at, window, cx);
 }
 
 /// One line of text with light running over its letters.

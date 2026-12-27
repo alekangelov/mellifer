@@ -39,7 +39,7 @@ const REMEMBER: Duration = Duration::from_secs(120);
 
 /// ssh to `host`: the program, options and destination. `own`: not over a
 /// shared connection that may be dead already.
-fn ssh(d: &Daemon, host: &BoxHost, own: bool) -> Vec<String> {
+pub(crate) fn ssh(d: &Daemon, host: &BoxHost, own: bool) -> Vec<String> {
     let mut v = vec![d.inner.cfg.ssh_bin.to_string_lossy().into_owned()];
     if own {
         v.extend(["-o".into(), "ControlPath=none".into()]);
@@ -62,7 +62,7 @@ fn place(d: &Daemon, project: Id) -> Result<(Project, BoxHost)> {
 }
 
 /// In words for the user.
-fn words(host: &BoxHost, t: Trouble) -> String {
+pub(crate) fn words(host: &BoxHost, t: Trouble) -> String {
     match t {
         Trouble::Said(s) => printable(&s, 300),
         Trouble::Cut(s) => {
@@ -88,13 +88,37 @@ async fn ask<T: Send + 'static>(
     input: Vec<u8>,
     read: impl Fn(&mut Reply<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
 ) -> std::result::Result<T, Trouble> {
+    ask_until(d, host, args, input, Arc::default(), read).await
+}
+
+/// Like [`ask`], until `stop` hangs up.
+pub(crate) async fn ask_until<T: Send + 'static>(
+    d: &Daemon,
+    host: &BoxHost,
+    args: Vec<String>,
+    input: Vec<u8>,
+    stop: Arc<Stop>,
+    read: impl Fn(&mut Reply<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
+) -> std::result::Result<T, Trouble> {
+    call(d, host, "files", args, input, stop, read).await
+}
+
+/// The same for any `verb` of the helper that answers with a [`Reply`].
+pub(crate) async fn call<T: Send + 'static>(
+    d: &Daemon,
+    host: &BoxHost,
+    verb: &'static str,
+    args: Vec<String>,
+    input: Vec<u8>,
+    stop: Arc<Stop>,
+    read: impl Fn(&mut Reply<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
+) -> std::result::Result<T, Trouble> {
     let ssh = ssh(d, host, false);
     let job = tokio::task::spawn_blocking(move || {
-        let args: Vec<&str> = ["files"]
+        let args: Vec<&str> = [verb]
             .into_iter()
             .chain(args.iter().map(String::as_str))
             .collect();
-        let stop = Stop::default();
         link::talk(&link::helper_dir(), &ssh, &args, &stop, |mut to, from| {
             // When this fails, the answer says why.
             let _ = to.write_all(&input);
@@ -531,7 +555,7 @@ fn put_plain(
     let mut to = c.stdin.take().ok_or_else(|| said("no pipe"))?;
     let sent = copy(file, &mut to, 0, was, job);
     drop(to);
-    let out = c.wait_with_output().map_err(|e| said(&e.to_string()))?;
+    let out = link::finish(c).map_err(|e| said(&e.to_string()))?;
     let (text, err) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

@@ -54,6 +54,8 @@ pub enum Action {
         kind: SessionKind,
         text: String,
     },
+    /// What to do to get an agent that isn't here.
+    Agent(Agent),
     /// Delete a chat or close a terminal, with Undo.
     Remove {
         key: String,
@@ -212,6 +214,9 @@ fn here(m: &Model, hides: &dyn Fn(&str) -> bool) -> Option<(Id, String)> {
         .map(|p| (p.project.id, p.project.name.clone()))
 }
 
+/// This many agents are listed before anything is typed.
+const AGENTS: usize = 4;
+
 /// Every palette item for the current model. `agent` is who the next chat is
 /// with; what `hides` says is being deleted is left out.
 fn items(m: &Model, agent: SessionKind, keys: &State, hides: &dyn Fn(&str) -> bool) -> Vec<Item> {
@@ -232,15 +237,17 @@ fn items(m: &Model, agent: SessionKind, keys: &State, hides: &dyn Fn(&str) -> bo
 
     let here = here(m, hides).filter(|_| !m.demo);
     if let Some((project, name)) = &here {
-        for kind in [
-            SessionKind::Claude,
-            SessionKind::Codex,
-            SessionKind::Terminal,
-        ] {
-            let what = match kind {
-                SessionKind::Terminal => "terminal".to_string(),
-                k => format!("{} chat", agent_label(k)),
-            };
+        let projects = m.fleet.as_deref().map_or(&[][..], |f| &f.projects);
+        let place = projects.iter().find(|p| p.project.id == *project);
+        let place = place.map_or("", crate::agents::place_of);
+        let (on, off) = crate::agents::sorted(place, projects);
+        let all = on.iter().map(|a| {
+            let what = if a.agent.can.chat { " chat" } else { "" };
+            let what = format!("{}{what}", a.agent.name);
+            (SessionKind::from(a.agent.id), what)
+        });
+        let terminal = (SessionKind::Terminal, "terminal".to_string());
+        for (ix, (kind, what)) in all.chain([terminal]).enumerate() {
             let start = Action::Start {
                 project: *project,
                 kind,
@@ -250,7 +257,18 @@ fn items(m: &Model, agent: SessionKind, keys: &State, hides: &dyn Fn(&str) -> bo
                 mark: Mark::of(kind),
                 words: if kind.is_chat() { "" } else { "shell console" }.into(),
                 keys: keys::for_new(keys, kind, agent),
+                // With many, the others are found by typing.
+                quiet: ix >= AGENTS && kind.is_chat(),
                 ..Item::new("Start", "", &format!("New {what} in {name}"), start)
+            });
+        }
+        for a in &off {
+            let what = format!("{}: how to get it", a.agent.name);
+            v.push(Item {
+                mark: Mark::Agent(a.agent.id),
+                words: format!("install agent {}", a.agent.maker),
+                quiet: true,
+                ..Item::new("Start", "", &what, Action::Agent(a.agent.id))
             });
         }
     }
@@ -386,10 +404,9 @@ fn recent(m: &Model, hides: &dyn Fn(&str) -> bool) -> Vec<Item> {
                 ..Item::new("Recent", "", &s.name, open)
             };
             out.push(item.words(match mark {
-                Mark::Agent(Agent::Claude) => "claude chat",
-                Mark::Agent(Agent::Codex) => "codex chat",
-                Mark::Icon("terminal") => "terminal shell console",
-                Mark::Icon(_) => "agent",
+                Mark::Agent(a) => format!("{} chat", crate::agents::label(a)),
+                Mark::Icon("terminal") => "terminal shell console".into(),
+                Mark::Icon(_) => "agent".into(),
             }));
         }
     }
@@ -702,13 +719,16 @@ pub fn run(v: &mut MainView, a: Action, window: &mut Window, cx: &mut Context<Ma
             kind,
             text,
         } => {
-            v.blank_with(project, kind, window, cx);
+            if let Some(a) = kind.agent() {
+                v.start_with(project, a, window, cx);
+            }
             if !text.is_empty() {
                 // Before what was typed there earlier.
                 v.settle_draft(window, cx);
                 v.restore(text.as_str().into(), window, cx);
             }
         }
+        Action::Agent(a) => crate::pages::settings::agents::show(v, a, cx),
         Action::Remove { key, project } => v.remove_session(key, project, cx),
         Action::ConnectBox(host) => crate::pages::connect::go(v, &host, cx),
         _ => {}
@@ -999,6 +1019,7 @@ mod tests {
                         options: Default::default(),
                         error: None,
                         cost_usd: 0.,
+                        run: Vec::new(),
                         created_at: 0,
                         updated_at: *at,
                     })

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, StatefulInteractiveElement, Styled, canvas, div,
+    IntoElement, ParentElement, PathBuilder, Rgba, StatefulInteractiveElement, Styled, canvas, div,
     point, prelude::FluentBuilder,
 };
-use mellifer_core::{Agent, Session, SessionKind, SessionState};
+use mellifer_core::{Session, SessionKind, SessionState};
 use mellifer_protocol::ProjectView;
 use mellifer_ui::{c, color::*, dn, fx, icon, mono_text, px, rd, text};
 
@@ -60,6 +60,15 @@ fn hex(fill: Option<u32>, line: u32) -> impl IntoElement {
 
 /// [`hex`], `radius` from its middle to a corner, in the middle of its element.
 pub(crate) fn hex_of(radius: f32, fill: Option<u32>, line: u32) -> impl IntoElement {
+    drawn(radius, fill.map(c), c(line))
+}
+
+/// [`hex_of`] in colours of its own.
+pub(crate) fn cell(radius: f32, fill: Rgba, line: Rgba) -> impl IntoElement {
+    drawn(radius, Some(fill), line)
+}
+
+fn drawn(radius: f32, fill: Option<Rgba>, line: Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -76,10 +85,10 @@ pub(crate) fn hex_of(radius: f32, fill: Option<u32>, line: u32) -> impl IntoElem
             if let Some(f) = fill
                 && let Some(p) = path(PathBuilder::fill())
             {
-                window.paint_path(p, c(f));
+                window.paint_path(p, f);
             }
             if let Some(p) = path(PathBuilder::stroke(px(1.))) {
-                window.paint_path(p, c(line));
+                window.paint_path(p, line);
             }
         },
     )
@@ -88,10 +97,9 @@ pub(crate) fn hex_of(radius: f32, fill: Option<u32>, line: u32) -> impl IntoElem
 }
 
 fn mark(kind: SessionKind) -> AnyElement {
-    match kind {
-        SessionKind::Claude => agent_mark(Agent::Claude).into_any_element(),
-        SessionKind::Codex => agent_mark(Agent::Codex).into_any_element(),
-        SessionKind::Terminal => icon("terminal", 12., MUTE).into_any_element(),
+    match kind.agent() {
+        Some(a) => agent_mark(a).into_any_element(),
+        None => icon("terminal", 12., MUTE).into_any_element(),
     }
 }
 
@@ -117,7 +125,9 @@ fn comb(v: &MainView, id: i64, sessions: &[&Session], cx: &mut Context<MainView>
                 .into_any_element(),
             Some(s) => {
                 let key = session_key(s.id, s.kind);
-                let look = v.model.look(&key, crate::live::chat_dot(s.state));
+                let fleet = v.model.fleet.as_deref();
+                let dot = fleet.map_or(crate::live::chat_dot(s.state), |f| f.dot(s));
+                let look = v.model.look(&key, dot);
                 let ring = look
                     .0
                     .moves()

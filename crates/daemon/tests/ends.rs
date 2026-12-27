@@ -11,27 +11,27 @@ use mellifer_daemon::{Config, Daemon, api, chats};
 use mellifer_protocol::{AwayView, StatusInfo, method};
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+mod fake;
+
 fn fake_claude(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let p = dir.join("claude.cmd");
-        std::fs::write(
-            &p,
-            "@echo off\r\ntype \"%~dp0say.jsonl\"\r\nif exist \"%~dp0slow\" ping -n 4 127.0.0.1 >nul\r\n",
-        )
-        .unwrap();
-        p
+        let rules = [
+            ("", "show say.jsonl".into()),
+            ("", "wait-if slow 3000".into()),
+        ];
+        fake::claude(dir, &rules)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("claude");
         std::fs::write(
             &p,
             "#!/bin/sh\nd=$(dirname \"$0\")\ncat \"$d/say.jsonl\"\n[ -e \"$d/slow\" ] && exec sleep 3\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable(&p);
         p
     }
 }
@@ -168,4 +168,14 @@ async fn the_end_of_an_answer_waits_until_it_is_seen() {
     chats::stop(&e.d, c.id);
     e.settled(c.id).await;
     assert!(e.unread().await.is_empty());
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

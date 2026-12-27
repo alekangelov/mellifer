@@ -658,7 +658,18 @@ pub(crate) fn live_usage(s: &StatusResult) -> LiveUsage {
         }
         crews.push(cu);
     }
-    let agents = [Agent::Claude, Agent::Codex]
+    let mut used: Vec<Agent> = Vec::new();
+    for r in s
+        .crews
+        .iter()
+        .flat_map(|cv| &cv.goals)
+        .flat_map(|g| &g.runs)
+    {
+        if !used.contains(&r.agent) {
+            used.push(r.agent);
+        }
+    }
+    let agents = used
         .into_iter()
         .filter_map(|agent| {
             let mut a = AgentUse {
@@ -871,7 +882,7 @@ fn live_tiles(u: &LiveUsage) -> Vec<Kp> {
             v: usd(u.today),
             s: "crews and chats, from midnight".into(),
             s_hi: None,
-            def: "What every run and chat cost today, as claude reports it. Codex reports tokens, not dollars, so it counts as $0.".into(),
+            def: "What every run and chat cost today, as the agents report it. Codex and some others don't say, so they aren't in it.".into(),
             formula: format!("sum of run and chat costs since midnight = {}", usd(u.today)),
         },
         Kp {
@@ -918,11 +929,10 @@ struct ChatCost {
 
 impl ChatCost {
     fn cost(&self) -> String {
-        match self.agent {
-            // Codex counts tokens and never says what they cost.
-            SessionKind::Codex => "not reported".into(),
-            _ => usd(self.usd),
-        }
+        // Some count tokens and never say what they cost.
+        let a = self.agent.agent();
+        a.and_then(|a| crate::agents::cost(a, self.usd))
+            .unwrap_or_default()
     }
 }
 
@@ -946,9 +956,11 @@ fn chat_costs(projects: &[ProjectView]) -> Vec<ChatCost> {
 
 /// Usage without crews: today's total and what each chat has cost.
 fn chats_main(today: f64, chats: &[ChatCost], cx: &mut Context<MainView>) -> AnyElement {
-    if chats.is_empty() && !any_value([usd(today).as_str()]) {
-        return empty("Nothing spent yet", "What each chat costs shows up here.")
-            .into_any_element();
+    // Not every agent says what it costs. A zero would be a claim.
+    let known = chats.iter().any(|c| c.usd > 0.);
+    if !known && !any_value([usd(today).as_str()]) {
+        let hint = "Not every agent says what its chats cost.";
+        return empty("No costs yet", hint).into_any_element();
     }
     let mut table = div().flex().flex_col().child(
         div()
@@ -960,7 +972,6 @@ fn chats_main(today: f64, chats: &[ChatCost], cx: &mut Context<MainView>) -> Any
     );
     for (ix, ch) in chats.iter().enumerate() {
         let key = ch.key.clone();
-        let reported = ch.agent != SessionKind::Codex;
         table = table.child(
             tr().id(("usage-chat", ix))
                 .relative()
@@ -987,25 +998,10 @@ fn chats_main(today: f64, chats: &[ChatCost], cx: &mut Context<MainView>) -> Any
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(crate::view::agent_logo(
-                            match ch.agent {
-                                SessionKind::Codex => mellifer_core::Agent::Codex,
-                                _ => mellifer_core::Agent::Claude,
-                            },
-                            13.,
-                        ))
+                        .children(ch.agent.agent().map(|a| crate::view::agent_logo(a, 13.)))
                         .child(text(crate::projects::agent_label(ch.agent), 13., MUTE)),
                 )
-                .child(
-                    td(
-                        ch.cost(),
-                        Some(CW[2]),
-                        true,
-                        if reported { INK2 } else { DIM },
-                        false,
-                    )
-                    .pr_0(),
-                ),
+                .child(td(ch.cost(), Some(CW[2]), true, INK2, false).pr_0()),
         );
     }
     rank("usage-rank")
@@ -1034,7 +1030,7 @@ fn chats_main(today: f64, chats: &[ChatCost], cx: &mut Context<MainView>) -> Any
 }
 
 /// Project, agent and cost columns of the chats.
-const CW: [f32; 3] = [160., 100., 130.];
+const CW: [f32; 3] = [150., 160., 90.];
 
 fn one_line(d: Div) -> Div {
     d.whitespace_nowrap().overflow_hidden().text_ellipsis()
@@ -1112,9 +1108,10 @@ fn live_aside(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl I
     }
     for a in &u.agents {
         let runs = format!("{} run{}", a.runs, if a.runs == 1 { "" } else { "s" });
-        let (name, line) = match a.agent {
-            Agent::Claude => ("Claude", format!("{runs} · {}", usd(a.cost))),
-            Agent::Codex => ("Codex", format!("{runs} · reports tokens, not dollars")),
+        let name = crate::agents::label(a.agent);
+        let line = match crate::agents::cost(a.agent, a.cost) {
+            Some(cost) => format!("{runs} · {cost}"),
+            None => format!("{runs} · reports tokens, not dollars"),
         };
         blk = blk.child(
             div()
@@ -1137,7 +1134,7 @@ fn live_aside(u: &LiveUsage, v: &MainView, cx: &mut Context<MainView>) -> impl I
     }
     blk = blk.child(
         text(
-            "Crews use your own claude and codex sign-ins. Plan limits are shown inside those apps; Mellifer never reads your login.",
+            "Agents use your own sign-ins. Plan limits are shown inside those apps; Mellifer never reads your login.",
             12.5,
             MUTE,
         )
@@ -1396,7 +1393,8 @@ mod tests {
         let want = [
             ("chat:4", "$0.46"),
             ("chat:1", "$0.10"),
-            ("chat:3", "not reported"),
+            // Codex never says: nothing, not a zero.
+            ("chat:3", ""),
         ];
         assert_eq!(got, want.map(|(k, c)| (k.to_string(), c.to_string())));
     }

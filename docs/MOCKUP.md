@@ -70,6 +70,35 @@ take it yourself from prototype.html at 1440×900).
 5. **Status bar** along the bottom: `● 2 boxes online  2 working  4 need you  7 ports  $9.51 today`
    on the left; `melliferd 0.4.2 · gpu-box 41 ms · build-box 63 ms` on the right.
 
+## Changes (not in the prototype)
+
+`app/src/pages/changes/`, beside the demo's Review page. A tab of a chat, also beside it, or a page
+for a goal. Opened by "N changes", under the last answer, the changes list, a goal, the palette, `D`
+(`Shift D`: beside the chat). `mellifer-app --demo --page changes`.
+
+- **Bar:** Last answer | This chat | Last commit, what is left ("14 of 60 left"), "Do the tests
+  notice?", "Ask Codex to look", "Commit…", one column or two, `···`. Narrow: what doesn't fit is in `···`.
+- **Files:** name, folder, a mark for what stands out, a pencil for comments, +/−. Read ones get a tick.
+- **Top:** what the agent said about tests against what ran, then what stands out. Never a score
+  and never "safe"; with nothing found it says that the rules only catch some things.
+- **Parts:** a gold bar at the one the keys are about; Why, Comment, Undo, Seen in its line. Words
+  that changed have a stronger colour, moved lines are quiet. Marks in the scrollbar: white for
+  what stands out, gold for comments.
+- **Bottom:** the keys, or "Send 2 comments to Claude" as soon as there are any.
+
+## Agents (not in the prototype)
+
+- **Picker** in the message box: agents on the left, the last used first, with a box to type in when
+  there are more than two; "More (14)" for those that aren't here, greyed. On the right the models and the
+  effort, or "As it is set up", or what is missing and how to get it. A line when there is no sandbox.
+- **Marks:** ours, a letter in a tinted cell. Only Claude and Codex have their own.
+- **Menus** list five agents, then "More agents…".
+- **A question** stands above the message box: who wants what, the command or the diff as it is, what the agent
+  says about it, then "Allow once", "Allow for this chat" if offered, "Don't allow". White, like all that waits.
+- **Costs** are left out where an agent doesn't tell them, never $0.00.
+- **Settings › Agents & models:** the default, then per computer or box what was found, what works with it
+  and when it was used; one row opens to the program, version, what it can't do, Test and Sign in.
+
 ## Mapping Mellifer data onto it
 
 - **Boxes tree**: today there is one box, this Mac. Show it as `<hostname>` "this Mac", with

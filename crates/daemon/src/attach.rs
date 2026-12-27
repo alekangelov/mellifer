@@ -123,8 +123,9 @@ pub fn load(m: &ChatMessage, kind: SessionKind, on: Option<&str>) -> Result<(Str
         let bytes = std::fs::read(p).map_err(|e| bad(&e.to_string()))?;
         let size = bytes.len() as u64;
         match media_type(&bytes) {
-            Some("application/pdf") if kind == SessionKind::Codex => {
-                return Err(bad("Codex can't read PDFs; Claude can"));
+            Some("application/pdf") if !kind.agent().is_some_and(|a| a.can().pdfs) => {
+                let name = kind.agent().map_or("a terminal", |a| a.label());
+                return Err(bad(&format!("{name} can't read PDFs; Claude can")));
             }
             Some(t) => {
                 if t != "application/pdf" && size > MAX_IMAGE {

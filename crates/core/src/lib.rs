@@ -2,6 +2,8 @@
 //! commands. No I/O, no UI.
 
 pub mod activity;
+pub mod agents;
+pub mod asks;
 pub mod attention;
 pub mod command;
 pub mod connect;
@@ -13,9 +15,11 @@ pub mod plan;
 pub mod ports;
 pub mod probe;
 pub mod remote;
+pub mod review;
 pub mod said;
 pub mod session;
 pub mod stop;
+pub use agents::{Agent, AgentHere, AgentInfo, Can, How, OwnAgent};
 pub use session::{Project, Session, SessionKind, SessionState};
 
 use std::fmt;
@@ -101,16 +105,6 @@ str_enum!(
         Lead = "lead",
         /// Does one task in its own worktree.
         Worker = "worker",
-    }
-);
-
-str_enum!(
-    /// Which coding agent a run uses. Crews default to claude.
-    #[derive(Default)]
-    Agent {
-        #[default]
-        Claude = "claude",
-        Codex = "codex",
     }
 );
 

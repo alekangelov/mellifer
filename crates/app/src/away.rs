@@ -312,9 +312,15 @@ impl State {
         if fleet.unread.iter().any(read) {
             std::sync::Arc::make_mut(fleet).unread.retain(|e| !read(e));
         }
-        let waits = |e: &&mellifer_protocol::ChatEnd| e.how != How::Done;
-        m.status.need = live.needs_you as usize + fleet.unread.iter().filter(waits).count();
-        m.need_count = live.needs_you as usize + fleet.unread.len();
+        // A chat counts once, however many questions it has.
+        let asking: HashSet<Id> = fleet.questions.iter().map(|q| q.session).collect();
+        let left = || {
+            let all = fleet.unread.iter();
+            all.filter(|e| !asking.contains(&e.session_id))
+        };
+        let goals = live.needs_you as usize + asking.len();
+        m.status.need = goals + left().filter(|e| e.how != How::Done).count();
+        m.need_count = goals + left().count();
     }
 }
 
@@ -343,7 +349,8 @@ pub fn items(m: &Model) -> Vec<Item> {
             Some((&p.project, s))
         })
     };
-    with_chats(items, &fleet.unread, chat, at)
+    let items = with_chats(items, &fleet.unread, chat, at);
+    attention::with_questions(items, &fleet.questions, chat, at)
 }
 
 /// Where a click on `i` leads.
@@ -503,11 +510,18 @@ fn tick(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
 fn marked(m: &Model) -> Vec<(String, Item)> {
     let unread = m.fleet.iter().flat_map(|f| &f.unread);
     let ends: HashMap<Id, Id> = unread.map(|e| (e.session_id, e.id)).collect();
+    let asks = |c| {
+        let q = crate::asks::of(m, c).next()?;
+        Some(q.id.as_str())
+    };
     items(m)
         .into_iter()
         .map(|i| {
             let end = i.chat_id.and_then(|c| ends.get(&c)).unwrap_or(&0);
-            (format!("{}:{}:{end}", item_key(&i), i.kind.as_str()), i)
+            // Every question is news of its own.
+            let ask = i.chat_id.and_then(asks).unwrap_or_default();
+            let mark = format!("{}:{}:{end}:{ask}", item_key(&i), i.kind.as_str());
+            (mark, i)
         })
         .collect()
 }
@@ -961,7 +975,11 @@ impl MainView {
     /// How chat `key` ended, if nobody has looked at it since.
     pub(crate) fn unread(&self, key: &str) -> Option<Dot> {
         let id = key.strip_prefix("chat:")?.parse::<Id>().ok()?;
-        let all = &self.model.fleet.as_ref()?.unread;
+        let fleet = self.model.fleet.as_ref()?;
+        if fleet.asks(id) {
+            return Some(Dot::Needs);
+        }
+        let all = &fleet.unread;
         all.iter()
             .find(|e| e.session_id == id)
             .map(|e| dot_of(e.how))
@@ -1102,6 +1120,41 @@ mod tests {
         let mut m = model(json!([end(5, 7, "failed", "no space")]));
         a.settle(&mut m);
         assert_eq!(m.need_count, 2);
+    }
+
+    #[test]
+    fn a_question_needs_the_user_and_each_one_is_news() {
+        let ask = |all: &[(&str, i64)]| {
+            let mut m = model(json!([end(3, 7, "asks", "Commit?")]));
+            let all: Vec<_> = all
+                .iter()
+                .map(|(q, chat)| {
+                    json!({"id": q, "session": chat, "agent": "gemini", "kind": "command",
+                        "command": "npm test", "at": 5,
+                        "choices": [{"id": "y", "name": "Yes", "means": "once"}]})
+                })
+                .collect();
+            let f = Arc::make_mut(m.fleet.as_mut().unwrap());
+            f.questions = serde_json::from_value(json!(all)).unwrap();
+            m
+        };
+        let mut a = State::default();
+        // Two of one chat, and one of a chat that is unread as well.
+        let mut m = ask(&[("q1", 8), ("q2", 8), ("q3", 7)]);
+        a.settle(&mut m);
+        assert_eq!((m.need_count, m.status.need), (3, 3));
+        assert_eq!(m.need_keys(), ["chat:8", "chat:7"]);
+        assert!(m.fleet.as_ref().unwrap().asks(8));
+
+        let mut told = Told::default();
+        let mut to = Fake::default();
+        told.news(&marked(&ask(&[])));
+        tell(&told.news(&marked(&ask(&[("q1", 8)]))), &mut to);
+        assert_eq!(to.0[0].key, "chat:8");
+        assert!(to.0[0].text.contains("npm test"), "{:?}", to.0);
+        // Still the same one, then the next.
+        assert!(told.news(&marked(&ask(&[("q1", 8)]))).is_empty());
+        assert_eq!(told.news(&marked(&ask(&[("q2", 8)]))).len(), 1);
     }
 
     #[test]

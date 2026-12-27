@@ -2,7 +2,6 @@
 //! No network and no real `claude` needed.
 #![cfg(unix)] // the fake agent is a shell script
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,12 +13,11 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Write an executable script under a temp name, then rename it into place,
-/// so a parallel test can't hit ETXTBSY ("text file busy").
+/// A script that can be started: see [`runnable`].
 fn fake_claude(dir: &Path, body: &str) -> PathBuf {
     let tmp = dir.join(".claude.tmp");
     std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runnable(&tmp);
     let path = dir.join("claude");
     std::fs::rename(&tmp, &path).unwrap();
     path
@@ -165,12 +163,12 @@ while :; do sleep 0.05; done"#,
 }
 
 #[tokio::test]
-async fn missing_binary_is_a_spawn_error() {
+async fn missing_binary_is_said() {
     let mut cfg = RunConfig::new(".", "x");
     cfg.claude_bin = "/nonexistent/claude".into();
     assert!(matches!(
         Run::spawn(&cfg),
-        Err(mellifer_runner_claude::Error::Spawn { .. })
+        Err(mellifer_runner_claude::Error::NotInstalled)
     ));
 }
 
@@ -217,4 +215,14 @@ fn recorded_denial_is_listed() {
         r.session_id,
         result_of(&events("interrupted.jsonl")).session_id
     );
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

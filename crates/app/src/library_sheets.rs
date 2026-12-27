@@ -9,11 +9,11 @@ use gpui::{
 };
 use gpui_component::Sizable;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use mellifer_core::Id;
 use mellifer_core::library::{
     ProjectCommand, ProjectSettings, Prompt, Schedule, When, blanks, fill,
 };
 use mellifer_core::session::{ChatMode, ChatOptions};
-use mellifer_core::{Id, SessionKind};
 use mellifer_protocol::library::method;
 use mellifer_ui::{BtnKind, button_sm, c, color::*, icon, mono_text, px, rd, sans, text, ts};
 use serde_json::json;
@@ -247,7 +247,7 @@ pub fn schedule(
         project_id,
         name: String::new(),
         prompt: String::new(),
-        kind: SessionKind::Claude,
+        kind: v.usual_for_schedules(project_id),
         options: ChatOptions::default(),
         when: When::Days {
             days: vec![0, 1, 2, 3, 4],
@@ -410,7 +410,7 @@ pub fn submit(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>)
                 return fail(v, e, cx);
             }
             s.cap_usd = match cap.trim_start_matches('$') {
-                _ if s.kind == SessionKind::Codex => None,
+                _ if s.kind.agent().is_none_or(|a| !a.can().cap) => None,
                 "" => None,
                 t => match t.parse::<f64>() {
                     Ok(n) if n > 0. && n.is_finite() => Some(n),
@@ -734,12 +734,11 @@ fn project_sheet(
         .iter()
         .filter(|c| !has(c))
         .collect();
-    let agents: Vec<SharedString> = vec!["Last used".into(), "Claude".into(), "Codex".into()];
-    let on = match set.agent {
-        Some(SessionKind::Claude) => 1,
-        Some(SessionKind::Codex) => 2,
-        _ => 0,
-    };
+    let all = v.chat_kinds(id, set.agent);
+    let mut agents: Vec<SharedString> = vec!["Last used".into()];
+    agents.extend(all.iter().map(|k| crate::projects::agent_label(*k).into()));
+    let on = set.agent.and_then(|a| all.iter().position(|k| *k == a));
+    let on = on.map_or(0, |i| i + 1);
     let agent = dropdown_owned(
         "lib-agent",
         agents,
@@ -747,9 +746,9 @@ fn project_sheet(
         (278., 36.),
         v,
         cx,
-        Rc::new(|this: &mut MainView, i| {
+        Rc::new(move |this: &mut MainView, i| {
             if let Some(Sheet::Project { set, .. }) = sheet(this) {
-                set.agent = [None, Some(SessionKind::Claude), Some(SessionKind::Codex)][i.min(2)];
+                set.agent = i.checked_sub(1).and_then(|i| all.get(i).copied());
             }
         }),
     );
@@ -828,21 +827,34 @@ fn project_sheet(
     d
 }
 
+/// It is known to have no mode that only reads.
+fn no_plan(a: mellifer_core::Agent) -> bool {
+    let can = a.can();
+    can.known && !can.plan
+}
+
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 fn schedule_sheet(v: &MainView, s: &Schedule, kind: usize, cx: &mut Context<MainView>) -> Div {
     let i = &v.inputs.lib;
-    let agent = seg(
+    let all = v.chat_kinds(s.project_id, Some(s.kind));
+    let agent = dropdown_owned(
         "lib-kind",
-        &["Claude", "Codex"],
-        usize::from(s.kind == SessionKind::Codex),
-        28.,
+        all.iter()
+            .map(|k| crate::projects::agent_label(*k).into())
+            .collect(),
+        all.iter().position(|k| *k == s.kind).unwrap_or(0),
+        (180., 34.),
+        v,
         cx,
-        |v, i| {
+        Rc::new(move |v: &mut MainView, i| {
             if let Some(Sheet::Schedule(s, _)) = sheet(v) {
-                s.kind = [SessionKind::Claude, SessionKind::Codex][i.min(1)];
+                s.kind = all[i];
+                if s.kind.agent().is_some_and(no_plan) {
+                    s.options.mode = ChatMode::Edit;
+                }
             }
-        },
+        }),
     );
     let mode = seg(
         "lib-mode",
@@ -923,11 +935,14 @@ fn schedule_sheet(v: &MainView, s: &Schedule, kind: usize, cx: &mut Context<Main
     } else {
         "Edit schedule"
     };
-    let limit = if s.kind == SessionKind::Codex {
+    let limit = if s.kind.agent().is_none_or(|a| !a.can().cap) {
+        let name = crate::projects::agent_label(s.kind);
         div()
             .flex_1()
             .child(rlab("Spending limit"))
-            .child(hint("Codex doesn't say what it costs, so there is none."))
+            .child(hint(format!(
+                "{name} can't be stopped at an amount, so there is none."
+            )))
     } else {
         part("Off after spending, in $", field(v, &i.cap))
     };

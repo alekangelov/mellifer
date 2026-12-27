@@ -819,7 +819,7 @@ struct Bee {
     /// How it moves while it works.
     look: Option<crate::moods::Look>,
     line: String,
-    cost: f64,
+    cost: Option<String>,
 }
 
 /// Every goal that has had an agent on it, open ones first, newest first.
@@ -872,7 +872,7 @@ fn bee(m: &crate::model::Model, r: &mellifer_core::Run) -> Bee {
         title: r.title.clone(),
         status: r.status,
         line: line.to_string(),
-        cost: r.cost_usd,
+        cost: crate::agents::cost(r.agent, r.cost_usd),
     }
 }
 
@@ -1030,7 +1030,7 @@ fn bee_row(ix: usize, b: &Bee, lit: bool, cx: &mut Context<MainView>) -> AnyElem
                     .line_height(ts(20.)),
             )
         })
-        .child(mono_text(super::usd(b.cost), 12.5, MUTE).mt(px(6.)))
+        .children(b.cost.clone().map(|t| mono_text(t, 12.5, MUTE).mt(px(6.))))
         .into_any_element()
 }
 

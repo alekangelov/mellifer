@@ -636,6 +636,8 @@ async fn edits_that_can_not_be_committed_stay_in_their_folder() {
     let srv = e.start(5.0);
     e.until(GoalStatus::Failed).await;
     let workers = e.runs()[1..3].to_vec();
+    let made = workers.iter().all(|r| r.branch.is_some());
+    assert!(made, "{workers:?}\n{}", e.said());
     for r in &workers {
         let lock = format!(".git/refs/heads/{}.lock", r.branch.as_deref().unwrap());
         std::fs::write(e.repo.join(lock), "").unwrap();

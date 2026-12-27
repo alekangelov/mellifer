@@ -8,6 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
+use crate::asks::Question;
 use crate::ends::{ChatEnd, How};
 use crate::{
     BudgetState, Goal, GoalStatus, Id, Project, Run, RunKind, RunStatus, Session, budget_state, usd,
@@ -197,10 +198,7 @@ pub fn with_chats<'a>(
         };
         Some(Item {
             kind,
-            place: clean_line(&match &project.box_name {
-                Some(b) => format!("{} on {b}", project.name),
-                None => project.name.clone(),
-            }),
+            place: chat_place(project),
             crew_id: None,
             goal_id: 0,
             chat_id: Some(chat.id),
@@ -212,6 +210,46 @@ pub fn with_chats<'a>(
     }));
     sort(&mut items);
     items
+}
+
+/// `items` with the chats whose agent waits for a yes or no.
+pub fn with_questions<'a>(
+    mut items: Vec<Item>,
+    questions: &[Question],
+    chats: impl Fn(Id) -> Option<(&'a Project, &'a Session)>,
+    now: i64,
+) -> Vec<Item> {
+    for q in questions {
+        let Some((project, chat)) = chats(q.session) else {
+            continue;
+        };
+        // Its first one stands for all of them.
+        let there = |i: &Item| i.chat_id == Some(chat.id);
+        if items.iter().any(|i| there(i) && i.kind == Kind::ChatAsks) {
+            continue;
+        }
+        items.retain(|i| !there(i));
+        items.push(Item {
+            kind: Kind::ChatAsks,
+            place: chat_place(project),
+            crew_id: None,
+            goal_id: 0,
+            chat_id: Some(chat.id),
+            title: clean_line(&chat.title),
+            reason: clean_line(&q.words()),
+            age_secs: now.saturating_sub(q.at).max(0),
+            next: NextStep::ReadChat { chat_id: chat.id },
+        });
+    }
+    sort(&mut items);
+    items
+}
+
+fn chat_place(project: &Project) -> String {
+    clean_line(&match &project.box_name {
+        Some(b) => format!("{} on {b}", project.name),
+        None => project.name.clone(),
+    })
 }
 
 type Found = (Kind, String, i64, NextStep);

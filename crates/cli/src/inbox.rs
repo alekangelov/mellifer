@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use mellifer_core::attention::{Group, Item, NextStep, attention, clean_line, with_chats};
+use mellifer_core::attention::{
+    Group, Item, NextStep, attention, clean_line, with_chats, with_questions,
+};
 use mellifer_protocol::{CrewView, StatusInfo};
 use serde_json::{Value, json};
 
@@ -69,7 +71,8 @@ pub fn items(st: &StatusInfo, crew: Option<&str>, now: i64, days: u32) -> Res<Ve
             Some((&p.project, s))
         })
     };
-    Ok(with_chats(items, &st.unread, chat, now))
+    let items = with_chats(items, &st.unread, chat, now);
+    Ok(with_questions(items, &st.questions, chat, now))
 }
 
 /// Goal numbers go without `#`: a shell reads `resume #3` as a comment after

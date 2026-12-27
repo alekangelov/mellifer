@@ -631,7 +631,7 @@ fn crew_boxes(v: &MainView, id: Id) -> CrewBoxes {
 /// here, with the user's own access. (Codex brings its own sandbox.)
 fn unsandboxed(cb: &CrewBoxes, agent: Agent) -> bool {
     !mellifer_sys::LOCAL_SANDBOX
-        && agent == Agent::Claude
+        && agent != Agent::Codex
         && (cb.run_mode != RunMode::Box || cb.boxes.is_empty())
 }
 
@@ -898,8 +898,14 @@ fn live_chart(
             t.title(),
             t.st.label().to_string(),
             match host {
-                Some(h) => format!("{} · {h} · {}", r.agent, super::usd(r.cost_usd)),
-                None => format!("{} · {}", r.agent, super::usd(r.cost_usd)),
+                Some(h) => {
+                    let who = format!("{} · {h}", crate::agents::label(r.agent));
+                    crate::agents::with_cost(who, r.agent, r.cost_usd)
+                }
+                None => {
+                    let who = crate::agents::label(r.agent);
+                    crate::agents::with_cost(who, r.agent, r.cost_usd)
+                }
             },
             t.st == LiveSt::Working,
             format!("run:{}", r.id),

@@ -407,7 +407,11 @@ impl MainView {
             return;
         };
         let project = project.project.id;
-        for kind in [SessionKind::Claude, SessionKind::Codex] {
+        let on = crate::agents::able("", |c| c.chat && c.models);
+        // The settings page has these two.
+        let two = [mellifer_core::Agent::Claude, mellifer_core::Agent::Codex];
+        for kind in two.into_iter().filter(|a| on.contains(a)) {
+            let kind = SessionKind::from(kind);
             let asked = self.comp.offers.get(&(project, kind.as_str()));
             if asked.is_none_or(Fetched::stale) && self.any_offers(kind).is_none() {
                 // Called while drawing.
@@ -517,6 +521,12 @@ impl MainView {
 
     pub(crate) fn set_mode(&mut self, mode: ChatMode, cx: &mut Context<Self>) {
         if let Some(mut t) = self.chat_target() {
+            if mode == ChatMode::Plan && !self.plans(t.kind) {
+                let name = agent_label(t.kind);
+                crate::toast::push(self, format!("{name} has no plan mode"));
+                cx.notify();
+                return;
+            }
             t.options.mode = mode;
             self.set_options(t.kind, t.options, cx);
         }
@@ -529,14 +539,10 @@ impl MainView {
         self.set_mode(if plan { ChatMode::Edit } else { ChatMode::Plan }, cx);
     }
 
-    pub(crate) fn toggle_picker(&mut self, cx: &mut Context<Self>) {
-        let open = self.pages.menu.as_deref() == Some(PICKER);
-        self.pages.menu = (!open).then(|| PICKER.into());
-        if !open && let Some(t) = self.chat_target() {
-            self.comp.shown = Some(t.kind);
-            self.fetch_offers(t.kind, cx);
-        }
-        cx.notify();
+    /// `kind` can be told to only plan. One that was never asked may.
+    pub(crate) fn plans(&self, kind: SessionKind) -> bool {
+        let can = self.can(kind);
+        can.plan || !can.known
     }
 
     // ------------------------------------------------------- @ and / list
@@ -844,7 +850,23 @@ impl MainView {
 
     /// Only chats take images and files; crews get text.
     fn takes_files(&mut self) -> bool {
-        if self.chat_target().is_some() || self.model.cur_crew().is_none() {
+        if let Some(t) = self.chat_target() {
+            let can = self.can(t.kind);
+            // One that was never asked is given the benefit of the doubt: the
+            // service says so if it can't.
+            if can.known && !can.images && !can.pdfs {
+                let name = agent_label(t.kind);
+                crate::toast::error(
+                    self,
+                    format!(
+                        "{name} takes text only. Files in the project can be mentioned with @."
+                    ),
+                );
+                return false;
+            }
+            return true;
+        }
+        if self.model.cur_crew().is_none() {
             return true;
         }
         crate::toast::error(
@@ -1104,7 +1126,7 @@ impl MainView {
             ("/prompts", "") => self.go(crate::pages::Page::Prompts, cx),
             ("/plan", "") => self.set_mode(ChatMode::Plan, cx),
             ("/edit", "") => self.set_mode(ChatMode::Edit, cx),
-            ("/model", "") => self.toggle_picker(cx),
+            ("/model", "") => self.toggle_picker(window, cx),
             // More words than a name is a message.
             ("/model" | "/effort", a) if !a.contains(char::is_whitespace) => {
                 let mut o = t.options;

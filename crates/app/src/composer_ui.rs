@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use gpui::{
-    Anchor, AnyElement, BoxShadow, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, anchored, deferred, div, img, point, prelude::FluentBuilder,
+    Anchor, AnyElement, BoxShadow, ClickEvent, Context, Div, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage,
+    anchored, deferred, div, img, point, prelude::FluentBuilder,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{
@@ -15,23 +15,15 @@ use gpui_component::input::{
 };
 use mellifer_core::session::{ChatMode, ChatOptions};
 use mellifer_core::{Agent, SessionKind};
-use mellifer_ui::{c, ca, color::*, icon, mono, mono_text, motion, px, rd, sans, text, ts};
+use mellifer_ui::{c, ca, color::*, icon, mono, mono_text, px, rd, sans, text, ts};
 
 use crate::composer::{PICKER, Target};
 use crate::inspect::catcher;
 use crate::projects::agent_label;
 use crate::view::{MainView, agent_chip, tip};
 
-fn agent(k: SessionKind) -> Agent {
-    if k == SessionKind::Codex {
-        Agent::Codex
-    } else {
-        Agent::Claude
-    }
-}
-
 /// "xhigh" as people say it.
-fn effort_label(e: &str) -> String {
+pub(crate) fn effort_label(e: &str) -> String {
     match e {
         "xhigh" => "Extra high".into(),
         _ => {
@@ -58,7 +50,7 @@ pub fn model_label(kind: SessionKind, o: &ChatOptions, name: Option<&str>) -> St
     s
 }
 
-fn popup_shadow() -> Vec<BoxShadow> {
+pub(crate) fn popup_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: mellifer_ui::shade(0.6),
         offset: point(px(0.), px(18.)),
@@ -313,10 +305,11 @@ impl MainView {
         let at = self.model.session.as_ref()?.resumes_at?;
         let t = self.chat_target()?;
         let id = t.chat?;
-        let other = match t.kind {
-            SessionKind::Codex => SessionKind::Claude,
-            _ => SessionKind::Codex,
-        };
+        // Whoever else is here and was used last. Nobody: then only waiting.
+        let (on, _) = self.agents_here();
+        let others = on.iter().filter(|a| a.agent.can.chat);
+        let other = others.map(|a| SessionKind::from(a.agent.id));
+        let other = other.into_iter().find(|k| *k != t.kind);
         let when = jiff::Timestamp::from_second(at)
             .ok()?
             .to_zoned(jiff::tz::TimeZone::system());
@@ -366,7 +359,7 @@ impl MainView {
                     .whitespace_nowrap()
                     .text_ellipsis(),
                 )
-                .child(
+                .children(other.map(|other| {
                     act(
                         "limit-other",
                         format!("Go on with {} now", name(other)),
@@ -377,8 +370,8 @@ impl MainView {
                         move |this, _: &ClickEvent, _, cx| {
                             this.go_on_with(id, other, cx);
                         },
-                    )),
-                )
+                    ))
+                }))
                 .child(
                     act("limit-off", "Don't wait".into(), MUTE).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
@@ -482,8 +475,11 @@ impl MainView {
             model_label(t.kind, &t.options, name)
         };
         let mut model = mbtn(div().pl(px(6.)).pr(px(10.)))
-            .child(agent_chip(if both { Agent::Claude } else { agent(t.kind) }))
-            .when(both, |d| d.child(agent_chip(Agent::Codex)))
+            .when(both, |d| {
+                d.child(agent_chip(Agent::Claude))
+                    .child(agent_chip(Agent::Codex))
+            })
+            .when(!both, |d| d.children(t.kind.agent().map(agent_chip)))
             .child(
                 text(label, 13., INK2)
                     .max_w(px(260.))
@@ -496,7 +492,9 @@ impl MainView {
             .relative()
             .cursor_pointer()
             .when(open, |d| d.bg(mellifer_ui::selected()))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_picker(cx)));
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_picker(window, cx)),
+            );
         if open {
             model = model.child(catcher(cx)).child(self.picker(t, cx));
         }
@@ -525,324 +523,12 @@ impl MainView {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.toggle_mode(cx);
             }));
-        vec![model.into_any_element(), mode.into_any_element()]
-    }
-
-    /// `.mpop`: agents on the left, the shown agent's models and effort on
-    /// the right.
-    fn picker(&self, t: &Target, cx: &mut Context<Self>) -> Div {
-        let shown = self.comp.shown.unwrap_or(t.kind);
-        let both = self.comp.both && t.chat.is_none();
-        let mut left = div()
-            .w(px(196.))
-            .flex_none()
-            .py(px(4.))
-            .pr(px(6.))
-            .border_r_1()
-            .border_color(c(LINE))
-            .flex()
-            .flex_col()
-            .gap(px(2.));
-        let row = |on: bool| {
-            div()
-                .p(px(8.))
-                .rounded(rd(9.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .when(on, |d| d.bg(mellifer_ui::selected()))
-                .when(!on, |d| d.hover(|s| s.bg(c(RAI))))
-        };
-        let names = |a: &'static str, b: &'static str| {
-            div()
-                .child(text(a, 14., INK).font_weight(FontWeight::MEDIUM))
-                .child(text(b, 12., MUTE))
-        };
-        for k in [SessionKind::Claude, SessionKind::Codex] {
-            let about = if k == t.kind && !both {
-                "In use"
-            } else if k == SessionKind::Codex {
-                "OpenAI"
-            } else {
-                "Anthropic"
-            };
-            left = left.child(
-                row(k == shown && !both)
-                    .id(agent_label(k))
-                    .child(agent_chip(agent(k)))
-                    .child(names(agent_label(k), about))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.comp.shown = Some(k);
-                        this.comp.both = false;
-                        this.fetch_offers(k, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    })),
-            );
+        let mut out = vec![model.into_any_element()];
+        // One without a plan mode has nothing to switch.
+        if both || plan || self.plans(t.kind) {
+            out.push(mode.into_any_element());
         }
-        if t.chat.is_none() {
-            left = left.child(
-                row(both)
-                    .id("ask-both")
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("split", 14., INK2)),
-                    )
-                    .child(names("Ask both", "Two answers, no edits"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.comp.both = !this.comp.both;
-                        this.pages.menu = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let note = if shown == t.kind {
-            "From the next message"
-        } else if t.chat.is_some() {
-            "Picking one hands the chat over"
-        } else {
-            ""
-        };
-        let options = if shown == t.kind {
-            t.options.clone()
-        } else if t.chat.is_none() {
-            self.fresh_options(shown)
-        } else {
-            // The other agent doesn't know this one's models.
-            ChatOptions {
-                mode: t.options.mode,
-                ..Default::default()
-            }
-        };
-        let mut right = div()
-            .flex_1()
-            .min_w_0()
-            .py(px(4.))
-            .pl(px(8.))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(6.))
-                    .flex()
-                    .items_baseline()
-                    .child(text(agent_label(shown), 14., INK).font_weight(FontWeight::SEMIBOLD))
-                    .child(div().flex_1())
-                    .child(text(note, 12.5, MUTE)),
-            );
-        match self.offers(shown) {
-            None => {
-                let wait = self.busy("offers");
-                let t = if wait {
-                    format!("Asking {} for its models…", agent_label(shown))
-                } else {
-                    format!("{} didn't list its models.", agent_label(shown))
-                };
-                right = right.child(text(t, 13., MUTE).px(px(10.)).py(px(8.)));
-            }
-            Some(o) => {
-                let mut list = div()
-                    .id("models")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.));
-                let now = options.model.as_deref().unwrap_or("");
-                let in_use = |id: &str| shown == t.kind && !both && id == now;
-                // A model typed with /model isn't in the list.
-                let typed = (!now.is_empty() && o.models.iter().all(|m| m.id != now))
-                    .then(|| (now.to_string(), now.to_string(), "Typed by you".to_string()));
-                let rows = typed.into_iter().chain(
-                    o.models
-                        .iter()
-                        .map(|m| (m.id.clone(), m.name.clone(), m.about.clone())),
-                );
-                for (id, name, about) in rows {
-                    let sel = in_use(&id);
-                    let mut next = options.clone();
-                    next.model = Some(id.clone()).filter(|m| !m.is_empty());
-                    // Not every model has every effort.
-                    let efforts = o.models.iter().find(|m| m.id == id).map(|m| &m.efforts);
-                    if let (Some(e), Some(all)) = (&next.effort, efforts)
-                        && !all.contains(e)
-                    {
-                        next.effort = None;
-                    }
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("model-{id}")))
-                            .flex_none()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(rd(9.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .cursor_pointer()
-                            .when(sel, |d| d.bg(mellifer_ui::selected()))
-                            .hover(|s| s.bg(mellifer_ui::hover()))
-                            .child(agent_chip(agent(shown)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(text(name, 14., INK).font_weight(FontWeight::MEDIUM))
-                                    .child(
-                                        text(about, 12.5, MUTE)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis(),
-                                    ),
-                            )
-                            .when(sel, |d| d.child(icon("check", 13., SAGE)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.comp.both = false;
-                                this.set_options(shown, next.clone(), cx);
-                                this.pages.menu = None;
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
-                    );
-                }
-                right = right.child(list);
-                let efforts = o
-                    .models
-                    .iter()
-                    .find(|m| m.id == now)
-                    .or(o.models.first())
-                    .map_or(&[][..], |m| &m.efforts);
-                if !efforts.is_empty() && shown == t.kind {
-                    right = right.child(self.effort(shown, &options, efforts, cx));
-                }
-            }
-        }
-
-        let pop = div()
-            .w(px(580.))
-            .h(px(446.))
-            .p(px(6.))
-            .rounded(rd(14.))
-            .border_1()
-            .border_color(c(LINE2))
-            .bg(c(POP))
-            .shadow(popup_shadow())
-            .occlude()
-            .cursor_default()
-            // Presses in the menu are not presses on its button.
-            .id("model-pop")
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .flex()
-            .child(left)
-            .child(right);
-        div().absolute().top(px(-8.)).left(px(-1.)).child(
-            deferred(
-                anchored()
-                    .anchor(Anchor::BottomLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(motion::pop(pop, "model-pop-in", 10.)),
-            )
-            .with_priority(2),
-        )
-    }
-
-    /// `.eff`: a track with a stop for each effort. No effort picked leaves
-    /// it to the agent.
-    fn effort(
-        &self,
-        kind: SessionKind,
-        options: &ChatOptions,
-        efforts: &[String],
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let on = options
-            .effort
-            .as_ref()
-            .and_then(|e| efforts.iter().position(|x| x == e));
-        let head = div()
-            .flex()
-            .items_baseline()
-            .gap(px(8.))
-            .child(text("Effort", 12.5, MUTE))
-            .child(
-                text(
-                    on.map_or("Default".into(), |i| effort_label(&efforts[i])),
-                    14.,
-                    INK,
-                )
-                .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(div().flex_1())
-            .when(on.is_some(), |d| {
-                let mut next = options.clone();
-                next.effort = None;
-                d.child(
-                    text("Use the default", 12.5, MUTE)
-                        .id("effort-default")
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(c(INK)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_options(kind, next.clone(), cx);
-                            cx.stop_propagation();
-                        })),
-                )
-            });
-        let mut track = div().mt(px(10.)).flex();
-        for (i, e) in efforts.iter().enumerate() {
-            let mut next = options.clone();
-            next.effort = Some(e.clone());
-            let lit = on.is_some_and(|o| i <= o);
-            track = track.child(
-                div()
-                    .id(("effort", i))
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(1.))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(div().h(px(14.)).flex().items_center().child(
-                        div().h(px(4.)).w_full().rounded(rd(2.)).bg(c(if lit {
-                            INK
-                        } else {
-                            LINE2
-                        })),
-                    ))
-                    .child(
-                        text(effort_label(e), 11.5, if on == Some(i) { INK } else { DIM })
-                            .font_family(sans())
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis(),
-                    )
-                    .hover(|s| s.opacity(0.8))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_options(kind, next.clone(), cx);
-                        cx.stop_propagation();
-                    })),
-            );
-        }
-        div()
-            .flex_none()
-            .mt(px(6.))
-            .pt(px(12.))
-            .pb(px(6.))
-            .px(px(10.))
-            .border_t_1()
-            .border_color(c(LINE))
-            .child(head)
-            .child(track)
+        out
     }
 
     /// `.dropz`: shown over the conversation while files are dragged in.

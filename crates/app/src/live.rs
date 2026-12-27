@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mellifer_core::asks;
 use mellifer_core::ports::is_web;
 use mellifer_core::{Agent, RunKind, RunStatus, SessionKind, SessionState, usd};
 use mellifer_protocol::{
@@ -276,6 +277,12 @@ impl Backend {
         Some(s.model.clone())
     }
 
+    /// More words of an answer are there, and nothing else since `news`.
+    pub fn wrote(&self, news: u64) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.dirty && s.model.news == news
+    }
+
     /// Errors since the last call, for toasts.
     pub fn take_notices(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.lock().unwrap().notices)
@@ -435,6 +442,10 @@ struct Worker {
     events: Reading,
     /// The text the selected chat's agent is writing.
     partial: String,
+    /// Only `partial` changed since the last `publish`, if `changed` is false.
+    wrote: bool,
+    /// See `Model::news`.
+    news: u64,
     /// Messages waiting for that answer.
     waiting: Vec<mellifer_protocol::Waiting>,
     /// What the selected chat's agent does.
@@ -484,6 +495,8 @@ impl Worker {
             fleet: None,
             events: Reading::default(),
             partial: String::new(),
+            wrote: false,
+            news: 0,
             waiting: Vec::new(),
             now: None,
             resumes_at: None,
@@ -574,17 +587,16 @@ impl Worker {
                 moving: feed.moving,
                 resumes_at: feed.resumes_at,
             });
-            new |= n > 0
-                || feed.partial != self.partial
-                || feed.waiting != self.waiting
-                || now != self.now;
+            let more = n > 0 || feed.waiting != self.waiting || now != self.now;
+            self.changed |= more;
+            self.wrote |= feed.partial != self.partial;
+            new |= more || self.wrote;
             self.now = now;
             self.resumes_at = feed.resumes_at;
             self.waiting = feed.waiting;
             self.events.extend(&feed.events);
             self.partial = feed.partial;
             self.streaming = feed.working;
-            self.changed |= new;
             if n < 500 {
                 return Ok(new);
             }
@@ -616,7 +628,7 @@ impl Worker {
             self.changed = true;
         }
         // Also now and then for its own sake: "5 min ago" grows older.
-        if self.changed || self.told.elapsed() > Duration::from_secs(30) {
+        if self.changed || self.wrote || self.told.elapsed() > Duration::from_secs(30) {
             self.publish();
         }
         // git takes a moment, so the session shows up before its files.
@@ -912,7 +924,10 @@ impl Worker {
     }
 
     fn publish(&mut self) {
-        self.changed = false;
+        if std::mem::take(&mut self.changed) || !self.wrote {
+            self.news += 1;
+        }
+        self.wrote = false;
         self.told = Instant::now();
         let mut model = build_model(
             self.status.as_ref().zip(self.fleet.as_ref()),
@@ -935,6 +950,7 @@ impl Worker {
         let mut s = self.shared.lock().unwrap();
         let replies = s.replies.lock().unwrap().clone();
         s.model = Model {
+            news: self.news,
             replies,
             files: self.files.clone(),
             files_root: self
@@ -998,6 +1014,18 @@ fn start_daemon() -> Result<(), String> {
         })
 }
 
+/// How the user answered an agent's question, as a line in the feed. What
+/// the mode or a stop answered isn't theirs.
+fn answered(e: &Value) -> Option<FeedItem> {
+    let said = match e["means"].as_str()? {
+        "once" => "You allowed it".to_string(),
+        "always" => "You allowed it for this chat".into(),
+        "no" | "never" => "You didn't allow it".into(),
+        _ => format!("You answered “{}”", e["name"].as_str()?),
+    };
+    (e["by"] == "you").then(|| FeedItem::System(said.into()))
+}
+
 // ---------------------------------------------------------------- model building
 
 pub fn run_dot(s: RunStatus) -> Dot {
@@ -1010,12 +1038,9 @@ pub fn run_dot(s: RunStatus) -> Dot {
     }
 }
 
-/// "Claude" or "Codex".
+/// "Claude", "Codex" and so on.
 pub fn agent_name(a: Agent) -> &'static str {
-    match a {
-        Agent::Claude => "Claude",
-        Agent::Codex => "Codex",
-    }
+    crate::agents::label(a)
 }
 
 pub fn run_name(r: &mellifer_core::Run) -> String {
@@ -1070,6 +1095,7 @@ pub fn parse_status(raw: Value) -> Result<(StatusResult, Fleet), String> {
             unread: info.unread,
             chats_now: info.chats_now,
             runs_now: info.runs_now,
+            questions: info.questions,
         },
     ))
 }
@@ -1178,6 +1204,7 @@ pub fn build_model(
         live: Some(std::sync::Arc::new(st.clone())),
         fleet: Some(std::sync::Arc::new(fleet_ref.clone())),
         replies: BTreeMap::new(),
+        news: 0,
         checkins: checkins.to_vec(),
         org: "Mellifer".into(),
         need_count: st.needs_you as usize,
@@ -1207,12 +1234,16 @@ pub fn build_model(
                     .count(),
             need: st.needs_you as usize,
             ports: (forwards > 0).then_some(forwards),
-            today: format!("{} today", usd(st.today_usd)),
+            // Not every agent says what it costs: nothing, rather than a zero.
+            today: match st.today_usd >= 0.005 {
+                true => format!("{} today", usd(st.today_usd)),
+                false => String::new(),
+            },
             right,
         },
         offline: error.or_else(|| {
             (st.crews.is_empty() && fleet_ref.projects.is_empty())
-                .then(|| "Open a folder to chat with Claude or Codex in it.".into())
+                .then(|| "Open a folder to chat with an agent in it.".into())
         }),
     }
 }
@@ -1235,12 +1266,13 @@ fn folder_rows(fleet: &Fleet, on: Option<&String>) -> Vec<ProjectRow> {
                 .map(|s| SessionRow {
                     key: session_key(s.id, s.kind),
                     name: s.title.clone(),
-                    dot: chat_dot(s.state),
+                    dot: fleet.dot(s),
                     state: match (s.kind, s.state) {
                         (SessionKind::Terminal, _) => String::new(),
+                        _ if fleet.asks(s.id) => "needs you".into(),
                         (_, SessionState::Working) => "working".into(),
                         (_, SessionState::Failed) => "failed".into(),
-                        (k, SessionState::Idle) => k.as_str().into(),
+                        (k, SessionState::Idle) => crate::projects::agent_label(k).into(),
                     },
                     chip: false,
                 })
@@ -1311,9 +1343,10 @@ fn folder_view(
     let Some(s) = s else { return Some(view) };
     view.title = s.title.clone();
     if !s.kind.is_chat() {
+        view.run = s.run.clone();
         return Some(view);
     }
-    view.dot = Some(chat_dot(s.state));
+    view.dot = Some(fleet.dot(s));
     if s.cost_usd > 0.0 {
         view.place.push_str(&format!(" · {}", usd(s.cost_usd)));
     }
@@ -1389,6 +1422,7 @@ fn session_view(
     }
     if sel == HOST_KEY {
         return Some(SessionView {
+            run: Vec::new(),
             place: String::new(),
             title: st.hostname.clone(),
             subtitle: format!("{} · {}", st.hostname, mellifer_sys::THIS_MACHINE),
@@ -1400,6 +1434,7 @@ fn session_view(
     if let Some(name) = sel.strip_prefix("box:") {
         let b = fleet.find(name)?;
         return Some(SessionView {
+            run: Vec::new(),
             place: String::new(),
             title: name.to_string(),
             subtitle: format!("{} · {}", b.view.destination, b.meta()),
@@ -1453,6 +1488,7 @@ fn session_view(
             .collect::<Vec<_>>()
             .into();
         return Some(SessionView {
+            run: Vec::new(),
             place: String::new(),
             title: cv.crew.name.clone(),
             dot: None,
@@ -1503,16 +1539,15 @@ fn session_view(
                 .map(|x| x.box_name.clone())
                 .unwrap_or_else(|| st.hostname.clone());
             return Some(SessionView {
+                run: Vec::new(),
                 place: String::new(),
                 title: run_name(r),
                 dot: Some(run_dot(r.status)),
                 seqs: Default::default(),
-                subtitle: format!(
-                    "{} / {} · goal #{} · {}",
-                    host,
-                    cv.crew.name,
-                    g.goal.id,
-                    usd(r.cost_usd)
+                subtitle: crate::agents::with_cost(
+                    format!("{} / {} · goal #{}", host, cv.crew.name, g.goal.id),
+                    r.agent,
+                    r.cost_usd,
                 ),
                 feed,
                 decision: None,
@@ -1873,7 +1908,15 @@ impl Reading {
                     out.push(FeedItem::User(text.to_string().into()));
                 }
             }
-            Some(mellifer_protocol::MOVED | mellifer_core::said::BRANCHED) => {
+            Some(asks::ANSWERED) => out.extend(answered(e)),
+            // The card over the message box shows it while it waits.
+            Some(asks::ASKED) => {}
+            Some(
+                mellifer_protocol::MOVED
+                | mellifer_protocol::review::LOOKED_OVER
+                | mellifer_core::said::BRANCHED
+                | asks::NOTE,
+            ) => {
                 let text = e["text"].as_str().unwrap_or_default();
                 out.push(FeedItem::System(text.to_string().into()));
             }

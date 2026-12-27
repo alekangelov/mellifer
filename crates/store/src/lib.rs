@@ -4,9 +4,12 @@
 //! `PRAGMA user_version`. `Store` is not `Sync`: the daemon keeps it behind
 //! one mutex and never locks it twice in one call path (LESSONS.md #4).
 
+mod acts;
+mod agents;
 mod ends;
 mod library;
 mod phone;
+mod review;
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +21,10 @@ use mellifer_core::{
 pub use phone::{Phone, PhoneAccess};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+pub use acts::{Trees, UndoNote};
+pub use agents::AgentSeen;
 pub use library::Hit;
+pub use review::{Remark, Reviewed};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -224,6 +230,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE runs ADD COLUMN unsaved INTEGER NOT NULL DEFAULT 0;",
     // 18: what others added to a goal's branch, which is built again and again
     "ALTER TABLE goals ADD COLUMN own TEXT;",
+    // 19: comments on changes, and which of them the user has seen
+    review::TABLES,
+    // 20: how folders were before each message, and what was undone
+    acts::TABLES,
+    // 21: the user's own agents, what is known about all of them, and
+    // terminals that run something else than the shell
+    agents::TABLES,
 ];
 
 const SPENT: &str = "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM runs \
@@ -233,7 +246,7 @@ const SPENT: &str = "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM runs \
 const SESSIONS: &str = "SELECT id, project_id, kind, title, state, agent_session, error, \
              (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events WHERE session_id=sessions.id \
               AND cost_usd != 0), \
-             created_at, updated_at, model, effort, mode FROM sessions ORDER BY id";
+             created_at, updated_at, model, effort, mode, run FROM sessions ORDER BY id";
 
 /// 10: how each answer in a chat ended, and which end the user has seen. What
 /// was there before counts as seen.
@@ -410,7 +423,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
         crew_id: r.get("crew_id")?,
         goal_id: r.get("goal_id")?,
         kind: RunKind::parse(&kind).ok_or_else(|| bad("run kind", kind))?,
-        agent: Agent::parse(&agent).ok_or_else(|| bad("agent", agent))?,
+        agent: Agent::read(&agent),
         title: r.get("title")?,
         prompt: r.get("prompt")?,
         status: RunStatus::parse(&status).ok_or_else(|| bad("run status", status))?,
@@ -571,7 +584,7 @@ impl Store {
             })
             .optional()?;
         let a = a.ok_or_else(|| Error::NotFound(format!("crew {crew_id}")))?;
-        Agent::parse(&a).ok_or_else(|| Error::Invalid(format!("crew {crew_id} has agent {a:?}")))
+        Ok(Agent::read(&a))
     }
 
     pub fn set_crew_agent(&self, crew_id: Id, agent: Agent) -> Result<()> {
@@ -1043,7 +1056,7 @@ impl Store {
             Ok(Session {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
-                kind: SessionKind::parse(&r.get::<_, String>(2)?).unwrap_or(SessionKind::Claude),
+                kind: SessionKind::read(&r.get::<_, String>(2)?),
                 title: r.get(3)?,
                 state: SessionState::parse(&r.get::<_, String>(4)?).unwrap_or(SessionState::Idle),
                 agent_session: r.get(5)?,
@@ -1054,6 +1067,7 @@ impl Store {
                 },
                 error: r.get(6)?,
                 cost_usd: r.get(7)?,
+                run: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
                 created_at: r.get(8)?,
                 updated_at: r.get(9)?,
             })
@@ -1141,6 +1155,7 @@ impl Store {
     }
 
     pub fn remove_session(&self, id: Id) -> Result<()> {
+        self.forget_review(id)?;
         self.conn
             .execute("DELETE FROM chat_ends WHERE session_id=?1", [id])?;
         self.conn
@@ -1155,12 +1170,47 @@ impl Store {
     }
 
     pub fn append_session_event(&self, id: Id, json: &str, cost_usd: f64) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO session_events (session_id, seq, at, cost_usd, json) VALUES (?1, \
-             (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id=?1), ?2, ?3, ?4)",
-            params![id, now(), cost_usd, json],
-        )?;
-        self.read_new_text(id, json)
+        let add = || {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO session_events (session_id, seq, at, cost_usd, json) VALUES (?1, \
+                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id=?1), \
+                     ?2, ?3, ?4)",
+                )?
+                .execute(params![id, now(), cost_usd, json])?;
+            self.read_new_text(id, json)
+        };
+        // What was paid is on the disk before anything goes on.
+        if cost_usd == 0.0 {
+            self.soon(add)
+        } else {
+            self.at_once(add)
+        }
+    }
+
+    /// Do `f` as one change, or as part of the one that is under way.
+    fn at_once<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let r = f()?;
+        tx.commit()?;
+        Ok(r)
+    }
+
+    /// Like [`Self::at_once`], without waiting for the disk: agents say many
+    /// things a second, and everybody waits for the store meanwhile. The
+    /// service may crash. Only when the whole computer does, the last of it
+    /// can be missing, back to the last change that did wait.
+    fn soon<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let r = self.at_once(f);
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        r
     }
 
     /// The last total claude gave for one of its sessions in a chat.
@@ -1426,16 +1476,18 @@ impl Store {
     // ---- events ----
 
     pub fn append_event(&self, run_id: Id, json: &str) -> Result<i64> {
-        let seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id=?1",
-            [run_id],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "INSERT INTO events (run_id, seq, at, json) VALUES (?1, ?2, ?3, ?4)",
-            params![run_id, seq, now(), json],
-        )?;
-        Ok(seq)
+        self.soon(|| {
+            let seq: i64 = self
+                .conn
+                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id=?1")?
+                .query_row([run_id], |r| r.get(0))?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO events (run_id, seq, at, json) VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![run_id, seq, now(), json])?;
+            Ok(seq)
+        })
     }
 
     /// Events after `after_seq`, oldest first, at most `limit`.
@@ -1486,6 +1538,33 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_do_not_wait_for_the_disk_but_everything_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("a.db")).unwrap();
+        let level = || -> i64 {
+            s.conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        let p = s.add_project("web", "/w", None).unwrap();
+        let c = s.add_session(p.id, SessionKind::Claude, "x").unwrap();
+        assert_eq!(s.soon(|| Ok(level())).unwrap(), 1, "NORMAL");
+        assert_eq!(level(), 2, "FULL again");
+        // Also after one that failed, and that one left nothing behind.
+        assert!(s.append_session_event(c.id + 1, "{}", 0.0).is_err());
+        assert_eq!(level(), 2);
+        assert!(s.conn.is_autocommit());
+        s.append_session_event(c.id, "{}", 0.0).unwrap();
+        s.append_session_event(c.id, "{}", 0.5).unwrap();
+        assert_eq!(s.last_session_seq(c.id).unwrap(), 2);
+        // Inside a bigger change it belongs to that.
+        let tx = s.conn.unchecked_transaction().unwrap();
+        s.append_session_event(c.id, "{}", 0.0).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(s.last_session_seq(c.id).unwrap(), 2);
+    }
 
     fn store_with_crew() -> (Store, Crew) {
         let s = Store::open_in_memory().unwrap();

@@ -198,7 +198,7 @@ fn agents(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
                     )))
                     .child(
                         mono_text(
-                            format!("{} · {}", agent_name(r.agent), usd(r.cost_usd)),
+                            crate::agents::with_cost(agent_name(r.agent), r.agent, r.cost_usd),
                             12.,
                             DIM,
                         )
@@ -345,6 +345,13 @@ fn changed(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
     }
     if t.changed.is_empty() {
         d = d.child(note("No changes yet."));
+    } else if crate::pages::changes::here(v) {
+        let read =
+            |v: &mut MainView, _: &ClickEvent, _: &mut gpui::Window, cx: &mut Context<MainView>| {
+                crate::pages::changes::open_beside(v, cx)
+            };
+        let b = crate::pages::changes::quiet("read-all", "Read them beside the chat");
+        d = d.child(b.mx(px(8.)).mb(px(4.)).on_click(cx.listener(read)));
     }
     for (ix, ch) in t.changed.iter().take(MAX_ROWS).enumerate() {
         let open = v.insp.diff.as_ref().filter(|(p, _)| *p == ch.path);
@@ -842,7 +849,7 @@ fn session(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
                 rows.push(("Ended", when(t)));
             }
             rows.push(("Tool calls", s.turns.len().to_string()));
-            rows.push(("Spent", usd(r.cost_usd)));
+            rows.extend(crate::agents::cost(r.agent, r.cost_usd).map(|c| ("Spent", c)));
             if r.denial_count() > 0 {
                 rows.push(("Denied", format!("{} tool calls", r.denial_count())));
             }
@@ -1130,7 +1137,7 @@ pub fn machine(v: &MainView, b: Option<&FleetBox>, cx: &mut Context<MainView>) -
             let sandbox = if mellifer_sys::LOCAL_SANDBOX {
                 "Agents run in a sandbox"
             } else {
-                "None for claude here: it runs with your own access"
+                "None here for most agents: they run with your own access"
             };
             rows.push(("Sandbox", sandbox.into()));
             m.live
@@ -1272,6 +1279,11 @@ pub fn agent_choices(agent: Agent, model: Option<&str>) -> (Vec<(String, Agent, 
     ]
     .map(|(l, a, m)| (l.to_string(), a, m.to_string()))
     .into();
+    for a in crate::agents::for_crews() {
+        if v.iter().all(|x| x.1 != a) {
+            v.push((format!("{} · default", agent_name(a)), a, String::new()));
+        }
+    }
     let model = model.unwrap_or("");
     let on = v.iter().position(|(_, a, m)| *a == agent && m == model);
     let on = on.unwrap_or_else(|| {
@@ -1289,7 +1301,7 @@ pub fn agent_choices(agent: Agent, model: Option<&str>) -> (Vec<(String, Agent, 
 }
 
 /// `trigger` with a menu that opens above it (the message box sits at the
-/// bottom of the window).
+/// bottom of the window). The trigger brings its own look under the mouse.
 #[allow(clippy::too_many_arguments)]
 pub fn menu_up(
     v: &MainView,
@@ -1307,7 +1319,6 @@ pub fn menu_up(
         .id(id)
         .relative()
         .cursor_pointer()
-        .hover(|s| s.bg(mellifer_ui::hover()))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             let options = options.iter().enumerate().map(|(ix, label)| {
                 let pick = pick.clone();

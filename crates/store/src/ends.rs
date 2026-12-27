@@ -71,7 +71,7 @@ impl Store {
 
     /// The last end of every chat that waits for the user to look at it.
     pub fn unread(&self) -> Result<Vec<ChatEnd>> {
-        let mut st = self.conn.prepare(&format!(
+        let mut st = self.conn.prepare_cached(&format!(
             "SELECT {FIELDS} FROM chat_ends e JOIN sessions s ON s.id=e.session_id \
              WHERE e.id > s.seen_end AND e.how != 'stopped' AND s.state != 'working' \
              AND e.id = (SELECT MAX(id) FROM chat_ends WHERE session_id=s.id) ORDER BY e.id"
@@ -80,10 +80,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Everything that ended since `since`, also what the user stopped: its
+    /// changes are there.
+    pub fn all_chat_ends(&self, since: i64) -> Result<Vec<ChatEnd>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {FIELDS} FROM chat_ends e WHERE e.at >= ?1 ORDER BY e.id"
+        ))?;
+        let rows = st.query_map([since], row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What ended from `since` up to and with `until`, oldest first. Not what
     /// the user stopped.
     pub fn chat_ends(&self, since: i64, until: i64) -> Result<Vec<ChatEnd>> {
-        let mut st = self.conn.prepare(&format!(
+        let mut st = self.conn.prepare_cached(&format!(
             "SELECT {FIELDS} FROM chat_ends e \
              WHERE e.at >= ?1 AND e.at <= ?2 AND e.how != 'stopped' ORDER BY e.id"
         ))?;

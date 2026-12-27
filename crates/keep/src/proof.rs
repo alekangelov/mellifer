@@ -1,10 +1,16 @@
 //! The proof command's sandbox on Linux: bubblewrap, with the same limits as
-//! the macOS profile in `merge`. No sandbox, no proof: it is never run
-//! without one there.
+//! the macOS profile in the daemon's `merge`. No sandbox, no proof: it is never
+//! run without one there, on a box neither.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+/// What of the environment the command may see. Everything else (tokens, keys,
+/// agent settings) is left out. Not TMPDIR: the sandbox has a /tmp of its own.
+const ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM",
+];
 
 /// Under HOME: hidden from the proof command, whose output is published.
 const HIDDEN: &[&str] = &[
@@ -31,7 +37,7 @@ const HIDDEN: &[&str] = &[
 ];
 
 /// What the sandbox is built around.
-pub(crate) struct Places<'a> {
+pub struct Places<'a> {
     pub wt: &'a Path,
     pub home: &'a Path,
     /// The repository's shared git dir: readable, so git works in `wt`.
@@ -43,7 +49,7 @@ pub(crate) struct Places<'a> {
     pub empty: &'a Path,
 }
 
-pub(crate) fn bwrap() -> Option<PathBuf> {
+fn bwrap() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .chain([PathBuf::from("/usr/bin")])
@@ -53,7 +59,7 @@ pub(crate) fn bwrap() -> Option<PathBuf> {
 
 /// bwrap's arguments up to the command. Later mounts cover earlier ones, so
 /// the order matters.
-pub(crate) fn bwrap_args(p: &Places) -> Vec<OsString> {
+fn bwrap_args(p: &Places) -> Vec<OsString> {
     let canon = |q: &Path| std::fs::canonicalize(q).unwrap_or_else(|_| q.to_path_buf());
     let mut a: Vec<OsString> = Vec::new();
     let mut add = |parts: &[&std::ffi::OsStr]| a.extend(parts.iter().map(|s| s.to_os_string()));
@@ -136,7 +142,38 @@ pub(crate) fn bwrap_args(p: &Places) -> Vec<OsString> {
     a
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// `cmd` in a sandbox around `p`. An error says why this computer can't make
+/// one; then it is not to be run at all.
+pub fn command(p: &Places, cmd: &str) -> Result<std::process::Command, String> {
+    let bwrap = bwrap().ok_or(
+        "bubblewrap is not installed. Install the `bubblewrap` package to have it run here",
+    )?;
+    std::fs::write(p.empty, "").map_err(|e| e.to_string())?;
+    let args = bwrap_args(p);
+    let build = |cmd: &str| {
+        let mut c = std::process::Command::new(&bwrap);
+        c.args(&args).args(["/bin/sh", "-c", cmd]).env_clear();
+        for k in ENV {
+            if let Some(v) = std::env::var_os(k) {
+                c.env(k, v);
+            }
+        }
+        c.env("CI", "1");
+        c
+    };
+    // Some systems don't let bubblewrap make a sandbox (AppArmor, containers).
+    let probe = build("true").output().map_err(|e| e.to_string())?;
+    if !probe.status.success() {
+        let why = String::from_utf8_lossy(&probe.stderr);
+        return Err(format!(
+            "bubblewrap can't make a sandbox here ({})",
+            why.trim().lines().last().unwrap_or("no reason given")
+        ));
+    }
+    Ok(build(cmd))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Output};

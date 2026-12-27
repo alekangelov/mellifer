@@ -31,17 +31,12 @@ type Run = Rc<dyn Fn(&mut MainView, &mut Window, &mut Context<MainView>)>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Icon(&'static str),
-    /// CC or CX.
     Agent(Agent),
 }
 
 impl Mark {
     pub fn of(kind: SessionKind) -> Self {
-        match kind {
-            SessionKind::Claude => Self::Agent(Agent::Claude),
-            SessionKind::Codex => Self::Agent(Agent::Codex),
-            SessionKind::Terminal => Self::Icon("terminal"),
-        }
+        kind.agent().map_or(Self::Icon("terminal"), Self::Agent)
     }
 
     pub fn draw(self, color: u32) -> AnyElement {
@@ -81,7 +76,7 @@ impl Item {
         self
     }
 
-    fn keys(mut self, keys: impl Into<SharedString>) -> Self {
+    pub fn keys(mut self, keys: impl Into<SharedString>) -> Self {
         self.keys = keys.into();
         self
     }
@@ -94,7 +89,7 @@ impl Item {
     }
 
     /// Starts a new group.
-    fn sep(mut self) -> Self {
+    pub fn sep(mut self) -> Self {
         self.sep = true;
         self
     }
@@ -331,6 +326,17 @@ pub fn open_at_top(v: &mut MainView, items: Vec<Item>, cx: &mut Context<MainView
     open(v, at, items, cx);
 }
 
+/// Under a button near the right edge, so it opens to the left.
+pub fn open_left_of(
+    v: &mut MainView,
+    at: Point<Pixels>,
+    items: Vec<Item>,
+    cx: &mut Context<MainView>,
+) {
+    let x = (at.x - mellifer_ui::px(WIDTH)).max(mellifer_ui::px(8.));
+    open(v, gpui::point(x, at.y + mellifer_ui::px(12.)), items, cx);
+}
+
 /// How wide a menu is.
 pub const WIDTH: f32 = 220.;
 
@@ -420,15 +426,30 @@ pub fn project(v: &MainView, id: Option<Id>, key: Option<String>, name: String) 
         out.push(copy("Copy name", name).sep());
         return about(out, row);
     };
-    for (label, kind) in [
-        ("New Claude chat", SessionKind::Claude),
-        ("New Codex chat", SessionKind::Codex),
-    ] {
+    let place = v.place_in(id);
+    let (on, off) = v.agents_at(&place);
+    for a in on.iter().take(MOST_AGENTS) {
+        let agent = a.agent.id;
+        let what = if a.agent.can.chat { " chat" } else { "" };
         out.push(
-            item(label, move |v, window, cx| {
-                v.blank_with(id, kind, window, cx);
+            item(
+                // "New GitHub Copilot CLI chat" is too long for a menu.
+                format!("New {}{what}", a.agent.name.trim_end_matches(" CLI")),
+                move |v, window, cx| {
+                    v.start_with(id, agent, window, cx);
+                },
+            )
+            .mark(Mark::Agent(agent)),
+        );
+    }
+    // A box nobody asked yet may have others too.
+    let asked = v.agents.was_asked(&v.place_in(id));
+    if on.len() > MOST_AGENTS || !off.is_empty() || !asked {
+        out.push(
+            item("More agents…", move |v, window, cx| {
+                v.more_agents(id, window, cx);
             })
-            .mark(Mark::of(kind)),
+            .icon("plus"),
         );
     }
     out.push(item("New terminal", move |v, _, cx| v.new_terminal(id, cx)).icon("terminal"));
@@ -460,6 +481,9 @@ pub fn project(v: &MainView, id: Option<Id>, key: Option<String>, name: String) 
     );
     about(out, row)
 }
+
+/// A menu lists this many agents, the last used first.
+const MOST_AGENTS: usize = 5;
 
 /// A chat, terminal or crew run, in the sidebar or as the open tab.
 pub fn session(v: &MainView, key: &str, name: &str, tab: bool) -> Vec<Item> {
@@ -712,6 +736,13 @@ fn opens(path: &str, change: Option<&Change>) -> Vec<Item> {
             })
             .icon("diff"),
         );
+        let p = path.to_string();
+        out.push(
+            item("Read in Changes", move |v, _, cx| {
+                crate::pages::changes::open_at(v, &p, cx)
+            })
+            .icon("review"),
+        );
     }
     out
 }
@@ -816,10 +847,13 @@ mod tests {
             lines: None,
             untracked: false,
         };
-        assert_eq!(labels(&opens("src/a.rs", Some(&ch('D')))), ["Show changes"]);
+        assert_eq!(
+            labels(&opens("src/a.rs", Some(&ch('D')))),
+            ["Show changes", "Read in Changes"]
+        );
         assert_eq!(
             labels(&opens("src/a.rs", Some(&ch('M')))),
-            ["Open", "Show changes"]
+            ["Open", "Show changes", "Read in Changes"]
         );
         assert_eq!(labels(&opens("src/a.rs", None)), ["Open"]);
     }

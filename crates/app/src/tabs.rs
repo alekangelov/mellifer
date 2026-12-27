@@ -34,6 +34,7 @@ use crate::context::RightClick;
 use crate::live::Command;
 use crate::model::{Reply, SessionView, Tone, Turn};
 use crate::pages::{self, Page};
+use crate::parts::What;
 use crate::term::{self, GridSize, TermPane, Terms};
 use crate::view::MainView;
 
@@ -264,11 +265,17 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                     }
                     _ => None,
                 };
+                // More terminals beside an agent's are plain shells.
+                let run = match v.stabs.shell {
+                    0 if v.stabs.box_term.is_none() => &s.run[..],
+                    _ => &[],
+                };
                 let pane = if let Some((dest, dir)) = on_box {
                     if plain {
-                        TermPane::ssh(&dest, dir.as_deref(), size)
+                        TermPane::ssh(&dest, dir.as_deref(), run, size)
                     } else {
-                        v.stabs.terms.open_on_box(&key, &dest, dir.as_deref())
+                        let terms = &mut v.stabs.terms;
+                        terms.open_on_box(&key, &dest, dir.as_deref(), run)
                     }
                 } else if v.model.demo {
                     Ok(TermPane::fixed(
@@ -280,6 +287,7 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                     ))
                 } else {
                     match &s.cwd {
+                        Some(d) if !run.is_empty() => TermPane::run(d, run, size),
                         Some(d) => TermPane::shell(d, s.repo.as_deref(), size),
                         None => Err(anyhow::anyhow!("This session has no folder to open.")),
                     }
@@ -331,7 +339,15 @@ fn ensure_term_ticker(v: &mut MainView, cx: &mut Context<MainView>) {
                     return false;
                 }
                 if this.stabs.terms.take_dirty() {
-                    cx.notify();
+                    let shells = this.panes_with(TAB_TERMINAL);
+                    this.redraw(
+                        |w| match w {
+                            What::Pane(p) => shells.contains(&p),
+                            What::Bar | What::Strip(_) => true,
+                            _ => false,
+                        },
+                        cx,
+                    );
                 }
                 true
             });
@@ -482,7 +498,7 @@ fn no_session(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     if v.nothing_yet() {
         return notice(
             "Open a folder to start",
-            "Chats with Claude or Codex and terminals live in it.",
+            "Chats with agents and terminals live in it.",
             vec![v.open_folder_button(cx).into_any_element()],
         )
         .into_any_element();
@@ -1924,7 +1940,7 @@ fn goal_detail(g: &GoalView, cx: &mut Context<MainView>) -> gpui::Div {
                 )
                 .child(
                     mono_text(
-                        format!("{} · {}", r.status, pages::usd(r.cost_usd)),
+                        crate::agents::with_cost(r.status.to_string(), r.agent, r.cost_usd),
                         12.5,
                         DIM,
                     )

@@ -43,6 +43,9 @@ pub struct Model {
     pub fleet: Option<std::sync::Arc<Fleet>>,
     /// Answers to the box commands the pages sent, by tag (live mode).
     pub replies: std::collections::BTreeMap<String, Reply>,
+    /// Live: another number when more changed than the words of the answer
+    /// being written.
+    pub news: u64,
 }
 
 /// Boxes as `status` reports them.
@@ -62,11 +65,26 @@ pub struct Fleet {
     /// What the chats and runs at work do right now.
     pub chats_now: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::Now>,
     pub runs_now: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::Now>,
+    /// What agents want a yes or no to, the oldest first.
+    pub questions: Vec<mellifer_protocol::agents::Question>,
 }
 
 impl Fleet {
     pub fn find(&self, name: &str) -> Option<&FleetBox> {
         self.boxes.iter().find(|b| b.view.name == name)
+    }
+
+    /// Chat `id` waits for a yes or no.
+    pub fn asks(&self, id: mellifer_core::Id) -> bool {
+        self.questions.iter().any(|q| q.session == id)
+    }
+
+    /// How chat `s` is doing.
+    pub fn dot(&self, s: &mellifer_core::Session) -> Dot {
+        match self.asks(s.id) {
+            true => Dot::Needs,
+            false => crate::live::chat_dot(s.state),
+        }
     }
 }
 
@@ -207,6 +225,8 @@ pub struct SessionView {
     pub since: Option<i64>,
     /// What a chat's agent does right now, read with its feed.
     pub now: Option<mellifer_protocol::Now>,
+    /// What a terminal runs instead of the shell: a program and its arguments.
+    pub run: Vec<String>,
 }
 
 /// Where a run on a box lives, for the Terminal tab.
@@ -603,7 +623,8 @@ impl Model {
 
     /// What needs you, as selection keys: what `N` steps through. Live, it is
     /// what the daemon counts in `needs_you` (paused goals and stopped runs),
-    /// then the unread chats, those that wait before those that are done.
+    /// then the chats that ask and the unread ones, those that wait before those
+    /// that are done.
     pub fn need_keys(&self) -> Vec<String> {
         let Some(st) = self.live.as_deref() else {
             return self
@@ -637,7 +658,15 @@ impl Model {
         let (done, wait): (Vec<_>, Vec<_>) =
             unread.partition(|e| e.how == mellifer_core::ends::How::Done);
         let chats = wait.into_iter().chain(done);
-        out.extend(chats.map(|e| format!("chat:{}", e.session_id)));
+        // Those that can't go on without an answer first.
+        let asks = self.fleet.iter().flat_map(|f| &f.questions);
+        let asks = asks.map(|q| q.session);
+        for id in asks.chain(chats.map(|e| e.session_id)) {
+            let k = format!("chat:{id}");
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
         out
     }
 
@@ -651,6 +680,7 @@ impl Model {
             checkins: Vec::new(),
             fleet: None,
             replies: Default::default(),
+            news: 0,
             org: s("Acme Labs"),
             need_count: 4,
             review_badge: Some(6),
@@ -718,6 +748,7 @@ impl Model {
             ],
             selected: Some(s("fix-auth-redirect")),
             session: Some(SessionView {
+                run: Vec::new(),
                 seqs: Default::default(),
                 place: String::new(),
                 since: None,

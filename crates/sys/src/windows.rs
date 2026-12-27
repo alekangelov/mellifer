@@ -35,6 +35,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindowAsync,
 };
 
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: `wide` ends in a NUL; what isn't asked for may be null.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// Hide a window of ours, also from the taskbar.
 pub fn hide_window(hwnd: isize) {
     // SAFETY: a stale handle only makes the call fail.
@@ -236,6 +252,16 @@ pub fn die_with_us(pid: u32) -> io::Result<()> {
         CloseHandle(p);
         r
     }
+}
+
+pub fn end_group(pid: u32) {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let mut c = Command::new(PathBuf::from(root).join("System32\\taskkill.exe"));
+    c.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = isolate(&mut c).status();
 }
 
 /// The program that runs as `pid`.

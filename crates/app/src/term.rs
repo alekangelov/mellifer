@@ -390,7 +390,10 @@ impl Shared {
     /// Draw this terminal again.
     fn news(&self) {
         self.dirty.store(true, Ordering::SeqCst);
-        NEWS.ring();
+        // Tests run side by side, and this would wake the window of another.
+        if !cfg!(test) {
+            NEWS.ring();
+        }
     }
 }
 
@@ -611,13 +614,39 @@ impl TermPane {
         Self::spawn(cmd, size)
     }
 
+    /// `run`, a program and its arguments, in `cwd`. No shell comes between.
+    pub fn run(cwd: &Path, run: &[String], size: GridSize) -> anyhow::Result<TermPane> {
+        if !cwd.is_dir() {
+            anyhow::bail!("The folder {} is not there any more.", cwd.display());
+        }
+        let [bin, args @ ..] = run else {
+            anyhow::bail!("There is nothing to run.");
+        };
+        let p = mellifer_sys::program::program(Path::new(bin))?;
+        // Windows would look in the folder first, where an agent can write.
+        if cfg!(windows) && !p.bin.is_absolute() {
+            anyhow::bail!("{bin} is not installed on this computer.");
+        }
+        let mut cmd = CommandBuilder::new(p.bin);
+        cmd.args(p.first);
+        cmd.args(args);
+        cmd.cwd(cwd);
+        Self::spawn(cmd, size)
+    }
+
     /// A plain connection, for a box [`TermPane::linked`] doesn't work on: a
     /// shell there over the user's own `ssh` (their config, agent and
     /// known_hosts): `ssh -t <dest>`, or with `dir`,
     /// `ssh -t <dest> -- cd <dir> && exec $SHELL -l`. The destination is
     /// checked the way the daemon checks it before it reaches argv.
-    pub fn ssh(dest: &str, dir: Option<&str>, size: GridSize) -> anyhow::Result<TermPane> {
-        let args = ssh_args(dest, dir)?;
+    /// `run` is what to start there first.
+    pub fn ssh(
+        dest: &str,
+        dir: Option<&str>,
+        run: &[String],
+        size: GridSize,
+    ) -> anyhow::Result<TermPane> {
+        let args = ssh_args(dest, dir, run)?;
         let mut cmd = CommandBuilder::new(ssh_bin());
         cmd.args(args);
         if let Some(home) = mellifer_sys::user_home() {
@@ -1807,12 +1836,13 @@ impl Terms {
         key: &str,
         dest: &str,
         dir: Option<&str>,
+        run: &[String],
     ) -> anyhow::Result<TermPane> {
         mellifer_core::remote::validate_destination(dest).map_err(|e| anyhow::anyhow!("{e}"))?;
         let old = self.held.get(key).filter(|h| h.on == dest).cloned();
         let resumed = old.is_some();
         let h = old.unwrap_or_else(|| Held::new(dest));
-        let p = h.open(&login_shell(dir), START_SIZE, resumed)?;
+        let p = h.open(&login_shell(dir, run), START_SIZE, resumed)?;
         self.held.insert(key.to_string(), h);
         Ok(p)
     }
@@ -1912,23 +1942,29 @@ pub fn git_hardening_env() -> Vec<(String, String)> {
 /// Arguments for `ssh` opening a terminal on `dest`, in `dir` when given
 /// (absolute, or relative to the box user's home). `--` ends ssh's options
 /// before the remote command, so nothing after the destination is read as one.
-pub fn ssh_args(dest: &str, dir: Option<&str>) -> anyhow::Result<Vec<String>> {
+pub fn ssh_args(dest: &str, dir: Option<&str>, run: &[String]) -> anyhow::Result<Vec<String>> {
     mellifer_core::remote::validate_destination(dest).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut a = vec!["-t".to_string(), dest.to_string()];
-    if dir.is_some_and(|d| !d.is_empty()) {
+    if dir.is_some_and(|d| !d.is_empty()) || !run.is_empty() {
         a.push("--".into());
-        a.push(login_shell(dir));
+        a.push(login_shell(dir, run));
     }
     Ok(a)
 }
 
-/// What a box runs for a terminal: the user's login shell, in `dir`.
-fn login_shell(dir: Option<&str>) -> String {
-    let shell = "exec \"$SHELL\" -l";
+/// What a box runs for a terminal: the user's login shell, in `dir`. With
+/// `run` that shell starts it first, as only it knows the user's `PATH`.
+fn login_shell(dir: Option<&str>, run: &[String]) -> String {
+    use mellifer_core::remote::shell_quote;
+    let mut shell = "exec \"$SHELL\" -l".to_string();
+    if !run.is_empty() {
+        let first = format!("{}; {shell}", mellifer_core::agents::shell_line(run));
+        shell = format!("exec \"$SHELL\" -lc {}", shell_quote(&first));
+    }
     let Some(d) = dir.filter(|d| !d.is_empty()) else {
-        return shell.into();
+        return shell;
     };
-    let q = mellifer_core::remote::shell_quote(d);
+    let q = shell_quote(d);
     if d.starts_with('/') {
         format!("cd {q} && {shell}")
     } else {
@@ -1942,9 +1978,9 @@ mod tests {
 
     #[test]
     fn ssh_args_check_the_destination_and_end_options() {
-        assert_eq!(ssh_args("me@box", None).unwrap(), vec!["-t", "me@box"]);
+        assert_eq!(ssh_args("me@box", None, &[]).unwrap(), vec!["-t", "me@box"]);
         assert_eq!(
-            ssh_args("ssh://me@box:2222", Some(".mellifer/worktrees/1-x/b")).unwrap(),
+            ssh_args("ssh://me@box:2222", Some(".mellifer/worktrees/1-x/b"), &[]).unwrap(),
             vec![
                 "-t",
                 "ssh://me@box:2222",
@@ -1953,7 +1989,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            ssh_args("box", Some("/srv/it's")).unwrap()[3],
+            ssh_args("box", Some("/srv/it's"), &[]).unwrap()[3],
             "cd '/srv/it'\\''s' && exec \"$SHELL\" -l"
         );
         for bad in [
@@ -1965,9 +2001,33 @@ mod tests {
             "box$(id)",
             "a\nb",
         ] {
-            assert!(ssh_args(bad, None).is_err(), "{bad:?} accepted");
+            assert!(ssh_args(bad, None, &[]).is_err(), "{bad:?} accepted");
         }
-        assert!(ssh_args("[fe80::1%en0]", None).is_ok());
+        assert!(ssh_args("[fe80::1%en0]", None, &[]).is_ok());
+    }
+
+    #[test]
+    fn a_program_on_a_box_is_quoted_twice() {
+        let run = ["it's".to_string(), "$(x)".into()];
+        assert_eq!(
+            login_shell(None, &run[1..]),
+            r#"exec "$SHELL" -lc ''\''$(x)'\''; exec "$SHELL" -l'"#
+        );
+        // It is one argument, with or without a folder.
+        let args = ssh_args("box", None, &run).unwrap();
+        assert_eq!(args.len(), 4);
+        assert!(login_shell(Some("/a b"), &run).starts_with("cd '/a b' && exec "));
+    }
+
+    #[test]
+    fn a_program_that_is_gone_says_so() {
+        let here = std::env::temp_dir();
+        let run = ["mellifer-no-such-agent".to_string()];
+        assert!(TermPane::run(&here, &[], START_SIZE).is_err());
+        if cfg!(windows) {
+            let e = TermPane::run(&here, &run, START_SIZE).err().unwrap();
+            assert!(e.to_string().contains("not installed"), "{e}");
+        }
     }
 
     fn scheme() -> Scheme {
@@ -2306,7 +2366,7 @@ mod tests {
         let (a, b) = (Held::new("box"), Held::new("box"));
         assert_ne!(a.id, b.id);
         assert_eq!(a.id.len(), "term-".len() + 16);
-        assert_eq!(login_shell(None), "exec \"$SHELL\" -l");
+        assert_eq!(login_shell(None, &[]), "exec \"$SHELL\" -l");
     }
 
     #[test]

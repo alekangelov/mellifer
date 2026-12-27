@@ -774,6 +774,46 @@ mod there {
                 (save(&Folder::open(dir)?, path, expect, &new)?, vec![])
             }
             ["changes", dir, known, wait] => changes(dir, known, secs(wait)?)?,
+            // Trees are `-` when they aren't given.
+            ["look", dir, old, new, space, known, wait] => {
+                let given = |t| if t == "-" { "" } else { t };
+                let sides = crate::look::Sides {
+                    old: given(old),
+                    new: given(new),
+                    ignore_space: space == "space",
+                };
+                let dir = expand(dir);
+                match crate::look::look(
+                    &dir,
+                    &crate::review::shelf(),
+                    sides,
+                    known,
+                    secs(wait)?,
+                    &|| false,
+                )? {
+                    None => ("same".into(), vec![]),
+                    Some(l) => {
+                        let whole = if l.whole { "whole" } else { "cut" };
+                        let mut out = crate::aside::pack(&l.aside);
+                        let head = format!(
+                            "look {} {} {} {whole} {} {}",
+                            l.old,
+                            l.new,
+                            l.committed,
+                            l.key,
+                            out.len()
+                        );
+                        out.extend(l.diff);
+                        (head, out)
+                    }
+                }
+            }
+            ["show", dir, tree, path] => {
+                match crate::look::text(&expand(dir), &crate::review::shelf(), tree, path)? {
+                    None => ("gone".into(), vec![]),
+                    Some(b) => ("text".into(), b),
+                }
+            }
             ["diff", dir, path] => ("diff".into(), one_diff(dir, path)?),
             ["get", dir, path, from, known] => return get(dir, path, size(from)?, known),
             ["put", i, name, n] if id(i) => {

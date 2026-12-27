@@ -206,6 +206,12 @@ impl Driver {
                 self.with(cx, |v, _, cx| v.go(p, cx))?;
                 Ok(json!(true))
             }
+            // What `git diff` printed into this file, in the demo's changes.
+            "diff" => {
+                let text = std::fs::read_to_string(arg).map_err(|e| e.to_string())?;
+                self.with(cx, |v, _, cx| crate::pages::changes::load(v, &text, cx))?;
+                Ok(json!(true))
+            }
             "terminal" => {
                 self.with(cx, |v, _, cx| v.set_tab(crate::tabs::TAB_TERMINAL, cx))?;
                 Ok(json!(true))
@@ -330,7 +336,13 @@ fn scroll_on(
         let _ = view.update(cx, |v, cx| {
             let end = f32::from(v.feed_scroll.max_offset().y);
             let up = if k < 0.5 { 1. - 2. * k } else { 2. * k - 1. };
-            v.feed_scroll.set_offset(point(px(0.), px(-end * up)));
+            // The changes, when they are in front: down from the top, and back.
+            if let Some(l) = crate::pages::changes::list_of(v) {
+                let end = l.max_offset_for_scrollbar().y;
+                l.set_offset_from_scrollbar(point(px(0.), -end * (1. - up)));
+                return cx.notify();
+            }
+            v.feed_scroll.glide_to(point(px(0.), px(-end * up)));
             cx.notify();
         });
         scroll_on(view, on, from, wall, window);

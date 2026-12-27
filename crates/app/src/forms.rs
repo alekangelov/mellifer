@@ -249,7 +249,6 @@ const TPL: [(&str, &str, &str); 6] = [
     ),
     ("Custom", "Your own job and trigger", "Choose a trigger"),
 ];
-const AGENTS: [&str; 2] = ["claude", "codex"];
 const MODES: [&str; 3] = ["local", "box", "overflow"];
 /// What the "Workers run on" control calls each of [`MODES`].
 const RUN_ON: [&str; 3] = [
@@ -1077,7 +1076,7 @@ fn submit_crew(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
         "name": name,
         "repo": repo,
         "test_cmd": (!test.is_empty()).then_some(test),
-        "agent": AGENTS[agent],
+        "agent": crate::agents::for_crews()[agent],
         "run_mode": MODES[mode],
     });
     if mode > 0 {
@@ -1802,6 +1801,7 @@ fn agent_sheet(v: &MainView, f: &GoalForm, cx: &mut Context<MainView>) -> Div {
 
 fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
     let i = &v.inputs.form;
+    let able = crate::agents::for_crews();
     let busy = f.sent.is_some();
     let intro = if f.then.is_some() {
         "Goals go to a crew, and there isn't one yet. A crew is a repository and the agents that work in it. Set one up and your goal comes next."
@@ -1900,17 +1900,20 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
             row()
                 .child(col(
                     "Agent",
-                    div().flex().child(seg(
+                    div().flex().child(crate::pages::dropdown_owned(
                         "form-agent",
-                        &["Claude", "Codex"],
+                        able.iter()
+                            .map(|a| crate::agents::label(*a).into())
+                            .collect(),
                         f.agent,
-                        28.,
+                        (180., 34.),
+                        v,
                         cx,
-                        |v, i| {
+                        std::rc::Rc::new(|v: &mut MainView, i| {
                             if let Some(Form::Crew(f)) = &mut v.form {
                                 f.agent = i;
                             }
-                        },
+                        }),
                     )),
                 ))
                 .child(col(
@@ -1946,12 +1949,13 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
             .child(boxes)
         })
         .when(
-            f.mode != 1 && f.agent == 0 && !mellifer_sys::LOCAL_SANDBOX,
+            f.mode != 1 && able[f.agent] != mellifer_core::Agent::Codex && !mellifer_sys::LOCAL_SANDBOX,
             |d| {
                 d.child(
                     text(
                         format!(
-                            "claude has no sandbox on {}, so workers here run with your own access. Give the crew a box to keep them off it.",
+                            "{} has no sandbox on {}, so workers here run with your own access. Give the crew a box to keep them off it.",
+                            crate::agents::label(able[f.agent]),
                             mellifer_sys::THIS_MACHINE
                         ),
                         13.,
@@ -1964,7 +1968,7 @@ fn crew_sheet(v: &MainView, f: &CrewForm, cx: &mut Context<MainView>) -> Div {
         )
         .child(
             text(
-                "Sign in inside claude or codex yourself; Mellifer runs your own installed binaries.",
+                "Sign in inside the agent yourself; Mellifer runs your own installed programs.",
                 12.5,
                 DIM,
             )

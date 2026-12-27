@@ -267,7 +267,7 @@ fn raw(mood: Mood, p: &Place, f: &Frame) -> Cell {
         // The bees do the rest: this is the comb they fly over.
         Mood::Swarm => {
             let v = (p.seed * TAU + t * 0.9).sin() * (p.x * 0.012 - t * 0.5).sin();
-            lit(0.1 + 0.09 * v, 0.55, 0.)
+            lit((0.02 + 0.13 * v).max(0.), 0.55, 0.)
         }
         // A beacon over the middle of the box, and rings that leave it.
         Mood::Needs => {

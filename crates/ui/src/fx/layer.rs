@@ -8,17 +8,17 @@
 //! can't be seen.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Bounds, ContentMask, Context, Entity, Font, Hsla, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, Point, Render, SharedString, Styled, TextAlign, TextRun,
-    Window, canvas, div, point, px, size,
+    App, Bounds, Canvas, ContentMask, Context, Entity, EntityId, Font, Hsla, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, Pixels, Point, Render, SharedString, Styled,
+    TextAlign, TextRun, Window, canvas, div, point, px, size,
 };
 
 use super::field::{self, Cell, Frame, Place, Rim, STEP, smooth};
-use super::sprite::{self, Shape, put};
+use super::sprite::{self, Light, Shape, put, shed};
 use super::{Mood, Scene, Tool, hot, marks, strength, tint};
 use crate::{color, hsla, motion, theme, zoom};
 
@@ -56,6 +56,12 @@ pub(crate) enum What {
     /// Agents on their way between a middle and where each one works, as
     /// parts of the slot's size.
     Trips(Vec<(u64, (f32, f32), Mood)>),
+    /// What other views left here gets softer on its way down, and ends there:
+    /// from there to `end` is the message box.
+    Haze {
+        most: Pixels,
+        end: Pixels,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -67,14 +73,105 @@ pub(crate) struct Slot {
     pub level: f32,
 }
 
-#[derive(Default)]
-struct Board {
+/// What one view of the window left. It stays while that view is replayed.
+#[derive(Debug)]
+struct Group {
+    view: EntityId,
     slots: Vec<Slot>,
     /// What floats over the window, and how many slots were left before it:
-    /// it hides those.
+    /// it hides those, and all of other views.
     covers: Vec<(Bounds<Pixels>, usize)>,
+}
+
+#[derive(Default)]
+struct Board {
+    /// In the order they are drawn.
+    groups: Vec<Group>,
+    /// The view being painted.
+    open: usize,
     /// Something lies over the window: draw below it, standing still.
     frozen: bool,
+}
+
+impl Board {
+    /// Keep what `views` left, in their order, and forget all others.
+    fn begin(&mut self, frozen: bool, views: &[EntityId]) {
+        let mut old = std::mem::take(&mut self.groups);
+        self.groups = views
+            .iter()
+            .map(|v| match old.iter().position(|g| g.view == *v) {
+                Some(i) => old.swap_remove(i),
+                None => Group {
+                    view: *v,
+                    slots: Vec::new(),
+                    covers: Vec::new(),
+                },
+            })
+            .collect();
+        self.open = 0;
+        self.frozen = frozen;
+    }
+
+    fn find(&self, view: EntityId) -> Option<usize> {
+        self.groups.iter().position(|g| g.view == view)
+    }
+
+    /// `view` is painted anew.
+    fn open(&mut self, view: EntityId) {
+        if let Some(i) = self.find(view) {
+            self.open = i;
+            self.groups[i].slots.clear();
+            self.groups[i].covers.clear();
+        }
+    }
+
+    /// Where `view` leaves things. One without a group is inside the last.
+    fn group(&mut self, view: EntityId) -> Option<&mut Group> {
+        let i = self.find(view).unwrap_or(self.open);
+        self.groups.get_mut(i)
+    }
+
+    /// The haze over `s`, which the view `g` left.
+    fn haze(&self, g: usize, s: &Slot) -> Option<&Slot> {
+        let last = self.groups.len().saturating_sub(1);
+        let others = self.groups.iter().enumerate();
+        let mut all = others.filter(|(i, _)| *i != g && g < last);
+        all.find_map(|(_, o)| {
+            o.slots.iter().find(|h| {
+                let What::Haze { end, .. } = h.what else {
+                    return false;
+                };
+                let below = s.at.bottom() > h.at.top() && s.at.top() < end;
+                below && s.at.left() < h.at.right() && s.at.right() > h.at.left()
+            })
+        })
+    }
+
+    /// The slots to draw, each with the haze over it.
+    fn seen(&self) -> Vec<(Slot, Option<Slot>)> {
+        if self.frozen {
+            return Vec::new();
+        }
+        let last = self.groups.len().saturating_sub(1);
+        let hidden = |g: usize, i: usize, s: &Slot| {
+            // The comb goes around what floats over it.
+            !matches!(
+                s.what,
+                What::Edge { .. } | What::Stage(_) | What::Haze { .. }
+            ) && self.groups.iter().enumerate().any(|(j, over)| {
+                let above = |below: usize| if j == g { i < below } else { g < last };
+                let mut all = over.covers.iter();
+                all.any(|(c, below)| above(*below) && c.intersects(&s.at))
+            })
+        };
+        let mut out = Vec::new();
+        for (g, group) in self.groups.iter().enumerate() {
+            let all = group.slots.iter().enumerate();
+            let all = all.filter(|(i, s)| !hidden(g, *i, s));
+            out.extend(all.map(|(_, s)| (s.clone(), self.haze(g, s).cloned())));
+        }
+        out
+    }
 }
 
 thread_local! {
@@ -82,19 +179,31 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-/// The window is about to be drawn anew. `frozen` while something covers it.
-pub fn begin(frozen: bool) {
-    BOARD.with_borrow_mut(|b| {
-        b.slots.clear();
-        b.covers.clear();
-        b.frozen = frozen;
-    });
+/// The window is about to be drawn, of these views, the ones on top last.
+/// What a view left stays until it is painted anew (see [`part`]). `frozen`
+/// while something covers the window.
+pub fn begin(frozen: bool, views: &[EntityId]) {
+    BOARD.with_borrow_mut(|b| b.begin(frozen, views));
 }
 
-pub(crate) fn cover(at: Bounds<Pixels>) {
+/// The first child of a view named in [`begin`].
+pub fn part() -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        |_, (), window, _| {
+            let view = window.current_view();
+            BOARD.with_borrow_mut(|b| b.open(view));
+        },
+    )
+    .absolute()
+}
+
+pub(crate) fn cover(at: Bounds<Pixels>, window: &Window) {
     BOARD.with_borrow_mut(|b| {
-        let below = b.slots.len();
-        b.covers.push((at, below));
+        if let Some(g) = b.group(window.current_view()) {
+            let below = g.slots.len();
+            g.covers.push((at, below));
+        }
     });
 }
 
@@ -106,11 +215,13 @@ pub(crate) fn leave(slot: Slot, window: &mut Window, cx: &mut App) {
     }
     let pair = matches!(slot.what, What::Stage(_));
     let frozen = BOARD.with_borrow_mut(|b| {
-        b.slots.push(slot.clone());
+        if let Some(g) = b.group(window.current_view()) {
+            g.slots.push(slot.clone());
+        }
         b.frozen
     });
     if frozen && !pair {
-        STATE.with_borrow_mut(|s| s.paint(&slot, window, cx));
+        STATE.with_borrow_mut(|s| s.paint(&slot, None, window, cx));
     }
 }
 
@@ -168,8 +279,28 @@ impl State {
         self.stages.retain(|_, s| f - s.frame < KEEP);
     }
 
-    fn paint(&mut self, slot: &Slot, window: &mut Window, cx: &mut App) -> Pace {
-        let seen = ContentMask { bounds: slot.seen };
+    /// Nothing is painted below `end`.
+    fn paint(
+        &mut self,
+        slot: &Slot,
+        end: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Pace {
+        let mut bounds = slot.seen;
+        // The light around a mark isn't cut off by the line it stands in.
+        if matches!(slot.what, What::Mark { .. } | What::Comb { .. })
+            && bounds.intersect(&slot.at) == slot.at
+        {
+            bounds = bounds.dilate(slot.at.size.height);
+        }
+        if let Some(end) = end {
+            bounds.size.height = bounds.size.height.min(end - bounds.top());
+        }
+        if bounds.size.height <= px(0.) {
+            return Pace::Still;
+        }
+        let seen = ContentMask { bounds };
         window.with_content_mask(Some(seen), |window| {
             window.paint_layer(|window| self.paint_in(slot, window, cx))
         })
@@ -184,6 +315,7 @@ impl State {
                 let (moving, parts) = self.turn(slot.key, *mood);
                 for (m, k) in parts.into_iter().flatten() {
                     let t = if still { still_at(m) } else { self.clock };
+                    halo(m, mid, d * 3., t, 0.2 * k * slot.level, window, cx);
                     marks::mark(m, *n, *hollow, mid, d, t, k * slot.level, window, cx);
                 }
                 moving
@@ -192,6 +324,7 @@ impl State {
                 let (moving, parts) = self.turn(slot.key, *mood);
                 for (m, k) in parts.into_iter().flatten() {
                     let t = if still { still_at(m) } else { self.clock };
+                    halo(m, mid, d * 2.7, t, 0.24 * k * slot.level, window, cx);
                     marks::comb(m, *n, mid, d, t, k * slot.level, window, cx);
                 }
                 moving
@@ -241,19 +374,15 @@ impl State {
             }
             What::Edge { round } => {
                 let area = BOARD.with_borrow(|b| {
-                    let mut all = b.slots.iter().rev();
+                    let mut all = b.groups.iter().flat_map(|g| &g.slots);
                     all.find_map(|s| match &s.what {
-                        What::Stage(scene) if s.key == slot.key => Some((s.at, scene.clone())),
+                        What::Stage(scene) if s.key == slot.key => Some((s.seen, scene.clone())),
                         _ => None,
                     })
                 });
-                let Some((area, scene)) = area else {
+                let Some((seen, scene)) = area else {
                     return Pace::Still;
                 };
-                let covers = BOARD.with_borrow(|b| {
-                    let all = b.covers.iter().map(|(c, _)| *c);
-                    all.filter(|c| c.intersects(&area)).collect()
-                });
                 let stage = self
                     .stages
                     .entry(slot.key)
@@ -261,12 +390,12 @@ impl State {
                 stage.frame = self.frame;
                 stage.look(&scene, self.clock);
                 let room = Room {
-                    area,
+                    seen,
                     edge: slot.at,
                     round: *round,
                     zoom: zoom(),
                 };
-                stage.place(room, covers);
+                stage.place(room);
                 stage.step(self.clock, self.dt, still);
                 stage.draw(slot.level, self.clock, window, cx);
                 if still || !stage.moves() {
@@ -277,7 +406,7 @@ impl State {
                     Pace::Smooth
                 }
             }
-            What::Stage(_) => Pace::Still,
+            What::Stage(_) | What::Haze { .. } => Pace::Still,
         }
     }
 
@@ -327,6 +456,44 @@ pub(crate) fn still_at(m: Mood) -> f32 {
         Mood::Move { .. } => 2.5 * 1.62,
         _ => 11.6,
     }
+}
+
+/// The soft light behind a small mark that moves, up and down very slowly.
+fn halo(m: Mood, mid: Point<Pixels>, d: f32, t: f32, a: f32, window: &mut Window, cx: &App) {
+    if !m.moves() || strength() == 0 {
+        return;
+    }
+    let c = match m {
+        Mood::Needs => hsla(color::INK),
+        Mood::Dream => tint(super::DUSK, 1.),
+        _ => tint(0., 1.),
+    };
+    let quiet = if m == Mood::Sleep { 0.4 } else { 1. };
+    let full = [0., 0.6, 1.][strength() as usize];
+    let a = a * quiet * full * (0.8 + 0.2 * (t * 1.3).sin());
+    put(Shape::Glow, mid, d, 1., 0., c.opacity(a), window, cx);
+}
+
+/// The accent as light, `turn` around the colour wheel and `k` of the way to
+/// its hottest. On white the accent is dark, to be read as words; light there
+/// is a clear colour, or it looks like smoke.
+fn shine_in(turn: f32, k: f32) -> Hsla {
+    if theme::is_light() {
+        let c = tint(turn, 1.);
+        let s = if c.s < 0.1 {
+            c.s
+        } else {
+            (c.s * 1.5).clamp(0.8, 1.)
+        };
+        return Hsla {
+            s,
+            l: 0.6 - 0.12 * k,
+            ..c
+        };
+    }
+    let mut c = hot(k);
+    c.h = (c.h + turn).rem_euclid(1.);
+    c
 }
 
 /// Letters that light up as a band of light passes over them.
@@ -427,8 +594,7 @@ fn trip(
         let bow = side * 0.11 * far * (s * std::f32::consts::PI).sin();
         (dx * s - dy / far * bow, dy * s + dx / far * bow)
     };
-    let (p, q) = (place(k), place((k + 0.012).fract()));
-    let turn = (q.0 - p.0).atan2(-(q.1 - p.1));
+    let p = place(k);
     let at = |p: (f32, f32)| point(from.x + px(p.0), from.y + px(p.1));
     put(
         Shape::Glow,
@@ -441,28 +607,30 @@ fn trip(
         cx,
     );
     if !still {
-        for i in 1..=5 {
+        for i in 1..=9 {
             let i = i as f32;
-            let p = at(place((k - 0.011 * i).rem_euclid(1.)));
+            let p = at(place((k - 0.008 * i).rem_euclid(1.)));
             put(
-                Shape::Hex,
+                Shape::Glow,
                 p,
-                6. * z,
-                1. - 0.12 * i,
+                24. * z,
+                1. - 0.07 * i,
                 0.,
-                tint(0., 0.55 - 0.09 * i),
+                hot(0.25).opacity(0.42 - 0.042 * i),
                 window,
                 cx,
             );
         }
     }
-    put(Shape::Bee, at(p), 16. * z, 1., turn, hot(0.85), window, cx);
+    put(Shape::Glow, at(p), 24. * z, 1., 0., hot(0.5), window, cx);
+    put(Shape::Glow, at(p), 13. * z, 1., 0., hot(1.), window, cx);
 }
 
 /// Where a stage is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Room {
-    area: Bounds<Pixels>,
+    /// The part of the window its light may fall on.
+    seen: Bounds<Pixels>,
     edge: Bounds<Pixels>,
     round: f32,
     zoom: f32,
@@ -476,7 +644,14 @@ struct Bee {
     x: f32,
     y: f32,
     turn: f32,
+    /// Where it was, the last first, and when that was noted.
+    trail: VecDeque<(f32, f32)>,
+    noted: f32,
 }
+
+/// Seconds between the places a bee leaves behind, and how many there are.
+const NOTE: f32 = 0.05;
+const TRAIL: usize = 9;
 
 /// Out of the comb, and into it.
 const SPLIT: f32 = 0.5;
@@ -494,14 +669,25 @@ struct Stage {
     /// How white, red, grey and dusky the light is.
     tone: [f32; 4],
     bees: Vec<Bee>,
-    room: Option<(Room, Vec<Bounds<Pixels>>)>,
+    room: Option<Room>,
+    /// The comb in front, which comes into focus where something happens.
     places: Vec<Place>,
     cells: Vec<Cell>,
+    /// A larger one far behind it, never in focus: its light alone.
+    deep: Vec<(Place, f32)>,
+    /// Wide light at the very back, in as many parts along the box: how much
+    /// and how high.
+    pools: [(f32, f32); POOLS],
     rims: Vec<(Rim, Piece)>,
     rim: Vec<f32>,
     fresh: bool,
     frame: u64,
 }
+
+/// The parts of the light at the back.
+const POOLS: usize = 11;
+/// How much larger the comb behind is.
+const DEEP: f32 = 2.5;
 
 /// A piece of a box's edge, in the design's pixels from its corner.
 #[derive(Debug, Clone, Copy)]
@@ -555,6 +741,8 @@ impl Stage {
             room: None,
             places: Vec::new(),
             cells: Vec::new(),
+            deep: Vec::new(),
+            pools: [(0., 20.); POOLS],
             rims: Vec::new(),
             rim: Vec::new(),
             fresh: true,
@@ -602,78 +790,46 @@ impl Stage {
         now - self.since
     }
 
-    /// Lay out the cells, when the box or what lies over it moved.
-    fn place(&mut self, room: Room, covers: Vec<Bounds<Pixels>>) {
-        if self
-            .room
-            .as_ref()
-            .is_some_and(|(r, c)| *r == room && *c == covers)
-        {
+    /// Lay out the cells, when the box moved.
+    fn place(&mut self, room: Room) {
+        if self.room.as_ref() == Some(&room) {
             return;
         }
-        let old: HashMap<(i32, i32), Cell> = self
-            .places
-            .iter()
-            .zip(&self.cells)
-            .map(|(p, c)| ((p.row, p.col), *c))
-            .collect();
+        let near = std::mem::take(&mut self.places);
+        let near = near.iter().zip(&self.cells);
+        let near: HashMap<(i32, i32), Cell> = near.map(|(p, c)| ((p.row, p.col), *c)).collect();
+        let far = self.deep.iter().map(|(p, v)| ((p.row, p.col), *v));
+        let far: HashMap<(i32, i32), f32> = far.collect();
         let z = room.zoom;
-        let (area, edge) = (room.area, room.edge);
+        let edge = room.edge;
         let half = f32::from(edge.size.width) / 2. / z;
         let high = f32::from(edge.size.height) / z;
-        let up = f32::from(edge.top() - area.top()) / z;
-        let down = f32::from(area.bottom() - edge.top()) / z;
-        let left = f32::from(edge.center().x - area.left()) / z;
-        let right = f32::from(area.right() - edge.center().x) / z;
-        self.places.clear();
-        let rows = -((down / STEP.1) as i32)..=((up / STEP.1) as i32);
-        let cols = ((half + REACH.0) / STEP.0) as i32 + 1;
-        for row in rows {
-            for col in -cols..=cols {
-                let x = (col as f32 + row.rem_euclid(2) as f32 / 2.) * STEP.0;
-                let y = 10.5 + row as f32 * STEP.1;
-                let r = STEP.0 / 2.;
-                let shown = y + r < up && -y + r < down && r - x < left && x + r < right;
-                let below = -y > high;
-                // Behind the box there is nothing to see.
-                let behind = x.abs() < half + r + 1. && y < r && -y < high + r;
-                if !shown || behind {
-                    continue;
-                }
-                let dx = (x.abs() - half).max(0.) / REACH.0;
-                let dy = if below { -y - high } else { y.max(0.) } / REACH.1;
-                // Beside the box it gets lost towards the bottom.
-                let low = 1. - 0.92 * smooth(0., high + 8., -y);
-                let fade = low * (1. - smooth(0.1, 1., dx.hypot(dy)));
-                let at = point(edge.center().x + px(x * z), edge.top() - px(y * z));
-                let covered = covers.iter().any(|c| c.dilate(px(r * z)).contains(&at));
-                if fade < 0.02 || covered {
-                    continue;
-                }
-                self.places.push(Place {
-                    x,
-                    y,
-                    row,
-                    col,
-                    seed: field::hash(row, col, 0),
-                    fade,
-                });
-            }
-        }
+        let shown = |p: &Place| {
+            let at = point(edge.center().x + px(p.x * z), edge.top() - px(p.y * z));
+            room.seen.dilate(px(20. * z)).contains(&at)
+        };
+        self.places = lay(1., half).filter(&shown).collect();
         self.cells = self
             .places
             .iter()
-            .map(|p| old.get(&(p.row, p.col)).copied().unwrap_or_default())
+            .map(|p| near.get(&(p.row, p.col)).copied().unwrap_or_default())
+            .collect();
+        self.deep = lay(DEEP, half)
+            .filter(shown)
+            .map(|p| {
+                let was = far.get(&(p.row, p.col));
+                (p, was.copied().unwrap_or(0.))
+            })
             .collect();
         self.rims = rims(half * 2., high, room.round);
         self.rim.resize(self.rims.len(), 0.);
-        self.room = Some((room, covers));
+        self.room = Some(room);
     }
 
     fn half(&self) -> f32 {
         self.room
             .as_ref()
-            .map_or(1., |(r, _)| f32::from(r.edge.size.width) / 2. / r.zoom)
+            .map_or(1., |r| f32::from(r.edge.size.width) / 2. / r.zoom)
     }
 
     /// Move everything `dt` on towards what the mood asks for. Nothing jumps:
@@ -695,13 +851,13 @@ impl Stage {
         self.level = if still {
             to
         } else {
-            motion::approach(self.level, to, 5., dt)
+            motion::approach(self.level, to, 3., dt)
         };
         let out = self.bees.iter().filter(|b| b.home.is_none()).count();
         self.swarm = ease(self.swarm, if out > 1 { 1. } else { 0. }, 1.8);
         let want = tone(self.mood);
         for (t, w) in self.tone.iter_mut().zip(want) {
-            *t = ease(*t, w, 6.);
+            *t = ease(*t, w, 3.);
         }
         if still {
             // Bees sit where they work.
@@ -767,12 +923,48 @@ impl Stage {
             if here < 0. {
                 continue;
             }
-            let settle = 0.35 + 0.65 * smooth(0., 0.45, here);
-            let rate = settle * if want.light > c.light { 24. } else { 9. };
+            let settle = 0.2 + 0.8 * smooth(0., 0.9, here);
+            // What was lit glows on.
+            let rate = settle * if want.light > c.light { 15. } else { 4.2 };
             let k = 1. - (-rate * dt).exp();
             c.light += (want.light - c.light) * k;
             c.size += (want.size - c.size) * k;
             c.hot += (want.hot - c.hot) * k;
+        }
+        // Behind, all goes slower.
+        let near = 1300. - 600. * self.swarm;
+        for (p, v) in &mut self.deep {
+            let mut want = if over {
+                0.
+            } else {
+                field::cell(self.mood, p, &f).light
+            };
+            for (x, y, k) in &lights {
+                let (dx, dy) = (p.x - x, p.y - y);
+                want = want.max((-(dx * dx + dy * dy) / near).exp() * k * 0.8);
+            }
+            *v = ease(*v, want, if want > *v { 3.4 } else { 1.5 });
+        }
+        let mut sums = [(0., 0., 0.); POOLS];
+        for (p, c) in self.places.iter().zip(&self.cells) {
+            let at = (p.x / (half * SPAN) + 1.) / 2. * (POOLS - 1) as f32;
+            if (0. ..(POOLS - 1) as f32).contains(&at) {
+                let (i, k) = (at as usize, at.fract());
+                for (i, k) in [(i, 1. - k), (i + 1, k)] {
+                    let (light, y, all) = &mut sums[i];
+                    let lit = c.light * p.fade * k;
+                    *light += lit;
+                    *y += lit * p.y;
+                    *all += p.fade * k;
+                }
+            }
+        }
+        for ((v, y), (light, high, all)) in self.pools.iter_mut().zip(sums) {
+            let to = 1. - (-5.2 * light / f32::max(all, 0.5)).exp();
+            *v = ease(*v, to, if to > *v { 2.6 } else { 1.1 });
+            if light > 0.05 {
+                *y = ease(*y, high / light, 1.6);
+            }
         }
         for ((p, _), v) in self.rims.iter().zip(&mut self.rim) {
             let want = if over {
@@ -780,7 +972,7 @@ impl Stage {
             } else {
                 field::rim(self.mood, p, &f, out)
             };
-            *v = ease(*v, want, if want > *v { 34. } else { 13. });
+            *v = ease(*v, want, if want > *v { 22. } else { 5.5 });
         }
     }
 
@@ -791,7 +983,7 @@ impl Stage {
     fn color(&self, turn: f32) -> Hsla {
         let [ink, red, grey, dusk] = self.tone;
         let mut c = hsla_mix(
-            tint(turn + super::DUSK * dusk, 1.),
+            shine_in(turn + super::DUSK * dusk, 0.),
             hsla(color::DOT_PAUSED),
             grey,
         );
@@ -802,84 +994,92 @@ impl Stage {
     fn draw(&self, level: f32, now: f32, window: &mut Window, cx: &App) {
         let strong = [0., 0.5, 1.][strength() as usize];
         let level = self.level * level * strong;
-        let Some((room, _)) = self.room.as_ref().filter(|_| level > 0.004) else {
+        let Some(room) = self.room.as_ref().filter(|_| level > 0.004) else {
             return;
         };
         let z = room.zoom;
+        let half = self.half();
         let top = point(room.edge.center().x, room.edge.top());
         let at = |x: f32, y: f32| point(top.x + px(x * z), top.y - px(y * z));
         let base = self.color(0.);
-        let high = hsla_mix(self.color(0.), hsla(color::SAGE_HI), 1. - self.tone[0]);
+        let high = hsla_mix(base, shine_in(0., 1.), 1. - self.tone[0]);
         // The same light is stronger on black than on white.
         let on = if theme::is_light() { 0.8 } else { 1. };
+        let t = if motion::still() { 3. } else { now };
 
-        // Its glow, from the light in each part of the comb.
-        const PART: f32 = 62.;
-        let mut parts: HashMap<i32, (f32, f32)> = HashMap::new();
-        for (p, c) in self.places.iter().zip(&self.cells) {
-            let v = c.light * p.fade;
-            let e = parts.entry((p.x / PART).round() as i32).or_default();
-            *e = (e.0 + v, e.1 + v * p.y);
-        }
-        let (area, edge) = (room.area, room.edge);
-        let around = [
-            Bounds::from_corners(area.origin, point(area.right(), edge.top())),
-            Bounds::from_corners(
-                point(area.left(), edge.top()),
-                point(edge.left(), area.bottom()),
-            ),
-            Bounds::from_corners(point(edge.right(), edge.top()), area.bottom_right()),
-        ];
-        for (i, (sum, y)) in parts {
-            if sum < 0.2 {
-                continue;
-            }
-            let x = i as f32 * PART;
-            let a = (sum * 0.022).min(0.2) * level * on;
-            let mid = at(x, y / sum);
-            let draw = |window: &mut Window| {
-                put(
-                    Shape::Glow,
-                    mid,
-                    210. * z,
-                    1.,
-                    0.,
-                    base.opacity(a),
-                    window,
-                    cx,
-                );
-            };
-            // Nothing lights up the box from within.
-            let reach = 105. * z;
-            let touches =
-                |b: &Bounds<Pixels>| b.dilate(px(reach)).contains(&mid) && b.size.width > px(0.);
-            for bounds in around.into_iter().filter(touches) {
-                window.with_content_mask(Some(ContentMask { bounds }), draw);
-            }
+        // At the back: wide light that drifts, slower than all the rest.
+        let part = 2. * half * SPAN / (POOLS - 1) as f32;
+        // Where all is lit nothing stands out: with many at work the dark
+        // between them stays dark.
+        let mean = self.pools.iter().map(|p| p.0).sum::<f32>() / POOLS as f32;
+        for (i, (v, y)) in self.pools.iter().enumerate() {
+            let apart = ((v - mean * 0.9) * 1.7).clamp(0., 1.);
+            let v = v + (apart - v) * self.swarm;
+            let k = i as f32;
+            let x = (k * part - half * SPAN) + 16. * (t * 0.23 + k * 1.7).sin();
+            let y = y * 0.8 + 7. * (t * 0.31 + k * 2.3).sin();
+            let wide = part * (5.6 - 1.8 * self.swarm) * (1. + 0.1 * (t * 0.19 + k).sin());
+            let c = base.opacity(0.15 * v * level * on);
+            shed(
+                Light::Pool,
+                at(x, y),
+                (wide * z, 330. * z),
+                0.,
+                c,
+                window,
+                cx,
+            );
         }
 
+        // In the middle: a comb out of focus.
+        let d = STEP.0 * DEEP * 1.62 * z;
+        for (p, v) in &self.deep {
+            let sway = 5. * (t * 0.27 + p.seed * std::f32::consts::TAU).sin();
+            let a = (0.015 * (1. - self.swarm) + 0.3 * v) * p.fade * level * on;
+            let d = d * (0.86 + 0.2 * v);
+            let c = base.opacity(a);
+            shed(Light::Far, at(p.x + sway, p.y), (d, d), 0., c, window, cx);
+        }
+
+        // In front: cells that come into focus as they light up.
         let warm: Vec<Hsla> = (0..=8)
             .map(|i| hsla_mix(base, high, i as f32 / 8.))
             .collect();
-        let line = base.opacity(1.);
-        let d = STEP.0 * 0.98 * z;
+        let d = STEP.0 * z;
         for (p, c) in self.places.iter().zip(&self.cells) {
-            let fade = p.fade * level;
+            let fade = p.fade * level * on;
+            let light = c.light.min(1.);
+            if light * fade < 0.018 {
+                continue;
+            }
             let mid = at(p.x, p.y);
-            // The empty comb is always there, faintly.
-            let empty = (0.11 + 0.12 * c.light) * fade * on;
-            put(Shape::Line, mid, d, 1., 0., line.opacity(empty), window, cx);
-            let a = (c.light * 0.92).min(1.) * fade * on;
-            if a > 0.01 {
-                let hot = warm[(c.hot.clamp(0., 1.) * 8.) as usize];
-                let big = 0.2 + 0.72 * c.size.min(1.);
-                put(Shape::Hex, mid, d, big, 0., hot.opacity(a), window, cx);
+            // Through the box's glass nothing is sharp.
+            let glass = p.y < 6. && p.x.abs() < half + 8.;
+            let sharp = if glass { 0. } else { smooth(0.38, 1., light) };
+            let c = |a: f32| warm[(c.hot.clamp(0., 1.) * 8.) as usize].opacity(a);
+            let big = 0.62 + 0.38 * smooth(0., 1., light);
+            if glass && light < 0.25 {
+                continue;
+            }
+            let soft = 2.25 * d * big;
+            let a = light * (0.5 - 0.2 * sharp) * fade;
+            shed(Light::Cell, mid, (soft, soft), 0., c(a), window, cx);
+            if sharp > 0.02 {
+                let d = d * 0.92 * big;
+                let a = 0.8 * sharp * fade;
+                shed(Light::Hex, mid, (d, d), 0., c(a), window, cx);
+                let a = 0.16 * sharp * fade;
+                if sharp > 0.4 {
+                    shed(Light::Pool, mid, (d * 6., d * 6.), 0., c(a), window, cx);
+                }
             }
         }
 
         self.draw_rim(room, level, base, high, window, cx);
+        // Many together are not brighter than a few.
+        let crowd = (4. / self.bees.len().max(1) as f32).sqrt().min(1.);
         for b in &self.bees {
-            b.draw(&at, z, now, level, window, cx);
+            b.draw(&at, z, now, level, crowd, window, cx);
         }
     }
 
@@ -897,9 +1097,22 @@ impl Stage {
         let at = |p: (f32, f32)| point(o.x + px(p.0 * z), o.y + px(p.1 * z));
         let r = px((room.round - 0.5) * z);
         // An edge that is lit all around needs less.
-        let glow = 0.19 - 0.08 * self.tone[0];
+        let glow = 0.2 - 0.1 * self.tone[0].max(self.swarm);
         let mut far = 0.;
-        for ((_, piece), v) in self.rims.iter().zip(&self.rim) {
+        let n = self.rim.len();
+        for (i, (_, piece)) in self.rims.iter().enumerate() {
+            // A light has a soft front too, but dashes stay dashes.
+            let near = |by: usize| self.rim[(i + n - 3 + by) % n];
+            let v = if self.mood == Mood::Away || n < 7 {
+                self.rim[i]
+            } else {
+                (near(0)
+                    + near(6)
+                    + 2. * (near(1) + near(5))
+                    + 3. * (near(2) + near(4))
+                    + 4. * near(3))
+                    / 16.
+            };
             let (mid, long) = match piece {
                 Piece::Side(mid, size) => (at(*mid), size.0.max(size.1)),
                 Piece::Arc(a, _) => (at(*a), 5.),
@@ -925,19 +1138,45 @@ impl Stage {
                     }
                 }
             }
-            if far > 26. {
+            if far > 20. {
                 far = 0.;
-                if *v > 0.2 {
-                    let c = base.opacity(glow * a);
-                    put(Shape::Glow, mid, 66. * z, 1., 0., c, window, cx);
-                }
+                let c = base.opacity(glow * a);
+                shed(Light::Pool, mid, (120. * z, 120. * z), 0., c, window, cx);
             }
         }
     }
 }
 
-/// How far the comb reaches beside the box and above it.
-const REACH: (f32, f32) = (190., 92.);
+/// How far the light at the back goes to the sides, in halves of the box.
+const SPAN: f32 = 1.16;
+
+/// A comb `k` times as large, around the top edge of a box. It has no end:
+/// it gets lost with the distance, on all sides.
+fn lay(k: f32, half: f32) -> impl Iterator<Item = Place> {
+    let step = (STEP.0 * k, STEP.1 * k);
+    let cols = ((half + 300.) / step.0) as i32 + 1;
+    let rows = -((130. / step.1) as i32)..=(170. / step.1) as i32;
+    rows.flat_map(move |r| (-cols..=cols).map(move |c| (r, c)))
+        .filter_map(move |(r, c)| {
+            let x = (c as f32 + r.rem_euclid(2) as f32 / 2.) * step.0;
+            let y = 10.5 + r as f32 * step.1;
+            let dx = (x.abs() - half * 0.8).max(0.) / (half * 0.45).clamp(40., 130.);
+            let dy = if y > 22. {
+                (y - 22.) / 52.
+            } else {
+                (y - 22.) / 62.
+            };
+            let fade = (-(dx * dx + dy * dy) * 0.9).exp();
+            (fade > 0.025).then(|| Place {
+                x,
+                y,
+                row: ((y - 10.5) / STEP.1).round() as i32,
+                col: (x / STEP.0).round() as i32,
+                seed: field::hash(r, c, k as i32 - 1),
+                fade,
+            })
+        })
+}
 
 fn hsla_mix(a: Hsla, b: Hsla, k: f32) -> Hsla {
     if k <= 0.003 {
@@ -963,6 +1202,8 @@ impl Bee {
             x: 0.,
             y: 6.,
             turn: 0.,
+            trail: VecDeque::new(),
+            noted: 0.,
         }
     }
 
@@ -983,6 +1224,11 @@ impl Bee {
         let bow = (k * std::f32::consts::PI).sin();
         self.x = x * half * k + side * bow;
         self.y = 6. + 20. * split + (y - 6.) * k + 12. * bow;
+        if !still && now - self.noted > NOTE {
+            self.noted = now;
+            self.trail.truncate(TRAIL - 1);
+            self.trail.push_front(was);
+        }
         let (dx, dy) = (self.x - was.0, self.y - was.1);
         if dx.hypot(dy) > 0.05 {
             let to = dx.atan2(dy);
@@ -996,12 +1242,14 @@ impl Bee {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         at: &impl Fn(f32, f32) -> Point<Pixels>,
         z: f32,
         now: f32,
         level: f32,
+        crowd: f32,
         window: &mut Window,
         cx: &App,
     ) {
@@ -1013,35 +1261,36 @@ impl Bee {
         // The cell it comes from swells and becomes two.
         if a < SPLIT * 1.5 {
             let k = a / (SPLIT * 1.5);
-            let c = hot(0.5).opacity((1. - smooth(0.55, 1., k)) * level);
-            let big = 0.55 + 0.45 * smooth(0., 0.25, k) - 0.35 * smooth(0.45, 1., k);
-            put(Shape::Hex, at(0., 8.), 27. * z, big, 0., c, window, cx);
+            let c = shine_in(0., 0.5)
+                .opacity(0.8 * smooth(0., 0.2, k) * (1. - smooth(0.4, 1., k)) * level);
+            let d = 60. * z * (0.6 + 0.5 * smooth(0., 1., k));
+            shed(Light::Cell, at(0., 8.), (d, d), 0., c, window, cx);
         }
-        let gone = self.home.map_or(0., |h| smooth(HOME * 0.8, HOME, now - h));
-        let k = level * (1. - gone);
+        let gone = self.home.map_or(0., |h| smooth(HOME * 0.7, HOME, now - h));
+        let k = level * (1. - gone) * smooth(0., SPLIT * 0.8, a);
         let mid = at(self.x, self.y);
-        put(
-            Shape::Glow,
-            mid,
-            50. * z,
-            1.,
-            0.,
-            tint(0., 0.36 * k),
-            window,
-            cx,
-        );
-        let bee = smooth(SPLIT * 0.7, SPLIT * 1.4, a);
-        if bee < 1. {
-            let c = hot(0.7).opacity((1. - bee) * k);
-            put(Shape::Hex, mid, 21. * z, 1. - 0.3 * bee, 0., c, window, cx);
+        let mut light = |mid: Point<Pixels>, d: f32, c: Hsla, a: f32| {
+            let d = (d * z, d * z);
+            shed(Light::Pool, mid, d, 0., c.opacity(a * k), window, cx);
+        };
+        light(mid, 140., shine_in(0., 0.), 0.17 * crowd);
+        for (i, (x, y)) in self.trail.iter().enumerate().skip(1) {
+            let left = 1. - i as f32 / TRAIL as f32;
+            light(
+                at(*x, *y),
+                13. + 19. * left,
+                shine_in(0., 0.25),
+                0.34 * left * left,
+            );
         }
-        put(
-            Shape::Bee,
+        light(mid, 32., shine_in(0., 0.4), 0.5);
+        let c = shine_in(0., 0.95).opacity(0.92 * k);
+        shed(
+            Light::Bee,
             mid,
-            17. * z,
-            1.,
+            (30. * z, 30. * z),
             self.turn,
-            hot(0.85).opacity(bee * k),
+            c,
             window,
             cx,
         );
@@ -1168,6 +1417,19 @@ impl Stats {
             return;
         }
         let n = self.frames.max(1);
+        let (seen, all, most) = crate::glass::took();
+        eprintln!(
+            "glass: {seen} frames, {} µs each, {} µs at most",
+            (all / seen.max(1)).as_micros(),
+            most.as_micros(),
+        );
+        let [n_soft, soft, kept, light] = crate::glass::held();
+        eprintln!(
+            "held: {n_soft} soft tiles, {} KB, made of {} KB; light {} KB",
+            soft / 1024,
+            kept / 1024,
+            light / 1024,
+        );
         eprintln!(
             "effects: {n} frames, {} µs each, {} µs at most, {} sprites",
             (self.took / n).as_micros(),
@@ -1180,23 +1442,7 @@ impl Stats {
 
 impl Layer {
     fn paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let slots = BOARD.with_borrow(|b| {
-            if b.frozen {
-                Vec::new()
-            } else {
-                let hidden = |i: usize, s: &Slot| {
-                    // The comb goes around what floats over it.
-                    !matches!(s.what, What::Edge { .. } | What::Stage(_))
-                        && b.covers
-                            .iter()
-                            .any(|(c, below)| i < *below && c.intersects(&s.at))
-                };
-                let all = b.slots.iter().enumerate();
-                all.filter(|(i, s)| !hidden(*i, s))
-                    .map(|(_, s)| s.clone())
-                    .collect()
-            }
-        });
+        let slots = BOARD.with_borrow(Board::seen);
         if slots.is_empty() {
             return;
         }
@@ -1204,8 +1450,27 @@ impl Layer {
         let mut pace = Pace::Still;
         STATE.with_borrow_mut(|s| {
             s.advance();
-            for slot in &slots {
-                pace = pace.max(s.paint(slot, window, cx));
+            let hazes = slots.iter().filter_map(|(h, _)| match h.what {
+                What::Haze { most, .. } => Some((h, most)),
+                _ => None,
+            });
+            for (h, most) in hazes {
+                let under = |o: &Option<Slot>| o.as_ref().is_some_and(|o| o.at == h.at);
+                if !slots.iter().any(|(_, o)| under(o)) {
+                    continue;
+                }
+                crate::glass::softly(h.at, most, window, cx, |window, cx| {
+                    for (slot, _) in slots.iter().filter(|(_, o)| under(o)) {
+                        let down = slot.at.center().y - h.at.top();
+                        let deep = (down / h.at.size.height).max(0.);
+                        marks::BENT.set((1.2 - 2.4 * deep).clamp(0., 1.));
+                        pace = pace.max(s.paint(slot, Some(h.at.bottom()), window, cx));
+                        marks::BENT.set(1.);
+                    }
+                });
+            }
+            for (slot, _) in slots.iter().filter(|(_, o)| o.is_none()) {
+                pace = pace.max(s.paint(slot, None, window, cx));
             }
         });
         self.stats.add(start.elapsed());
@@ -1293,7 +1558,7 @@ mod tests {
         let b =
             |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         Room {
-            area: b(0., 0., 1000., 260.),
+            seen: b(0., 0., 1000., 260.),
             edge: b(200., 130., 600., 100.),
             round: 12.,
             zoom: 1.,
@@ -1314,7 +1579,7 @@ mod tests {
             *now += 1. / 60.;
             let was: Vec<f32> = s.cells.iter().map(|c| c.light).collect();
             s.look(scene, *now);
-            s.place(room(), Vec::new());
+            s.place(room());
             s.step(*now, 1. / 60., false);
             for (a, b) in was.iter().zip(&s.cells) {
                 most = most.max((a - b.light).abs());
@@ -1390,18 +1655,107 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_drawn_behind_the_box_or_what_covers_it() {
+    fn a_view_that_is_replayed_keeps_what_it_left() {
+        let slot = |x: f32| Slot {
+            key: x as u64,
+            what: What::Mark {
+                mood: Mood::Write,
+                n: 0,
+                hollow: false,
+            },
+            at: Bounds::new(point(px(x), px(0.)), size(px(10.), px(10.))),
+            seen: Bounds::default(),
+            level: 1.,
+        };
+        let keys = |b: &Board| b.seen().iter().map(|s| s.0.key).collect::<Vec<_>>();
+        let [a, b, over] = [1, 2, 3].map(EntityId::from);
+        let mut board = Board::default();
+        board.begin(false, &[a, b, over]);
+        for (v, x) in [(a, 10.), (b, 100.), (over, 200.)] {
+            board.open(v);
+            board.group(v).unwrap().slots.push(slot(x));
+        }
+        assert_eq!(keys(&board), [10, 100, 200]);
+        // Only `b` is painted anew, and something floats from it over `a`.
+        board.begin(false, &[a, b, over]);
+        board.open(b);
+        let g = board.group(b).unwrap();
+        g.slots.push(slot(110.));
+        g.covers.push((slot(10.).at, 1));
+        g.slots.push(slot(130.));
+        assert_eq!(keys(&board), [110, 130, 200]);
+        // `b` is closed, and nothing floats any more.
+        board.begin(false, &[a, over]);
+        assert_eq!(keys(&board), [10, 200]);
+        board.begin(true, &[a, over]);
+        assert!(keys(&board).is_empty());
+    }
+
+    #[test]
+    fn haze_ends_with_its_pane() {
+        let b =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let slot = |what: What, at: Bounds<Pixels>| Slot {
+            key: 1,
+            what,
+            at,
+            seen: at,
+            level: 1.,
+        };
+        let mark = |x: f32, y: f32| {
+            let what = What::Mark {
+                mood: Mood::Write,
+                n: 0,
+                hollow: false,
+            };
+            slot(what, b(x, y, 10., 10.))
+        };
+        // Two panes over two: each 500 px wide and 400 px high, with a box in
+        // the lowest 100 px and haze in the 150 px above that.
+        let views: Vec<EntityId> = (1..=9).map(EntityId::from).collect();
+        let mut board = Board::default();
+        board.begin(false, &views);
+        for pane in 0..4 {
+            let (x, y) = ((pane % 2) as f32 * 500., (pane / 2) as f32 * 400.);
+            let feed = &mut board.group(views[pane * 2]).unwrap().slots;
+            // In its strip, in the feed, in the haze, and behind the box.
+            feed.extend([0., 100., 200., 320.].map(|down| mark(x, y + down)));
+            feed.push(mark(x + 490., y + 390.));
+            let haze = What::Haze {
+                most: px(10.),
+                end: px(y + 400.),
+            };
+            let own = &mut board.group(views[pane * 2 + 1]).unwrap().slots;
+            own.push(slot(haze, b(x, y + 150., 500., 150.)));
+        }
+        let all = board.seen();
+        for (s, haze) in all
+            .iter()
+            .filter(|(s, _)| matches!(s.what, What::Mark { .. }))
+        {
+            let (x, y) = (f32::from(s.at.left()), f32::from(s.at.top()));
+            let (left, top) = ((x / 500.).floor() * 500., (y / 400.).floor() * 400.);
+            let own = haze.as_ref().map(|h| (h.at.left(), h.at.top()));
+            let want = (y - top > 150.).then_some((px(left), px(top + 150.)));
+            assert_eq!(own, want, "the mark at {x}, {y}");
+        }
+        assert_eq!(all.len(), 24);
+    }
+
+    #[test]
+    fn the_comb_gets_lost_on_all_sides() {
         let mut s = Stage::new(&scene(Mood::Dream, 0), 0.);
-        s.place(room(), Vec::new());
+        s.place(room());
         let all = s.places.len();
-        assert!((200..700).contains(&all), "{all}");
-        assert!(
-            !s.places
-                .iter()
-                .any(|p| p.x.abs() < 300. && p.y < 0. && p.y > -100.)
-        );
-        let over = Bounds::new(point(px(400.), px(60.)), size(px(200.), px(60.)));
-        s.place(room(), vec![over]);
-        assert!(s.places.len() < all);
+        assert!((200..900).contains(&all), "{all}");
+        // Of the outermost cells of the whole comb none can be made out.
+        let all: Vec<Place> = lay(1., 300.).collect();
+        let most = |f: &dyn Fn(&Place) -> f32| all.iter().map(f).fold(0., f32::max);
+        let (wide, up, down) = (most(&|p| p.x.abs()), most(&|p| p.y), most(&|p| -p.y));
+        for p in &all {
+            if p.x.abs() > wide - 9. || p.y > up - 9. || -p.y > down - 9. {
+                assert!(p.fade < 0.1, "{p:?}");
+            }
+        }
     }
 }

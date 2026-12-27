@@ -1,11 +1,11 @@
 //! Projects and sessions: what the sidebar shows under a box.
 //!
 //! A project is a folder on this computer or on a box. A session in it is a
-//! chat with claude or codex, or a terminal. None of it needs a crew.
+//! chat with an agent, or a terminal. None of it needs a crew.
 
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::{Agent, Id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -18,12 +18,13 @@ pub struct Project {
     pub box_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionKind {
     Claude,
     Codex,
     Terminal,
+    /// A chat with another agent. It may be one this version doesn't know.
+    Other(crate::agents::Name),
 }
 
 impl SessionKind {
@@ -32,18 +33,48 @@ impl SessionKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Terminal => "terminal",
+            Self::Other(n) => n.as_str(),
         }
     }
 
+    /// `None` for what can't be the name of an agent.
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Claude, Self::Codex, Self::Terminal]
-            .into_iter()
-            .find(|k| k.as_str() == s)
+        match s {
+            "terminal" => Some(Self::Terminal),
+            _ => Agent::parse(s).map(Self::from),
+        }
+    }
+
+    /// Never fails, see [`Agent::read`].
+    pub fn read(s: &str) -> Self {
+        Self::parse(s).unwrap_or_else(|| Agent::read(s).into())
+    }
+
+    /// Who answers in it; nobody in a terminal.
+    pub fn agent(self) -> Option<Agent> {
+        match self {
+            Self::Claude => Some(Agent::Claude),
+            Self::Codex => Some(Agent::Codex),
+            Self::Terminal => None,
+            Self::Other(n) => Some(Agent::Other(n)),
+        }
     }
 
     /// Has a conversation (a terminal doesn't).
     pub fn is_chat(self) -> bool {
         self != Self::Terminal
+    }
+}
+
+impl Serialize for SessionKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::read(&crate::agents::text(d)?))
     }
 }
 
@@ -166,6 +197,10 @@ pub struct Session {
     pub error: Option<String>,
     #[serde(default)]
     pub cost_usd: f64,
+    /// What a terminal runs instead of the shell: a program and its
+    /// arguments. Empty for the shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

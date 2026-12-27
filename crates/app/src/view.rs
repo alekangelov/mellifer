@@ -4,8 +4,8 @@
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::tooltip::Tooltip;
@@ -26,6 +26,7 @@ use crate::model::{
 };
 use crate::overlay::{self, Action, Item, Overlay};
 use crate::pages::{self, Page, States, drag_space};
+use crate::parts::What;
 use crate::prefs;
 
 /// Width of the icon rail.
@@ -67,6 +68,9 @@ pub struct MainView {
     pub(crate) input: Entity<TextareaState>,
     /// The rest of the message box (composer.rs).
     pub(crate) comp: crate::composer::State,
+    /// Which agents are where (agents.rs).
+    pub(crate) agents: crate::agents::State,
+    pub(crate) asks: crate::asks::State,
     /// Who the next new chat is with.
     pub(crate) chat_agent: SessionKind,
     pub(crate) feed_scroll: crate::feed::Feed,
@@ -74,6 +78,8 @@ pub struct MainView {
     pub(crate) writing: usize,
     /// By pane: how far its feed could scroll, and did, when last drawn.
     feed_ends: FeedEnds,
+    /// By pane: how high its message box was when it was drawn last.
+    pub(crate) box_tall: BoxTall,
     /// What moves in the conversation (motion.rs).
     pub(crate) motion: crate::motion::State,
     /// A redraw for what moves is on its way.
@@ -96,6 +102,7 @@ pub struct MainView {
     /// The open tabs and split panes. Fields like `model`, `input` and `tab`
     /// hold one pane's state at a time, see panes.rs.
     pub(crate) panes: crate::panes::State,
+    pub(crate) parts: crate::parts::Parts,
     /// State of the Terminal, Browser and History tabs (tabs.rs).
     pub(crate) stabs: crate::tabs::TabsState,
     /// The view in the main card.
@@ -187,12 +194,16 @@ impl MainView {
         let inputs = pages::Inputs::new(model.demo, window, cx);
         let keys = crate::keys::State::load(model.demo);
 
+        // What changes the state without saying more changes all that shows it.
+        cx.observe_self(|this, cx| this.redraw(|_| true, cx))
+            .detach();
+
         // Take what is new. Nothing happens here while nothing is.
         let bell = backend.bell();
         cx.spawn(async move |this, cx| {
-            while bell.wait().await.is_some() {
-                let writing = this.update(cx, |this, cx| {
-                    let mut writing = 0;
+            let mut left = false;
+            while left || bell.wait().await.is_some() {
+                let go = this.update(cx, |this, cx| {
                     for e in this.backend.take_notices() {
                         crate::toast::error(this, e);
                         cx.notify();
@@ -205,29 +216,38 @@ impl MainView {
                             cx.notify();
                         }
                     }
-                    for pane in this.panes_on_screen() {
+                    let (mut left, mut writing, mut drawn) = (false, 0, 0);
+                    // Many answers at once take turns, so that no frame has
+                    // to draw them all.
+                    let turns = this.writing > 2;
+                    for pane in this.next_first() {
                         this.in_pane(pane, |this| {
+                            writing += usize::from(this.motion.works());
                             // Every pane's connection reports the same.
                             if !this.pane_focused() {
                                 this.backend.take_notices();
                             }
-                            if let Some(m) = this.backend.poll() {
-                                this.apply(m);
-                                cx.notify();
+                            if turns && this.backend.wrote(this.model.news) {
+                                // It is drawn soon anyway while words light up.
+                                if drawn == 2 || this.motion.drawn_lately() {
+                                    left = true;
+                                    return;
+                                }
+                                drawn += 1;
                             }
-                            writing += usize::from(this.motion.works());
+                            if let Some(m) = this.backend.poll() {
+                                this.take(pane, m, cx);
+                            }
                         });
                     }
                     this.writing = writing;
-                    writing
+                    left
                 });
-                let Ok(writing) = writing else { break };
+                let Ok(again) = go else { break };
+                left = again;
                 // Several panes may have news at once; one frame shows it all.
-                // More of them make a dearer frame, so it comes less often.
-                let pause = 16 * writing.clamp(1, 6) as u64;
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(pause))
-                    .await;
+                let pause = std::time::Duration::from_millis(if left { 8 } else { 16 });
+                cx.background_executor().timer(pause).await;
             }
         })
         .detach();
@@ -237,10 +257,13 @@ impl MainView {
             backend,
             input,
             comp: Default::default(),
+            agents: Default::default(),
+            asks: Default::default(),
             chat_agent: SessionKind::Claude,
             feed_scroll: Default::default(),
             writing: 0,
             feed_ends: FeedEnds::default(),
+            box_tall: Default::default(),
             motion: Default::default(),
             irail: inspect::FILES,
             insp: Default::default(),
@@ -253,6 +276,7 @@ impl MainView {
             placeholder: String::new(),
             tab: 0,
             panes: Default::default(),
+            parts: Default::default(),
             stabs: Default::default(),
             page: Page::Session,
             last_agent_view: Page::Session,
@@ -387,11 +411,7 @@ impl MainView {
         if let Some(id) = crate::projects::session_id(key) {
             let fleet = self.model.fleet.as_ref()?;
             let mut all = fleet.projects.iter().flat_map(|p| &p.sessions);
-            return match all.find(|s| s.id == id)?.kind {
-                SessionKind::Claude => Some(Agent::Claude),
-                SessionKind::Codex => Some(Agent::Codex),
-                SessionKind::Terminal => None,
-            };
+            return all.find(|s| s.id == id)?.kind.agent();
         }
         let id: i64 = key.strip_prefix("run:")?.parse().ok()?;
         let live = self.model.live.as_ref()?;
@@ -465,9 +485,10 @@ impl MainView {
                     .update(cx, |s, cx| s.set_value(name, window, cx));
             }
             Action::NewAgent => crate::forms::new_agent(self, None, window, cx),
-            Action::Start { .. } | Action::Remove { .. } | Action::ConnectBox(_) => {
-                overlay::run(self, a, window, cx)
-            }
+            Action::Start { .. }
+            | Action::Agent(_)
+            | Action::Remove { .. }
+            | Action::ConnectBox(_) => overlay::run(self, a, window, cx),
             Action::Library(what) => crate::library::run(self, what, window, cx),
             Action::OpenFolder => self.open_folder(None, None, window, cx),
             Action::NewGoal => {
@@ -494,6 +515,38 @@ impl MainView {
     /// A session was picked and the backend hasn't sent it yet.
     pub(crate) fn opening(&self) -> bool {
         self.want.is_some()
+    }
+
+    /// Take what was written meanwhile, while the pane is drawn anyway.
+    pub(crate) fn take_words(&mut self) {
+        if self.backend.wrote(self.model.news)
+            && let Some(m) = self.backend.poll()
+        {
+            self.apply(m);
+        }
+    }
+
+    /// Take a fresh model for the loaded pane, and draw what shows it.
+    fn take(&mut self, pane: u64, m: Model, cx: &mut Context<Self>) {
+        let words = m.news == self.model.news;
+        let all = self.want.is_some()
+            || (self.overlay_open() && !words)
+            || m.replies != self.model.replies
+            || m.selected != self.model.selected;
+        self.apply(m);
+        if all {
+            return cx.notify();
+        }
+        // Around the panes is what the focused one knows.
+        let around = !words && self.pane_focused();
+        self.redraw(
+            |w| match w {
+                What::Pane(p) => p == pane,
+                What::Message(p) => p == pane && !words,
+                _ => around,
+            },
+            cx,
+        );
     }
 
     /// Take a fresh model from the backend.
@@ -739,13 +792,13 @@ impl MainView {
     }
 
     /// Keep the message box's hint in step with who it talks to.
-    fn settle_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn settle_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = if self.model.demo {
             return;
         } else if let Some((p, s)) = self.model.cur_project() {
             match s {
                 Some(s) => format!("Message {}", crate::projects::agent_label(s.kind)),
-                None if self.comp.both => format!("Ask Claude and Codex in {}", p.project.name),
+                None if self.comp.both => format!("Ask both in {}", p.project.name),
                 None => format!(
                     "Message {} in {}",
                     crate::projects::agent_label(self.next_agent()),
@@ -908,33 +961,48 @@ fn feed_size(m: &Model) -> (usize, usize) {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        mellifer_ui::fx::begin(self.overlay_open());
         self.ensure_ticker(cx);
         self.settle_panes(window, cx);
         crate::forms::settle(self, window, cx);
         for pane in self.panes_on_screen() {
             self.in_pane(pane, |v| {
-                v.settle_motion(window, cx);
                 crate::tabs::prepare(v, window, cx);
                 v.settle_acts(window, cx);
                 v.settle_draft(window, cx);
-                v.comp.focused =
-                    gpui::Focusable::focus_handle(v.input.read(cx), cx).is_focused(window);
-                v.settle_placeholder(window, cx);
             });
         }
         // An answer may have opened a tab.
         self.settle_panes(window, cx);
+        pages::changes::settle(self, cx);
         let lists = matches!(self.irail, inspect::FILES | inspect::CHANGES);
         let seen = lists && self.page == Page::Session && self.inspector_shown();
         self.backend.show_files(seen);
-        let overlay = match self.overlay {
-            Overlay::None => None,
-            Overlay::Help => Some(overlay::help(self, window.viewport_size(), cx)),
-            Overlay::Palette => Some(overlay::palette(self, window.viewport_size(), cx)),
-            Overlay::Inbox => Some(crate::inbox::render(self, window.viewport_size(), cx)),
-            Overlay::Form => crate::forms::render(self, window.viewport_size(), cx),
+        self.begin_parts();
+        let size = StyleRefinement::default;
+        let bar = crate::shell::TITLE_BAR.then(|| {
+            let h = px(crate::shell::TITLE_BAR_H);
+            self.part(What::Bar, size().w_full().h(h).flex_none(), cx)
+        });
+        let settings = self.page == Page::Settings;
+        let rail = (!settings).then(|| {
+            let style = size().w(px(RAIL_W)).h_full().flex_none();
+            self.part(What::Rail, style, cx)
+        });
+        let side = (!settings && self.pages.settings.sidebar()).then(|| {
+            let w = px(crate::fold::sidebar_width(self));
+            self.part(What::Sidebar, size().w(w).h_full().flex_none(), cx)
+        });
+        let main = if settings {
+            self.part(What::Page, size().flex_1().min_w_0().h_full(), cx)
+        } else {
+            self.render_main(cx).into_any_element()
         };
+        let status = (!prefs::STATUS.hides("bar") || self.model.trouble.is_some())
+            .then(|| self.part(What::Status, size().w_full().h(px(24.)).flex_none(), cx));
+        let over = size().absolute().top_0().left_0().size_full();
+        let over = self.part(What::Over, over, cx);
+        self.end_parts(cx);
+        let row = div().flex().flex_1().min_h_0().children(rail);
         div()
             .relative()
             .track_focus(&self.focus)
@@ -947,69 +1015,107 @@ impl Render for MainView {
             .font_family(sans())
             .text_size(ts(14.))
             .text_color(c(INK))
-            .when(crate::shell::TITLE_BAR, |d| {
-                // One row for all of it: search over the sidebar, then tabs.
-                let row = (self.page != Page::Settings).then(|| {
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .items_center()
-                        .map(|d| {
-                            let search = div()
-                                .w(px(crate::fold::sidebar_width(self)))
-                                .flex_none()
-                                .px(px(8.))
-                                .child(self.search_box(cx));
-                            let bar = self.render_vbar(cx);
-                            match crate::fold::on_right() {
-                                true => d.child(bar).child(search),
-                                false => d.child(search).child(bar),
-                            }
-                        })
-                        .into_any_element()
-                });
-                d.child(crate::shell::title_bar(row, window))
+            .child(fx::part())
+            .children(bar)
+            .child(match crate::fold::on_right() {
+                true => row.child(main).children(side),
+                false => row.children(side).child(main),
             })
-            .child(if self.page == Page::Settings {
-                div().flex().flex_1().min_h_0().child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .bg(c(PAN))
-                        .overflow_hidden()
-                        .child(pages::render(Page::Settings, self, cx)),
-                )
-            } else {
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_rail(cx))
-                    .map(|d| {
-                        let main = self.render_main(window, cx).into_any_element();
-                        if !self.pages.settings.sidebar() {
-                            return d.child(main);
-                        }
-                        let side = self.render_sidebar(cx).into_any_element();
-                        match crate::fold::on_right() {
-                            true => d.child(main).child(side),
-                            false => d.child(side).child(main),
-                        }
-                    })
-            })
-            .when(
-                !prefs::STATUS.hides("bar") || self.model.trouble.is_some(),
-                |d| d.child(self.render_status(cx)),
-            )
+            .children(status)
+            .child(over)
+    }
+}
+
+/// A row that takes the width there is.
+fn wide(row: impl IntoElement) -> AnyElement {
+    div().flex_1().min_w_0().child(row).into_any_element()
+}
+
+impl MainView {
+    pub(crate) fn render_part(
+        &mut self,
+        what: What,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match what {
+            What::Bar if crate::shell::TITLE_BAR => self.render_title(window, cx),
+            What::Bar => wide(self.render_vbar(cx)),
+            What::Top => {
+                let s = self.model.session.clone().unwrap_or_default();
+                wide(self.render_top(&s, cx))
+            }
+            What::Rail => self.render_rail(cx).into_any_element(),
+            What::Sidebar => self.render_sidebar(cx).into_any_element(),
+            What::Page => self.render_page(cx),
+            What::Inspector => self.render_inspector(cx).into_any_element(),
+            What::Status => wide(self.render_status(cx)),
+            What::Strip(pane) => self.tab_strip(pane, cx).into_any_element(),
+            What::Pane(pane) => self.render_pane_body(pane, window, cx),
+            What::Message(pane) => self.render_message_box(pane, window, cx),
+            What::Over => self.render_over(window, cx),
+        }
+    }
+
+    /// One row for all of it: search over the sidebar, then tabs.
+    fn render_title(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let row = (self.page != Page::Settings).then(|| {
+            let search = div()
+                .w(px(crate::fold::sidebar_width(self)))
+                .flex_none()
+                .px(px(8.))
+                .child(self.search_box(cx));
+            let bar = self.render_vbar(cx);
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .map(|d| match crate::fold::on_right() {
+                    true => d.child(bar).child(search),
+                    false => d.child(search).child(bar),
+                })
+                .into_any_element()
+        });
+        crate::shell::title_bar(row, window).into_any_element()
+    }
+
+    /// Any page but the session's.
+    fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let page = div().flex_1().min_w_0().min_h_0().flex();
+        if self.page == Page::Settings {
+            return page
+                .bg(c(PAN))
+                .overflow_hidden()
+                .child(pages::render(Page::Settings, self, cx))
+                .into_any_element();
+        }
+        let page = page.flex_col().child(pages::render(self.page, self, cx));
+        motion::rise(page, ("page-in", self.page as usize), 0, 8.).into_any_element()
+    }
+
+    /// What floats over the window.
+    fn render_over(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let overlay = match self.overlay {
+            Overlay::None => None,
+            Overlay::Help => Some(overlay::help(self, window.viewport_size(), cx)),
+            Overlay::Palette => Some(overlay::palette(self, window.viewport_size(), cx)),
+            Overlay::Inbox => Some(crate::inbox::render(self, window.viewport_size(), cx)),
+            Overlay::Form => crate::forms::render(self, window.viewport_size(), cx),
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
             .children(crate::away::render(self, window, cx))
             .children(crate::fold::dragging(self, cx))
             .children(overlay)
             .children(crate::context::render(self, cx))
             .children(crate::transfers::render(self, cx))
             .child(crate::toast::render(self, window, cx))
+            .into_any_element()
     }
 }
 
@@ -1184,6 +1290,7 @@ pub(crate) fn agent_logo(a: Agent, size: f32) -> Div {
     let (name, color) = match a {
         Agent::Claude => ("claude", AGENT_CLAUDE),
         Agent::Codex => ("codex", INK2),
+        Agent::Other(_) => return crate::agents::letter_mark(a, size),
     };
     div().flex().flex_none().child(icon(name, size, color))
 }
@@ -1544,7 +1651,9 @@ impl MainView {
                     let unread = self.unread(&s.key);
                     let look = m.row_look(s);
                     let mark = || fx::mark(("side", &s.key), look.0, look.1, 10.);
-                    let loud = look.0.moves() || (s.dot == Dot::Red && sid.is_none());
+                    // One that asks has its mark already.
+                    let asks = unread == Some(Dot::Needs);
+                    let loud = (look.0.moves() && !asks) || (s.dot == Dot::Red && sid.is_none());
                     let lead = if s.key.starts_with("term:") {
                         icon("terminal", 13., MUTE).into_any_element()
                     } else if s.chip {
@@ -1711,10 +1820,9 @@ pub(crate) fn retry(cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
 // ---------------------------------------------------------------- main card
 
 impl MainView {
-    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = window;
-        let session = self.model.session.clone().unwrap_or_default();
-        div()
+    fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = || StyleRefinement::default().w_full().flex_none();
+        let main = div()
             .flex_1()
             .min_w_0()
             .flex()
@@ -1722,36 +1830,30 @@ impl MainView {
             .bg(c(PAN))
             .overflow_hidden()
             .when(!crate::shell::TITLE_BAR && self.page.is_agent_view(), |d| {
-                d.child(self.render_vbar(cx))
-            })
-            .map(|d| {
-                if self.page == Page::Session {
-                    // The launcher has the pane to itself.
-                    let alone = self.launching()
-                        && self.tab == crate::panes::TAB_CHAT
-                        && self.panes_on_screen().len() < 2;
-                    let row = !alone && !self.header_in_bar();
-                    d.when(row, |d| d.child(self.render_top(&session, cx)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_h_0()
-                                .child(self.render_panes(cx))
-                                .when(self.inspector_shown(), |d| {
-                                    d.child(self.render_inspector(cx))
-                                }),
-                        )
-                } else {
-                    let page = div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .child(pages::render(self.page, self, cx));
-                    d.child(motion::rise(page, ("page-in", self.page as usize), 0, 8.))
-                }
-            })
+                d.child(self.part(What::Bar, size().h(px(40.)), cx))
+            });
+        if self.page != Page::Session {
+            let style = StyleRefinement::default().flex_1().min_h_0().w_full();
+            return main.child(self.part(What::Page, style, cx));
+        }
+        // The launcher has the pane to itself.
+        let alone = self.launching()
+            && self.tab == crate::panes::TAB_CHAT
+            && self.panes_on_screen().len() < 2;
+        let row = !alone && !self.header_in_bar();
+        let panes = |v: &mut Self, cx: &mut Context<Self>| {
+            let body = div().flex().flex_1().min_h_0().child(v.render_panes(cx));
+            if !v.inspector_shown() {
+                return body;
+            }
+            let w = px(if v.panel_optional() { 288. } else { 340. });
+            let style = StyleRefinement::default().w(w).h_full().flex_none();
+            body.child(v.part(What::Inspector, style, cx))
+        };
+        main.when(row, |d| {
+            d.child(self.part(What::Top, size().h(px(34.)), cx))
+        })
+        .child(panes(self, cx))
     }
 
     fn render_vbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1940,7 +2042,16 @@ impl MainView {
             .when(self.panel_optional(), |d| {
                 let on = self.pages.settings.panel();
                 let n = inspect::badge(&self.model, 2);
-                d.child(
+                d.children(n.map(|n| {
+                    let what = if n == 1 { "change" } else { "changes" };
+                    let keys = self.keys.show("changes.open");
+                    pages::changes::quiet("changes-open", format!("{n} {what}"))
+                        .tooltip(tip(format!("Read them ({keys})")))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            pages::changes::open(this, cx);
+                        }))
+                }))
+                .child(
                     div()
                         .id("panel")
                         .h(px(26.))
@@ -1957,16 +2068,8 @@ impl MainView {
                             "Files and changes ({})",
                             self.keys.show("panel")
                         )))
-                        .children(n.map(|n| {
-                            let what = if n == 1 { "change" } else { "changes" };
-                            text(format!("{n} {what}"), 12., INK2)
-                        }))
                         .child(icon("panel-right", 15., if on { INK } else { MUTE }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            // The number promises the changes.
-                            if n.is_some() && !on {
-                                this.irail = inspect::CHANGES;
-                            }
                             pages::settings::toggle_panel(this, cx);
                         })),
                 )
@@ -2118,20 +2221,12 @@ impl MainView {
                 .child(crate::launcher::render(self, p, s, cx))
                 .child(self.drop_zone());
         }
-        let machine = self.model.cur_box();
         let pane = self.pane_id();
         let key = self.model.selected.clone().unwrap_or_default();
         div()
             .flex_1()
             .min_w_0()
             .relative()
-            .group("feed-drop")
-            .on_drop(
-                cx.listener(move |this, files: &gpui::ExternalPaths, window, cx| {
-                    this.focus_pane(pane);
-                    this.add_paths(files.paths().to_vec(), window, cx);
-                }),
-            )
             .flex()
             .flex_col()
             .child(
@@ -2154,17 +2249,55 @@ impl MainView {
             )
             .child(self.keep_end())
             .children(self.to_latest(cx))
-            .when(machine.is_none(), |d| {
-                d.child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .children(self.comb_around())
-                        .children(self.keep_bar(cx).map(|d| d.child(fx::cover())))
-                        .child(self.render_composer(s, cx)),
+    }
+
+    /// The conversation on screen has a message box below it.
+    pub(crate) fn has_box(&self) -> bool {
+        self.tab == crate::panes::TAB_CHAT && !self.launching() && self.model.cur_box().is_none()
+    }
+
+    /// The message box and what surrounds it. It is as high as it wants to be
+    /// and stands on the pane's lower edge.
+    pub(crate) fn render_message(
+        &self,
+        s: &SessionView,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (pane, tall) = (self.pane_id(), self.box_tall.clone());
+        let main = cx.weak_entity();
+        let measure = gpui::canvas(
+            move |bounds, window, _| {
+                let now = bounds.size.height;
+                let was = tall.borrow_mut().insert(pane, now);
+                if was.is_none_or(|was| (was - now).abs() > px(0.5)) {
+                    // The feed goes on under the box and ends above it.
+                    let main = main.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = main.update(cx, |v, cx| {
+                            let here = [What::Pane(pane), What::Message(pane)];
+                            v.redraw(|w| here.contains(&w), cx);
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| (),
+        );
+        div().relative().size_full().child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .children(self.comb_around())
+                .children(
+                    self.keep_bar(cx)
+                        .map(|d| d.bg(self.box_ground()).child(fx::cover())),
                 )
-                .child(self.drop_zone())
-            })
+                .child(self.render_composer(s, cx))
+                .child(measure.absolute().inset_0()),
+        )
     }
 
     /// Below an answer the user stopped: go on, or say it differently.
@@ -2225,10 +2358,15 @@ impl MainView {
         gpui::canvas(
             move |_, window, _| {
                 let now = (feed.max_offset().y, feed.offset().y);
-                let was = ends.borrow_mut().insert(pane, now);
-                if feed.missed_end() || was.is_some_and(|was| slipped(was, now)) {
+                let was = ends.borrow_mut().insert(pane, (now, feed.top()));
+                // Who scrolls up finds messages whose height was only a guess.
+                let up = feed.moved() && was.is_some_and(|(_, top)| feed.top() < top);
+                if feed.missed_end() || was.is_some_and(|(was, _)| !up && slipped(was, now)) {
                     feed.scroll_to_bottom();
-                    window.on_next_frame(|window, _| window.refresh());
+                    // More can have grown below by the time it gets there.
+                    ends.borrow_mut()
+                        .insert(pane, ((now.0, -now.0), feed.top()));
+                    window.request_animation_frame();
                 }
             },
             |_, _, _, _| (),
@@ -2244,7 +2382,7 @@ impl MainView {
             div().relative().h(px(0.)).child(
                 div()
                     .absolute()
-                    .bottom(px(self.above_comb()))
+                    .bottom(self.above_comb())
                     .w_full()
                     .flex()
                     .justify_center()
@@ -2460,14 +2598,16 @@ impl MainView {
 
         let waiting = self.composer_waiting(cx);
         let limit = self.composer_limit(cx);
+        let question = self.question_card(cx);
         let choices = self.composer_choices(cx);
         div()
             .relative()
             .px(px(24.))
             .pb(px(16.))
             .flex_none()
-            .children(limit.map(|d| d.child(fx::cover())))
-            .children(waiting.map(|d| d.child(fx::cover())))
+            .children(question.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(limit.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(waiting.map(|d| d.bg(self.box_ground()).child(fx::cover())))
             .child(
                 div()
                     .relative()
@@ -2480,7 +2620,7 @@ impl MainView {
                             .relative()
                             .w_full()
                             .rounded(rd(12.))
-                            .bg(c(RAI))
+                            .bg(self.box_ground())
                             .border_1()
                             .border_color(c(if self.comp.focused {
                                 BORDER_STRONG
@@ -2774,8 +2914,10 @@ impl MainView {
                 |v, cx| v.go(Page::Boxes, cx),
             )
         });
-        let today = part(4, div().child(s.today.clone()), |v, cx| {
-            v.go(Page::Usage, cx)
+        let today = (!s.today.is_empty()).then(|| {
+            part(4, div().child(s.today.clone()), |v, cx| {
+                v.go(Page::Usage, cx)
+            })
         });
         let right = part(5, div().child(s.right.clone()), |v, cx| {
             v.go(Page::Settings, cx)
@@ -2805,7 +2947,7 @@ impl MainView {
             .children(working.filter(|_| shows("working")))
             .children(need.filter(|_| shows("need")))
             .children(ports.filter(|_| shows("ports")))
-            .when(shows("today") && prefs::COST.on(), |d| d.child(today))
+            .when(shows("today") && prefs::COST.on(), |d| d.children(today))
             .child(div().flex_1())
             .when(shows("service"), |d| d.child(right))
     }
@@ -2818,12 +2960,17 @@ pub(crate) fn agent_chip(a: Agent) -> Div {
 
 // ---------------------------------------------------------------- feed pieces
 
-type FeedEnds = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, (Pixels, Pixels)>>>;
+/// By pane: how far its feed goes and is scrolled, and what is at its top.
+type FeedEnds = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, End>>>;
+type End = ((Pixels, Pixels), (usize, Pixels));
+/// By pane: how high its message box is.
+type BoxTall = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, Pixels>>>;
 
 /// The feed grew below what it shows, and it showed its end. Each side is how
-/// far it can scroll and how far it is scrolled (below zero).
+/// far it can scroll and how far it is scrolled (below zero): that changes too
+/// when messages above turn out taller than thought.
 fn slipped(was: (Pixels, Pixels), now: (Pixels, Pixels)) -> bool {
-    now.0 > was.0 && now.1 == was.1 && was.0 + was.1 < px(60.)
+    now.0 > was.0 && now.1 <= was.1 && was.0 + was.1 < px(60.)
 }
 
 /// Space above an entry: a new message starts a new section, and the tools of

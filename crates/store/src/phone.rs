@@ -96,7 +96,7 @@ impl Store {
 
     /// The phones that may come in, oldest first.
     pub fn phones(&self) -> Result<Vec<Phone>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT id, name, token_hash, added_at, last_seen, way, addr FROM phones \
              WHERE last_seen > ?1 ORDER BY id",
         )?;

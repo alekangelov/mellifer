@@ -6,15 +6,16 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
-    div, linear_color_stop, linear_gradient, point,
+    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled,
+    Window, div, linear_color_stop, linear_gradient, point,
 };
 use mellifer_ui::fx::{Mood, Scene};
-use mellifer_ui::{ca, color::*, dn, fx, motion, px, rd, text, zoom};
+use mellifer_ui::{ca, color::*, dn, fx, glass, motion, px, rd, text, zoom};
 
 use crate::model::{FeedItem, ToolState};
 use crate::moods;
 use crate::pages::Page;
+use crate::parts::What;
 use crate::view::MainView;
 
 /// Milliseconds between things that arrive together.
@@ -22,7 +23,17 @@ const STAGGER: u64 = 45;
 /// Closer to the end than this, the feed follows what arrives.
 pub const NEAR: f32 = 60.;
 /// How far the comb goes above the message box.
-const COMB: f32 = 96.;
+const COMB: f32 = 104.;
+/// How far above the box the feed starts to blur: behind the comb, about six
+/// lines, and when there is no comb.
+const BAND: f32 = 160.;
+const EDGE: f32 = 96.;
+/// How soft words are when they reach the box: smudges of their colour.
+const HAZE: f32 = 10.;
+/// How much darker they get on the way there. The blur does most of it.
+const SHADE: [f32; 6] = [0., 0.02, 0.06, 0.12, 0.18, 0.24];
+/// The message box, until it was on screen once.
+pub(crate) const BOX: Pixels = gpui::px(102.);
 /// The comb keeps its room for this long after the work, for its last wave.
 const REST: Duration = Duration::from_millis(1250);
 /// So long at most does an ending wait for the feed to say how it was.
@@ -80,10 +91,28 @@ impl State {
         self.scene.mood.is_work()
     }
 
+    /// The comb's room is on its way to open or closed.
+    pub fn opening(&self) -> bool {
+        self.room > 0. && self.room < 1.
+    }
+
+    /// When its pane was drawn last.
+    pub fn drawn(&self) -> Option<Instant> {
+        self.last
+    }
+
+    pub fn drawn_lately(&self) -> bool {
+        self.last.is_some_and(|at| at.elapsed() < TURN)
+    }
+
     pub fn gliding(&self) -> bool {
         self.glide.is_some()
     }
 }
+
+/// How long a pane waits for its turn when many are written in. The words
+/// that light up in it (`TextView::stream_fade`) are drawn a bit more often.
+const TURN: Duration = Duration::from_millis(45);
 
 impl MainView {
     /// Before each frame, for the loaded pane.
@@ -92,6 +121,8 @@ impl MainView {
         motion::set_still(still);
         cx.set_reduce_motion(still);
 
+        let pane = self.pane_id();
+        let here = move |w| w == What::Pane(pane) || w == What::Message(pane);
         let now = Instant::now();
         let dt = self
             .motion
@@ -120,7 +151,7 @@ impl MainView {
             self.motion.ended = Some(now);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(HOLD).await;
-                this.update(cx, |_, cx| cx.notify()).ok();
+                this.update(cx, |v, cx| v.redraw(here, cx)).ok();
             })
             .detach();
         }
@@ -153,7 +184,7 @@ impl MainView {
             m.rest = Some(now + REST);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REST).await;
-                this.update(cx, |_, cx| cx.notify()).ok();
+                this.update(cx, |v, cx| v.redraw(here, cx)).ok();
             })
             .detach();
         }
@@ -194,8 +225,7 @@ impl MainView {
 
     /// Scroll smoothly to the end of the feed.
     pub(crate) fn glide_to_end(&mut self) {
-        // Each step draws the whole window again, which three answers at once
-        // make too dear.
+        // Each step draws the whole pane again: too dear for many at once.
         if motion::still() || self.writing > 2 {
             self.motion.glide = None;
             self.feed_scroll.scroll_to_bottom();
@@ -209,6 +239,14 @@ impl MainView {
         }
     }
 
+    /// With many chats written in, nothing glides: stay at the end in the same
+    /// frame the words arrive in, so it takes no second one (`keep_end`).
+    pub(crate) fn hold_end(&mut self) {
+        if self.writing > 2 && self.feed_below() < 1. {
+            self.feed_scroll.scroll_to_bottom();
+        }
+    }
+
     fn glide(&mut self, dt: f32, now: Instant, window: &Window) {
         let Some(g) = &mut self.motion.glide else {
             return;
@@ -216,8 +254,8 @@ impl MainView {
         let at = self.feed_scroll.offset();
         let y = f32::from(at.y);
         let end = -f32::from(self.feed_scroll.max_offset().y);
-        // The user took the wheel, or read far enough by themselves.
-        let theirs = (y - g.y).abs() > 1.5 && y > end + 1.;
+        // The user took the wheel, up. Further down it can be `keep_end` too.
+        let theirs = y > g.y + 1.5;
         // What just arrived is measured by the frame being drawn, so wait a
         // little at the end before stopping.
         let settled = now - g.moved > Duration::from_millis(200);
@@ -233,7 +271,7 @@ impl MainView {
             next = end;
         }
         g.y = next;
-        self.feed_scroll.set_offset(point(at.x, gpui::px(next)));
+        self.feed_scroll.glide_to(point(at.x, gpui::px(next)));
         window.request_animation_frame();
     }
 
@@ -362,47 +400,84 @@ impl MainView {
         }
     }
 
-    /// Below the feed's last line: the comb needs room when it is lit.
-    pub(crate) fn feed_end(&self) -> f32 {
-        24. + (COMB - 34.) * self.motion.room
+    /// Below the feed's last line: the message box, which stands over the feed's
+    /// end, and enough of the haze above it that the line stays sharp.
+    pub(crate) fn feed_end(&self) -> Pixels {
+        px(self.haze() * 0.8) + self.under_box()
     }
 
-    /// Where something that floats over the feed's end stands: above the comb,
-    /// whose shade would cover it.
-    pub(crate) fn above_comb(&self) -> f32 {
-        let lit = if fx::strength() > 0 { COMB } else { 0. };
-        12. + lit * self.motion.room
+    /// How much of the feed lies under the message box.
+    fn under_box(&self) -> Pixels {
+        let tall = self.box_tall.borrow().get(&self.pane_id()).copied();
+        match self.has_box() {
+            true => tall.unwrap_or(BOX),
+            false => px(0.),
+        }
+    }
+
+    /// How far above the message box the feed starts to blur.
+    fn haze(&self) -> f32 {
+        EDGE + (BAND - EDGE) * self.motion.room
+    }
+
+    /// Where something that floats over the feed's end stands: above the haze,
+    /// which would blur it.
+    pub(crate) fn above_comb(&self) -> Pixels {
+        px(self.haze() + 4.) + self.under_box()
     }
 
     /// The comb around the message box, for a `relative` parent of the box.
-    /// What is written above it ends in the dark, so nothing is drawn over
-    /// words.
+    /// What is written behind it and the box gets softer line by line on its
+    /// way down, and a little darker.
     pub(crate) fn comb_around(&self) -> Vec<AnyElement> {
+        let high = self.haze();
+        let part = high / (SHADE.len() - 1) as f32;
+        let dark = SHADE[SHADE.len() - 1];
+        let wide = |d: gpui::Div| d.absolute().left_0().right_0();
+        let mut all = vec![
+            glass::fade(px(HAZE), px(high))
+                .left_0()
+                .right_0()
+                .top(px(-high))
+                .bottom_0()
+                .into_any_element(),
+            wide(div())
+                .top_0()
+                .bottom_0()
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(ca(PAN, dark), 0.),
+                    linear_color_stop(ca(PAN, 0.55), 1.),
+                ))
+                .into_any_element(),
+        ];
+        all.extend(SHADE.windows(2).enumerate().map(|(i, a)| {
+            wide(div())
+                .top(px(part * i as f32 - high))
+                .h(px(part))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(ca(PAN, a[0]), 0.),
+                    linear_color_stop(ca(PAN, a[1]), 1.),
+                ))
+                .into_any_element()
+        }));
         if fx::strength() == 0 {
-            return Vec::new();
+            return all;
         }
-        let k = self.motion.room;
-        let shade = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(px(-COMB * k))
-            .h(px(COMB * k))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(ca(PAN, 0.), 0.),
-                linear_color_stop(ca(PAN, 0.94), 0.38),
-            ));
         let stage = fx::stage(self.motion_id(), self.motion.scene.clone())
             .left_0()
             .right_0()
             .bottom_0()
             .top(px(-COMB));
-        let mut all = vec![stage.into_any_element()];
-        if k > 0. {
-            all.insert(0, shade.into_any_element());
-        }
+        all.push(stage.into_any_element());
         all
+    }
+
+    /// The ground of the message box. While there is light behind, it is dark
+    /// glass that lets a little of it through.
+    pub(crate) fn box_ground(&self) -> gpui::Rgba {
+        ca(RAI, 0.88 - 0.2 * self.motion.room)
     }
 
     /// The light on the message box's edge, for a `relative` parent of its size.

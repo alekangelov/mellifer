@@ -21,9 +21,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod agents;
+
 pub mod library;
 
 pub mod phone;
+
+pub mod review;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -909,6 +913,9 @@ pub struct StatusInfo {
     /// The same for a crew's runs.
     #[serde(default)]
     pub runs_now: std::collections::BTreeMap<Id, Now>,
+    /// What agents ask before they act, oldest first. They wait.
+    #[serde(default)]
+    pub questions: Vec<agents::Question>,
 }
 
 impl StatusInfo {
@@ -1138,6 +1145,7 @@ mod tests {
             library: Default::default(),
             chats_now: Default::default(),
             runs_now: Default::default(),
+            questions: vec![],
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["hostname"], "mac");

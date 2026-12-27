@@ -11,6 +11,9 @@ use mellifer_daemon::{Config, Daemon, chats, library, schedules};
 use mellifer_protocol::ChatMessage;
 use mellifer_protocol::library::BothParams;
 
+#[cfg(windows)]
+mod fake;
+
 /// Says "the answer is teapot" for $0.25 and logs its arguments. With FAIL in
 /// the message it fails.
 fn fake_claude(dir: &Path) -> PathBuf {
@@ -24,26 +27,23 @@ fn fake_claude(dir: &Path) -> PathBuf {
     let (ok, bad) = (result(false), result(true));
     #[cfg(windows)]
     {
-        let p = dir.join("claude.cmd");
-        // `>>` fails while another one writes there, so it tries again.
-        let text = format!(
-            "@echo off\r\n:log\r\necho %* >> \"%~dp0args.log\" || goto log\r\necho {init}\r\n\
-             echo %* | findstr FAIL >nul && (echo {bad}& exit /b 1)\r\n\
-             echo {says}\r\necho {ok}\r\n"
-        );
-        std::fs::write(&p, text).unwrap();
-        p
+        let rules = [
+            ("", format!("say {init}")),
+            ("FAIL", format!("end {bad}")),
+            ("", format!("say {says}")),
+            ("", format!("say {ok}")),
+        ];
+        fake::claude(dir, &rules)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("claude");
         let text = format!(
             "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\necho '{init}'\n\
              case \"$*\" in *FAIL*) echo '{bad}'; exit 1;; esac\necho '{says}'\necho '{ok}'\n"
         );
         std::fs::write(&p, text).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable(&p);
         p
     }
 }
@@ -346,4 +346,14 @@ async fn a_schedule_turns_itself_off() {
     assert_eq!((again.failures, again.next_at), (0, Some(now + 900)));
     let once = e.schedule("x", When::Once { at: now - 1 });
     assert!(schedules::save(&e.d, once, now).is_err());
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

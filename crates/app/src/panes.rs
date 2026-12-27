@@ -15,9 +15,9 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, Div, DragMoveEvent, Empty, Entity,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div,
-    prelude::FluentBuilder, relative,
+    Focusable, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels,
+    Render, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window,
+    canvas, div, prelude::FluentBuilder, relative,
 };
 use gpui_component::input::TextareaState;
 use mellifer_core::SessionKind;
@@ -30,7 +30,9 @@ use crate::editor::TAB_EDITOR;
 use crate::layout::{MAX_PANES, Node, Pane, Space, Tab, Zone};
 use crate::live::Backend;
 use crate::model::{HOST_KEY, Model, SessionRow, SessionView};
+use crate::pages::changes::TAB_CHANGES;
 use crate::pages::{self, Page};
+use crate::parts::What;
 use crate::tabs::{TAB_BROWSER, TAB_HISTORY, TAB_TERMINAL};
 use crate::term::Held;
 use crate::view::{Act, MainView};
@@ -302,6 +304,21 @@ impl MainView {
             && self
                 .space()
                 .is_some_and(|s| s.panes.iter().any(|p| p.front().kind == kind))
+    }
+
+    /// The panes on screen, the one drawn longest ago first.
+    pub(crate) fn next_first(&mut self) -> Vec<u64> {
+        let mut all = self.panes_on_screen();
+        all.sort_by_cached_key(|p| self.in_pane(*p, |v| v.motion.drawn()).flatten());
+        all
+    }
+
+    /// The panes with a tab of this kind in front.
+    pub(crate) fn panes_with(&self, kind: usize) -> Vec<u64> {
+        let all = self.space().into_iter().flat_map(|s| &s.panes);
+        all.filter(|p| p.front().kind == kind)
+            .map(|p| p.id)
+            .collect()
     }
 
     /// The first tab, before anything is selected.
@@ -986,6 +1003,15 @@ impl MainView {
         self.after_move(cx);
     }
 
+    /// Move the tab in front to a pane beside this one.
+    pub(crate) fn front_beside(&mut self, zone: Zone, cx: &mut Context<Self>) {
+        let s = self.space();
+        let at = s.and_then(|s| Some((s.pane(s.focus)?.front().id, s.focus)));
+        if let Some((tab, pane)) = at {
+            self.drop_tab(tab, pane, zone, cx);
+        }
+    }
+
     fn after_move(&mut self, cx: &mut Context<Self>) {
         if let Some(f) = self.space().map(|s| s.focus) {
             self.load(f);
@@ -1091,6 +1117,7 @@ impl MainView {
             TAB_BROWSER => "Browser".into(),
             TAB_HISTORY => "History".into(),
             TAB_EDITOR => "Editor".into(),
+            TAB_CHANGES => "Changes".into(),
             _ => "New tab".into(),
         }
     }
@@ -1129,7 +1156,7 @@ impl MainView {
 
     /// The tabs of `pane`. In the top bar while there is one pane, else at the
     /// top of each.
-    fn tab_strip(&self, pane: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn tab_strip(&self, pane: u64, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut strip = div()
             .id(("strip", pane as usize))
             .flex()
@@ -1153,6 +1180,7 @@ impl MainView {
                 TAB_BROWSER => Some("globe"),
                 TAB_HISTORY => Some("clock"),
                 TAB_EDITOR => Some("file"),
+                TAB_CHANGES => Some("diff"),
                 _ => None,
             };
             let ink = match (on, focused) {
@@ -1351,6 +1379,7 @@ impl MainView {
     }
 
     /// Every pane of the project on screen.
+    /// It lays them out; what is in them are parts of their own.
     pub(crate) fn render_panes(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(root) = self.space().map(|s| s.root.clone()) else {
             return div().flex_1().into_any_element();
@@ -1497,23 +1526,36 @@ impl MainView {
                 .px(px(8.))
                 .border_b_1()
                 .border_color(c(LINE))
-                .child(self.tab_strip(pane, cx))
+                .child(self.part(What::Strip(pane), full(), cx))
         });
-        let body = self
-            .in_pane(pane, |v| {
-                // A menu is open in the pane the user is in, not in its twins.
-                let menu = if v.pane_focused() {
-                    None
-                } else {
-                    v.pages.menu.take()
-                };
-                let body = v.pane_body(cx);
-                if menu.is_some() {
-                    v.pages.menu = menu;
-                }
-                body
-            })
-            .unwrap_or_else(|| Empty.into_any_element());
+        let boxed = self.in_pane(pane, |v| v.has_box()).unwrap_or(false);
+        let body = if boxed {
+            let tall = self.box_tall.borrow().get(&pane).copied();
+            let tall = tall.unwrap_or(crate::motion::BOX);
+            let part = gpui::StyleRefinement::default().w_full();
+            // It goes on behind the box, whose glass shows a little of it.
+            let feed = part.clone().flex_1().min_h_0().mb(-tall);
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                // In a low pane the haze over the box would reach the tabs.
+                .overflow_hidden()
+                .group("feed-drop")
+                .on_drop(
+                    cx.listener(move |this, files: &gpui::ExternalPaths, window, cx| {
+                        this.focus_pane(pane);
+                        this.add_paths(files.paths().to_vec(), window, cx);
+                    }),
+                )
+                .child(self.part(What::Pane(pane), feed, cx))
+                .child(self.part(What::Message(pane), part.flex_none().h(tall), cx))
+                .child(self.drop_zone())
+                .into_any_element()
+        } else {
+            self.part(What::Pane(pane), full(), cx)
+        };
         let over = self.panes.over.filter(|(p, _)| *p == pane);
         div()
             .id(("pane", pane as usize))
@@ -1570,6 +1612,60 @@ impl MainView {
             .into_any_element()
     }
 
+    /// [`What::Pane`].
+    pub(crate) fn render_pane_body(
+        &mut self,
+        pane: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.in_pane(pane, |v| {
+            v.take_words();
+            v.settle_motion(window, cx);
+            v.hold_end();
+            v.comp.focused = v.input.read(cx).focus_handle(cx).is_focused(window);
+            v.settle_placeholder(window, cx);
+            v.settle_agents(cx);
+            v.with_own_menu(|v| v.pane_body(cx))
+        })
+        .unwrap_or_else(|| Empty.into_any_element())
+    }
+
+    /// [`What::Message`].
+    pub(crate) fn render_message_box(
+        &mut self,
+        pane: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.in_pane(pane, |v| {
+            v.comp.focused = v.input.read(cx).focus_handle(cx).is_focused(window);
+            v.settle_placeholder(window, cx);
+            v.settle_question();
+            // The comb opens and closes with the working line in the feed.
+            if v.motion.opening() {
+                window.request_animation_frame();
+            }
+            let session = v.model.session.clone().unwrap_or_default();
+            v.with_own_menu(|v| v.render_message(&session, cx).into_any_element())
+        })
+        .unwrap_or_else(|| Empty.into_any_element())
+    }
+
+    /// A menu is open in the pane the user is in, not in its twins.
+    fn with_own_menu(&mut self, draw: impl FnOnce(&mut Self) -> AnyElement) -> AnyElement {
+        let menu = if self.pane_focused() {
+            None
+        } else {
+            self.pages.menu.take()
+        };
+        let body = draw(self);
+        if menu.is_some() {
+            self.pages.menu = menu;
+        }
+        body
+    }
+
     /// What the loaded pane shows.
     fn pane_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.model.session.clone().unwrap_or_default();
@@ -1578,6 +1674,7 @@ impl MainView {
             TAB_CHAT => return self.render_conversation(&session, cx).into_any_element(),
             TAB_EDITOR => crate::editor::render(self, cx),
             TAB_NEW => self.render_new(cx),
+            TAB_CHANGES => crate::pages::changes::tab(self, cx),
             _ => crate::tabs::body(self, &session, cx),
         };
         let id = SharedString::from(format!("tab-in:{}:{:?}", self.panes.cur, self.panes.shown));
@@ -1599,22 +1696,25 @@ impl MainView {
             .flex_col()
             .child(pages::lab("Open here").pb(px(6.)));
         if let Some(id) = project {
-            for (ix, (label, kind)) in [
-                ("Claude chat", SessionKind::Claude),
-                ("Codex chat", SessionKind::Codex),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                col = col.child(
-                    choice(("new-chat", ix), chat_mark(kind), label.into()).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.chat_agent = kind;
-                            this.blank_chat_here(id, cx);
-                            this.focus_input(window, cx);
-                        },
-                    )),
-                );
+            // The last used first. The message box has the others.
+            let (on, _) = self.agents_here();
+            for (ix, a) in on.iter().take(4).enumerate() {
+                let (agent, chat) = (a.agent.id, a.agent.can.chat);
+                let kind = SessionKind::from(agent);
+                let label = match chat {
+                    true => format!("{} chat", a.agent.name),
+                    false => a.agent.name.clone(),
+                };
+                col = col.child(choice(("new-chat", ix), chat_mark(kind), label).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if !chat {
+                            return this.open_agent(id, agent, false, cx);
+                        }
+                        this.chat_agent = kind;
+                        this.blank_chat_here(id, cx);
+                        this.focus_input(window, cx);
+                    }),
+                ));
             }
         }
         col = col.child(
@@ -1636,6 +1736,12 @@ impl MainView {
             );
         }
         if !machine && !term && !key.starts_with("project:") {
+            let label = "Changes of this chat".to_string();
+            col = col.child(choice(("new-changes", 0), glyph("diff"), label).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.another(TAB_CHANGES, cx);
+                }),
+            ));
             let label = "History of this chat".to_string();
             col = col.child(choice(("new-history", 0), glyph("clock"), label).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1725,6 +1831,10 @@ impl MainView {
     }
 }
 
+fn full() -> StyleRefinement {
+    StyleRefinement::default().size_full()
+}
+
 /// A square icon button.
 fn small(id: &'static str, glyph: &'static str, hint: &'static str) -> Stateful<Div> {
     div()
@@ -1777,11 +1887,7 @@ fn glyph(name: &'static str) -> AnyElement {
 }
 
 fn chat_mark(kind: SessionKind) -> AnyElement {
-    let agent = match kind {
-        SessionKind::Codex => mellifer_core::Agent::Codex,
-        _ => mellifer_core::Agent::Claude,
-    };
-    crate::view::agent_mark(agent).into_any_element()
+    crate::library::chat_mark(kind)
 }
 
 /// The part of a pane a dropped tab would take.

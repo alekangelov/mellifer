@@ -8,9 +8,9 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, Hsla, ImageSource,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, WeakEntity, Window, div, rems,
+    AbsoluteLength, AnyElement, App, ClickEvent, ClipboardItem, Entity, Hsla, ImageSource,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, rems,
 };
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
@@ -20,15 +20,18 @@ use mellifer_ui::{c, color::*, cs, hsla, mono, px, rd, sans, text, ts};
 use crate::model::FilesSrc;
 use crate::view::MainView;
 
+/// Between two paragraphs, in the size of the letters.
+const GAP: f32 = 0.7;
+
 /// `t`, already parsed in `state`, as markdown. `fade` lights up words as they
 /// arrive.
 pub fn parsed(
     state: &Entity<TextViewState>,
     t: &str,
     fade: bool,
-    cx: &mut Context<MainView>,
+    main: WeakEntity<MainView>,
+    cx: &App,
 ) -> AnyElement {
-    let main = cx.weak_entity();
     let mut list = StyleRefinement::default()
         .text_color(c(DIM))
         .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
@@ -85,17 +88,31 @@ fn marker_width(t: &str) -> Option<f32> {
     }
 }
 
+fn heading(level: u8) -> Pixels {
+    px(match level {
+        1 => 20.,
+        2 => 17.,
+        3 => 15.,
+        _ => 13.,
+    })
+}
+
+/// The room above `t` where text stands before it: what the text view leaves
+/// between the two if they are one text.
+pub fn above(t: &str) -> AbsoluteLength {
+    let level = t.bytes().take_while(|b| *b == b'#').count() as u8;
+    match level {
+        0 => rems(GAP).into(),
+        1 => (heading(1) * 1.1).into(),
+        2 => (heading(2) * 1.6).into(),
+        n => (heading(n) * 1.4).into(),
+    }
+}
+
 fn style(theme: std::sync::Arc<HighlightTheme>) -> TextViewStyle {
     let mut s = TextViewStyle::default()
-        .paragraph_gap(rems(0.7))
-        .heading_font_size(|level, _| {
-            px(match level {
-                1 => 20.,
-                2 => 17.,
-                3 => 15.,
-                _ => 13.,
-            })
-        })
+        .paragraph_gap(rems(GAP))
+        .heading_font_size(|level, _| heading(level))
         .code_block(
             StyleRefinement::default()
                 .font_family(mono())
@@ -209,30 +226,34 @@ pub fn prepare(t: &str) -> String {
     for line in t.lines() {
         out.push_str(end);
         end = "\n";
-        let l = line.trim_start_matches([' ', '\t', '>']);
-        let mark = l.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let run = mark.map_or(0, |m| l.chars().take_while(|c| *c == m).count());
-        match fence {
-            Some((m, n)) => {
-                if mark == Some(m) && run >= n && l[run..].trim().is_empty() {
-                    fence = None;
-                }
-                out.push_str(line);
-            }
-            None if run >= 3 && !(mark == Some('`') && l[run..].contains('`')) => {
-                fence = mark.map(|m| (m, run));
-                out.push_str(line);
-            }
-            None => {
-                escape(line, &mut out);
-                // Two spaces keep the line break.
-                if !line.trim().is_empty() {
-                    end = "  \n";
-                }
-            }
+        let was = fence;
+        fence = self::fence(line, fence);
+        if was.is_some() || fence.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        escape(line, &mut out);
+        // Two spaces keep the line break.
+        if !line.trim().is_empty() {
+            end = "  \n";
         }
     }
     out
+}
+
+/// The code block after `line`, by the mark that opened it, if it was `open`
+/// before.
+pub fn fence(line: &str, open: Option<(char, usize)>) -> Option<(char, usize)> {
+    let l = line.trim_start_matches([' ', '\t', '>']);
+    let mark = l.chars().next().filter(|c| matches!(c, '`' | '~'));
+    let run = mark.map_or(0, |m| l.chars().take_while(|c| *c == m).count());
+    match open {
+        Some((m, n)) if mark == Some(m) && run >= n && l[run..].trim().is_empty() => None,
+        None if run >= 3 && !(mark == Some('`') && l[run..].contains('`')) => {
+            mark.map(|m| (m, run))
+        }
+        _ => open,
+    }
 }
 
 /// One line outside a code block.

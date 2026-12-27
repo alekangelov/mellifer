@@ -9,7 +9,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 use mellifer_ui::fx::{self, Mood, Scene, Tool};
-use mellifer_ui::{c, color::*, px, rd, text};
+use mellifer_ui::{c, ca, color::*, px, rd, text};
 
 use crate::view::MainView;
 
@@ -106,7 +106,7 @@ fn stage(id: usize, w: f32, high: f32, s: Scene) -> Div {
                 .w(px(w))
                 .h(px(if w > 400. { 84. } else { 44. }))
                 .rounded(rd(12.))
-                .bg(c(RAI))
+                .bg(ca(RAI, 0.74))
                 .border_1()
                 .border_color(c(LINE2))
                 .px(px(16.))

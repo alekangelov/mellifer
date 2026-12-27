@@ -15,6 +15,9 @@ use mellifer_store::PhoneAccess;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
+#[cfg(windows)]
+mod fake;
+
 /// Writes one piece of an answer, waits, then says the whole of it.
 fn fake_claude(dir: &Path) -> PathBuf {
     let evil = "<script>alert(1)</script> **done**";
@@ -35,27 +38,24 @@ fn fake_claude(dir: &Path) -> PathBuf {
     std::fs::write(dir.join("two"), two).unwrap();
     #[cfg(windows)]
     {
-        let p = dir.join("claude.cmd");
-        // `>>` fails while another one writes there, so it tries again.
-        std::fs::write(
-            &p,
-            "@echo off\r\n:log\r\necho %* >> \"%~dp0args.log\" || goto log\r\ntype \"%~dp0one\"\r\n\
-             echo %* | findstr SLOW >nul && ping -n 3 127.0.0.1 >nul\r\ntype \"%~dp0two\"\r\n",
-        )
-        .unwrap();
-        p
+        let rules = [
+            ("", "show one".into()),
+            ("LONG", "wait 10000".into()),
+            ("SLOW", "wait 2000".into()),
+            ("", "show two".into()),
+        ];
+        fake::claude(dir, &rules)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("claude");
         std::fs::write(
             &p,
             "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/args.log\"\ncat \"$d/one\"\n\
-             case \"$*\" in *SLOW*) sleep 2;; esac\ncat \"$d/two\"\n",
+             case \"$*\" in *LONG*) sleep 10;; *SLOW*) sleep 2;; esac\ncat \"$d/two\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable(&p);
         p
     }
 }
@@ -764,7 +764,9 @@ async fn an_answer_is_read_while_it_is_written() {
 async fn a_phone_sends_stops_and_gets_its_words_back() {
     let e = env().await;
     let b = e.paired().await;
-    let s = e.chat("SLOW hello");
+    // Long enough that it still answers when the stop comes, also on a busy
+    // computer: once it is done, what waited is sent.
+    let s = e.chat("LONG hello");
     let (send, stop) = (
         format!("/chat/{}/send", s.id),
         format!("/chat/{}/stop", s.id),
@@ -917,6 +919,8 @@ async fn sizes_and_connections_have_limits() {
     let two = b.get_text("/", &b.host, "") + &b.get_text("/new", &b.host, "");
     assert_eq!(b.raw(&two).await.status, 400);
 
+    // The last one counts until it is closed, which takes up to half a second.
+    tokio::time::sleep(Duration::from_millis(700)).await;
     // Sixteen from one address that say nothing; the next is turned away.
     let mut held = Vec::new();
     for _ in 0..16 {
@@ -955,4 +959,14 @@ async fn the_list_shows_what_waits_and_the_users_colour() {
         let got = b.get(path).await;
         assert_eq!((got.status, got.header("Content-Type")), (200, kind));
     }
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

@@ -247,7 +247,9 @@ fn print_forward(f: &ForwardView) {
 
 fn parse_agent(s: &str) -> Result<Agent, String> {
     Agent::parse(&s.to_ascii_lowercase())
-        .ok_or_else(|| format!("unknown agent {s:?}: use claude or codex"))
+        // Only those that can be held in a sandbox while nobody watches.
+        .filter(|a| a.can().crew)
+        .ok_or_else(|| format!("{s:?} can't work in a crew: use claude or codex"))
 }
 
 #[derive(Subcommand)]

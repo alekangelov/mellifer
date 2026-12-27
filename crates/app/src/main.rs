@@ -4,6 +4,8 @@
 // A window, not a console, when started from Explorer.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agents;
+mod asks;
 mod away;
 #[cfg(feature = "bench")]
 mod bench;
@@ -32,6 +34,9 @@ mod motion;
 mod overlay;
 mod pages;
 mod panes;
+mod parts;
+mod picker;
+mod pieces;
 mod prefs;
 mod projects;
 mod schemes;
@@ -312,7 +317,8 @@ fn main() {
     } else {
         live::Backend::live()
     };
-    let app = gpui_platform::application().with_assets(Assets);
+    let platform = mellifer_ui::glass::platform(gpui_platform::current_platform(false));
+    let app = gpui::Application::with_platform(platform).with_assets(Assets);
     stage("platform");
     #[cfg(target_os = "macos")]
     app.on_reopen(shell::reopen);

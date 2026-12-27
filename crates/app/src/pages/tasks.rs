@@ -771,8 +771,8 @@ fn live_detail(t: &Task, v: &MainView, cx: &mut Context<MainView>) -> Div {
                 .unwrap_or_else(|| mellifer_sys::THIS_MACHINE.to_string());
             kv.push(("Runs on", host));
         }
-        kv.push(("Agent", r.agent.to_string()));
-        kv.push(("Cost", super::usd(r.cost_usd)));
+        kv.push(("Agent", crate::agents::label(r.agent).into()));
+        kv.extend(crate::agents::cost(r.agent, r.cost_usd).map(|t| ("Cost", t)));
         if r.attempt > 1 {
             kv.push(("Attempt", r.attempt.to_string()));
         }

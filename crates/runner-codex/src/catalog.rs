@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use mellifer_runner_acp::wire;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::{Error, Remote, Result};
@@ -80,8 +81,13 @@ fn skills(result: &Value) -> Vec<Skill> {
 
 /// Ask codex for its models and the skills it sees in `cwd`.
 pub async fn catalog(bin: &Path, cwd: &Path, remote: Option<&Remote>) -> Result<Catalog> {
+    let mut first = Vec::new();
     let (program, args, dir) = match remote {
-        None => (bin.to_path_buf(), vec!["app-server".to_string()], cwd),
+        None => {
+            let p = mellifer_sys::program::program(bin)?;
+            first = p.first;
+            (p.bin, vec!["app-server".to_string()], cwd)
+        }
         Some(r) => {
             // A short question: nothing to keep running for it.
             let plain = Remote {
@@ -93,7 +99,8 @@ pub async fn catalog(bin: &Path, cwd: &Path, remote: Option<&Remote>) -> Result<
         }
     };
     let mut cmd = Command::new(&program);
-    cmd.args(args)
+    cmd.args(first)
+        .args(args)
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -109,7 +116,8 @@ pub async fn catalog(bin: &Path, cwd: &Path, remote: Option<&Remote>) -> Result<
     })?;
     let pid = child.id().unwrap_or_default();
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let lines = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let mut lines = wire::Lines::new(lines, wire::MAX_LINE);
     let ask = async {
         let mut out = Catalog::default();
         let hello = json!({"id": 0, "method": "initialize", "params": {"clientInfo": {
@@ -118,7 +126,7 @@ pub async fn catalog(bin: &Path, cwd: &Path, remote: Option<&Remote>) -> Result<
         stdin.write_all(format!("{hello}\n").as_bytes()).await?;
         let mut left = 2;
         while left > 0 {
-            let Some(line) = lines.next_line().await? else {
+            let Some(line) = lines.next().await? else {
                 break;
             };
             // On a box the wrapper's pid line comes first.

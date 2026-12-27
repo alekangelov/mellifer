@@ -3,6 +3,7 @@
 //! prototype's CSS; change them there first.
 
 pub mod fx;
+pub mod glass;
 pub mod motion;
 pub mod theme;
 
@@ -330,7 +331,8 @@ pub fn pressed() -> Rgba {
 pub fn float() -> Div {
     div()
         .child(fx::cover())
-        .bg(c(color::FLOAT))
+        .child(glass::pane(px(12.)).top_0().left_0().right_0().bottom_0())
+        .bg(ca(color::FLOAT, 0.8))
         .border_1()
         .border_color(c(color::FLOAT_LINE))
         .rounded(rd(12.))

@@ -29,11 +29,7 @@ pub enum Ask {
 }
 
 pub fn agent_label(k: SessionKind) -> &'static str {
-    match k {
-        SessionKind::Claude => "Claude",
-        SessionKind::Codex => "Codex",
-        SessionKind::Terminal => "Terminal",
-    }
+    k.agent().map_or("Terminal", crate::agents::label)
 }
 
 pub fn project_key(id: Id) -> String {

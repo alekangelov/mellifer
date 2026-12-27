@@ -4,7 +4,6 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
-use mellifer_core::SessionKind;
 use mellifer_core::library::Schedule;
 use mellifer_core::usd;
 use mellifer_protocol::library::method;
@@ -75,7 +74,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         let (id, on, edit) = (s.id, !s.paused, s.clone());
         let (said, tone) = state(s, now);
         let spent = match (s.kind, s.cap_usd) {
-            (SessionKind::Codex, _) => String::new(),
+            (k, _) if !k.agent().is_some_and(crate::agents::reports_cost) => String::new(),
             (_, Some(cap)) => format!("{} of {}", usd(s.spent_usd), usd(cap)),
             (_, None) if s.spent_usd > 0. => usd(s.spent_usd),
             _ => String::new(),

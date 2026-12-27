@@ -2,6 +2,9 @@
 //! `~/.mellifer/d.sock`, runs a queue of `claude -p` (and `codex app-server`)
 //! runs, merges finished goals and posts check-ins. Knows nothing about UI.
 
+mod acp;
+mod acts;
+pub mod agents;
 pub mod api;
 pub mod attach;
 pub mod awake;
@@ -22,13 +25,15 @@ mod now;
 mod own;
 pub mod phone;
 pub mod ports;
-#[cfg(target_os = "linux")]
-mod proof;
+mod prove;
 pub mod proxy;
 pub mod rent;
 mod repair;
+pub mod review;
 pub mod schedules;
+mod second_look;
 pub mod server;
+mod snapshots;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -115,6 +120,8 @@ pub(crate) enum Stopper {
     Claude(mellifer_runner_claude::Stopper),
     /// `turn/interrupt`, then SIGINT to the process group after a grace period.
     Codex(mellifer_runner_codex::Stopper),
+    /// `session/cancel`, then SIGINT after a grace period.
+    Acp(mellifer_runner_acp::Handle),
 }
 
 impl Stopper {
@@ -122,6 +129,10 @@ impl Stopper {
         let _ = match self {
             Self::Claude(s) => s.stop().map_err(|e| e.to_string()),
             Self::Codex(s) => s.stop().map_err(|e| e.to_string()),
+            Self::Acp(s) => {
+                s.stop();
+                Ok(())
+            }
         };
     }
 }
@@ -146,8 +157,19 @@ pub(crate) struct Inner {
     pub chats: Mutex<HashMap<Id, chats::LiveChat>>,
     /// What codex offers, by project.
     pub catalog: Mutex<catalog::Cache>,
+    /// Agents that were looked for on boxes.
+    pub agents: agents::Found,
     /// Files on their way to or from boxes.
     pub transfers: box_files::Transfers,
+    /// Diffs that were read, and what goes with them.
+    pub reviews: review::Reviews,
+    /// Folders in which something is undone or committed right now. Taken
+    /// after `chats`.
+    pub writing: acts::Writing,
+    /// How long messages wait for a snapshot of the folder.
+    pub(crate) snapshots: snapshots::Waits,
+    /// Checks of tests and second looks the app follows.
+    pub jobs: prove::Jobs,
     /// Held while a schedule is read, changed and written back. Taken before
     /// `chats` and the store, never while holding one of them.
     pub schedules: Mutex<()>,
@@ -182,6 +204,11 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Let messages wait up to `limit` until it is noted how their folder is.
+    pub fn wait_for_snapshots(&self, limit: std::time::Duration) {
+        self.inner.snapshots.set(limit);
+    }
+
     pub fn new(cfg: Config) -> Result<Daemon> {
         let store = Store::open(&cfg.db)?;
         let recovered = store.recover_interrupted()?;
@@ -198,7 +225,12 @@ impl Daemon {
                 live: Mutex::new(HashMap::new()),
                 chats: Mutex::new(HashMap::new()),
                 catalog: Mutex::new(Default::default()),
+                agents: Default::default(),
                 transfers: Default::default(),
+                snapshots: Default::default(),
+                reviews: Default::default(),
+                writing: Default::default(),
+                jobs: Default::default(),
                 schedules: Mutex::new(()),
                 wake: Notify::new(),
                 shutdown: tx,
@@ -248,6 +280,7 @@ impl Daemon {
     /// out, live runs get SIGINT and up to `grace` to record their result.
     pub async fn serve(self, grace: Duration) -> Result<()> {
         let listener = server::bind(&self.inner.cfg.socket)?;
+        acts::recover(&self);
         let srv = tokio::spawn(server::accept_loop(self.clone(), listener));
         let sched = tokio::spawn(lifecycle::scheduler(self.clone()));
         // Runs a previous daemon left on boxes get SIGINT.
@@ -274,9 +307,12 @@ impl Daemon {
         clock.abort();
         lifecycle::stop_all(&self);
         chats::stop_all(&self);
+        prove::stop_all(&self);
         ports::stop_all(&self);
         let deadline = tokio::time::Instant::now() + grace;
-        while self.live_count() > 0 && tokio::time::Instant::now() < deadline {
+        while self.live_count() + prove::running(&self) > 0
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         sched.abort();

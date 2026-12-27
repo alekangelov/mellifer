@@ -2,7 +2,6 @@
 //! `origin`. No network and no real agents.
 #![cfg(unix)] // the fakes are shell scripts
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -30,7 +29,7 @@ fn sh(dir: &Path, cmd: &str) -> String {
 fn write_exe(path: &Path, body: &str) {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runnable(&tmp);
     std::fs::rename(&tmp, path).unwrap();
 }
 
@@ -262,7 +261,11 @@ async fn goal_becomes_three_workers_and_a_pr() {
 
     // The socket works too.
     let sock = e.d.config().socket.clone();
-    wait_for("socket", || sock.exists()).await;
+    // The file is there a moment before anybody listens.
+    wait_for("socket", || {
+        std::os::unix::net::UnixStream::connect(&sock).is_ok()
+    })
+    .await;
     let ping: PingResult = tokio::task::spawn_blocking(move || {
         Client::connect(&sock)
             .unwrap()
@@ -1384,4 +1387,14 @@ async fn linux_box_without_sandbox_tools_is_not_healthy_for_claude() {
     let b = acall(&e.d, method::BOX_CHECK, json!({"name": "lx"})).await;
     assert_eq!(b["health"], "ok", "{b}");
     assert_eq!(b["check"]["claude"], "9.9.9 (fake claude)");
+}
+
+/// Make the script `p` a program. `cp` writes the file that is started: were
+/// it ours, a test that starts something meanwhile would hold it open too,
+/// and Linux refuses to start it ("text file busy").
+#[cfg(unix)]
+fn runnable(p: &std::path::Path) {
+    let sh = "cp \"$0\" \"$0.new\" && chmod 755 \"$0.new\" && mv \"$0.new\" \"$0\"";
+    let mut c = std::process::Command::new("sh");
+    assert!(c.args(["-c", sh]).arg(p).status().unwrap().success());
 }

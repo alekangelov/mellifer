@@ -1,9 +1,8 @@
 # Speed
 
-**Provisional.** Measured while other builds ran on the same machine. The numbers are to be taken again on a
-quiet one with the command below, and this page replaced.
+Measured on a quiet PC: nothing was being built, and only the usual programs were open.
 
-2026-12-26 18:00, 5 runs, build 340d7e0-dirty. AMD Ryzen 7 5800X 8-Core Processor, 16 threads, 69 GB, Windows 11 Pro. Load while measuring: 8 % of all cores before the last run ended.
+2026-12-26 18:38, 5 runs, build 340d7e0-dirty. AMD Ryzen 7 5800X 8-Core Processor, 16 threads, 69 GB, Windows 11 Pro. Load while measuring: 7 % of all cores before the last run ended.
 
 ## Run it yourself
 
@@ -22,13 +21,13 @@ the highest.
 
 | Aim | Measured | Reached? |
 |---|---:|---|
-| Window usable in under 300 ms, warm | 325 ms | **no** |
-| Idle CPU of the app about 0 % (under 0.5 % of one core), 1 chat | 0.62 % | **no** |
-| 99 % of frames under 8 ms: one answer | 4.28 ms | yes |
-| The same: scrolling 5,000 items | 3.14 ms | yes |
-| The same: an answer in a chat of 5,000 items | 4.49 ms | yes |
-| The same: six answers at once | 25.6 ms | **no** |
-| Service under 20 MB in RAM, 10 chats | 10.1 MB | yes |
+| Window usable in under 300 ms, warm | 322 ms | **no** |
+| Idle CPU of the app about 0 % (under 0.5 % of one core), 1 chat | 0.63 % | **no** |
+| 99 % of frames under 8 ms: one answer | 3.88 ms | yes |
+| The same: scrolling 5,000 items | 2.99 ms | yes |
+| The same: an answer in a chat of 5,000 items | 4.81 ms | yes |
+| The same: six answers at once | 24.7 ms | **no** |
+| Service under 20 MB in RAM, 10 chats | 10.4 MB | yes |
 
 - **Start:** most of it passes before Mellifer can draw anything, above all while the graphics driver makes its
   device.
@@ -36,6 +35,34 @@ the highest.
   window is hidden. Mellifer draws no frame then (see "nothing happens" below).
 - **Six answers at once:** news of one chat builds the whole window again, not only its pane. With three or more
   answers on screen it comes less often, and words don't fade in. A view for each pane is the next step.
+
+## Reading changes
+
+Scrolling a change of 7,700 lines in the Changes screen, 1440x900, release build, measured by hand (`diff` and
+`scroll` of the `bench` feature), not by the tool above. One run of 8 s each while little else ran:
+
+| | One column | Side by side |
+|---|---:|---:|
+| frames a second | 120 /s | 120 /s |
+| drawing a frame, median | 2.9 ms | 3.1 ms |
+| drawing a frame, 99 % | 6.3 ms | 7.2 ms |
+
+With other builds using the whole processor, 99 % rose to 12 to 38 ms. Measure again on a quiet machine.
+
+## Storing what agents say
+
+Every event an agent writes is stored, and the service holds its one database lock while it does. Since the
+evening of 2026-12-26 that no longer waits for the disk, except for events with a cost. **Measured on a busy
+PC**, a small program calling the store, 1,000 events a run, three runs before and after in turns:
+
+| Median of a run | Before | After |
+|---|---:|---:|
+| text of an answer | 4.8 to 9.5 ms | 0.26 ms |
+| result of a tool | 2.2 to 4.6 ms | 0.07 to 0.11 ms |
+
+About one text in a hundred still takes 9 ms. If the whole computer loses power, the last events can be missing;
+a crash of the service loses nothing. Not measured again on a quiet PC. The time to read a chat or the state of
+everything showed no clear difference.
 
 ## Against the agents' own screens
 
@@ -46,10 +73,10 @@ nobody works: Mellifer keeps no agent running for an idle chat (the tables count
 |  | Mellifer | `claude` 2.1.358 | `codex` 0.179.0 |
 |---|---:|---:|---:|
 | Size on disk | 81 MB, and it needs one of the others | 329 MB | 406 MB |
-| Start to the first screen | 305 ms | 214 ms | 313 ms |
-| Idle CPU, of one core | 0.62 % | 0.00 % | 0.00 % |
-| Idle memory of its own, 1 chat | 98.5 MB | 164 MB | 22.7 MB |
-| The same, 10 chats (or 10 windows) | 111 MB | about 1637 MB (calculated) | about 227 MB (calculated) |
+| Start to the first screen | 304 ms | 216 ms | 302 ms |
+| Idle CPU, of one core | 0.63 % | 0.00 % | 0.00 % |
+| Idle memory of its own, 1 chat | 98.9 MB | 168 MB | 22.6 MB |
+| The same, 10 chats (or 10 windows) | 111 MB | about 1681 MB (calculated) | about 226 MB (calculated) |
 
 - `claude` was at its question whether to trust the folder, `codex` at its question about an update. Nothing was
   answered, so neither had a session open; with one they may need more.
@@ -70,19 +97,19 @@ We found no published start times, memory or frame times of either.
 
 ## What changed on 2026-12-26
 
-"Before" is one run on the same busy machine and already had a few of the changes. "Now" also has other work of
+"Before" is one run while other builds ran on the same PC, and already had a few of the changes. "Now" also has other work of
 that day. Read it as the size of the difference, not as proof.
 
 |  | Before | Now |
 |---|---:|---:|
-| First frame, service running | 1525 ms | 305 ms |
-| An answer streams in, median frame | 13.8 ms | 2.36 ms |
-| The same, 99 % | 49.8 ms | 4.28 ms |
-| Scrolling 5,000 items, median frame | 530 ms | 1.55 ms |
-| An answer streams into 5,000 items, median frame | 345 ms | 2.52 ms |
-| Opening a chat of 5,000 items | 2052 ms | 123 ms |
+| First frame, service running | 1525 ms | 304 ms |
+| An answer streams in, median frame | 13.8 ms | 2.32 ms |
+| The same, 99 % | 49.8 ms | 3.88 ms |
+| Scrolling 5,000 items, median frame | 530 ms | 1.52 ms |
+| An answer streams into 5,000 items, median frame | 345 ms | 2.44 ms |
+| Opening a chat of 5,000 items | 2052 ms | 125 ms |
 | The state of everything, from the service | 7.78 ms | 0.23 ms |
-| Service, until it answers | 344 ms | 14.9 ms |
+| Service, until it answers | 344 ms | 15.0 ms |
 | App and service, memory of their own, 10 chats, 6 on screen | 156 MB | 111 MB |
 
 What did it: only the messages near the screen are built (`app/src/feed.rs`); an answer being written is parsed
@@ -130,36 +157,36 @@ one core, not of the whole processor. A frame's time is what the window's thread
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| new copy, no service yet: first frame | 598 ms | 580 to 630 | 5 |
-| new copy, no service yet: with your chats | 622 ms | 611 to 656 | 5 |
-| service not running: first frame | 310 ms | 302 to 333 | 5 |
-| service not running: with your chats | 330 ms | 322 to 355 | 5 |
-| service running: first frame | 305 ms | 299 to 308 | 5 |
-| service running: with your chats | 325 ms | 318 to 329 | 5 |
+| new copy, no service yet: first frame | 588 ms | 578 to 602 | 5 |
+| new copy, no service yet: with your chats | 615 ms | 612 to 637 | 5 |
+| service not running: first frame | 307 ms | 301 to 322 | 5 |
+| service not running: with your chats | 328 ms | 324 to 346 | 5 |
+| service running: first frame | 304 ms | 297 to 311 | 5 |
+| service running: with your chats | 322 ms | 318 to 330 | 5 |
 
 ### Idle, 1 chat
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| app: CPU, of one core | 0.62 % | 0.47 to 0.94 | 5 |
-| app: memory in RAM | 82.3 MB | 82.1 to 94.7 | 5 |
-| app: memory of its own | 96.3 MB | 95.8 to 96.7 | 5 |
-| service: CPU, of one core | 0.00 % | 0.00 to 0.16 | 5 |
-| service: memory in RAM | 9.29 MB | 9.18 to 9.65 | 5 |
-| service: memory of its own | 2.28 MB | 2.17 to 2.34 | 5 |
-| both: memory of their own | 98.5 MB | 98.0 to 99.0 | 5 |
+| app: CPU, of one core | 0.63 % | 0.16 to 1.41 | 5 |
+| app: memory in RAM | 82.4 MB | 82.2 to 95.1 | 5 |
+| app: memory of its own | 96.6 MB | 96.4 to 97.3 | 5 |
+| service: CPU, of one core | 0.00 % | 0.00 to 0.15 | 5 |
+| service: memory in RAM | 9.29 MB | 9.22 to 9.64 | 5 |
+| service: memory of its own | 2.32 MB | 2.25 to 2.39 | 5 |
+| both: memory of their own | 98.9 MB | 98.7 to 99.7 | 5 |
 | agents running | 0.00  | 0.00 to 0.00 | 5 |
 
 ### Idle, 10 chats, 6 of them on screen, window closed to the tray
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| app: CPU, of one core | 0.47 % | 0.31 to 0.62 | 5 |
-| app: memory in RAM | 98.4 MB | 98.0 to 98.6 | 5 |
+| app: CPU, of one core | 0.16 % | 0.00 to 0.62 | 5 |
+| app: memory in RAM | 98.5 MB | 98.1 to 98.7 | 5 |
 | app: memory of its own | 115 MB | 115 to 115 | 5 |
-| service: CPU, of one core | 0.00 % | 0.00 to 0.15 | 5 |
-| service: memory in RAM | 9.95 MB | 9.89 to 10.1 | 5 |
-| service: memory of its own | 3.42 MB | 3.11 to 3.47 | 5 |
+| service: CPU, of one core | 0.00 % | 0.00 to 0.16 | 5 |
+| service: memory in RAM | 9.98 MB | 9.94 to 10.0 | 5 |
+| service: memory of its own | 3.37 MB | 3.20 to 3.40 | 5 |
 | both: memory of their own | 118 MB | 118 to 119 | 5 |
 | agents running | 0.00  | 0.00 to 0.00 | 5 |
 
@@ -167,13 +194,13 @@ one core, not of the whole processor. A frame's time is what the window's thread
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| app: CPU, of one core | 0.78 % | 0.15 to 1.57 | 5 |
-| app: memory in RAM | 92.7 MB | 92.0 to 92.9 | 5 |
-| app: memory of its own | 107 MB | 107 to 108 | 5 |
-| service: CPU, of one core | 0.16 % | 0.00 to 0.47 | 5 |
-| service: memory in RAM | 10.1 MB | 10.1 to 10.4 | 5 |
-| service: memory of its own | 3.54 MB | 3.45 to 3.71 | 5 |
-| both: memory of their own | 111 MB | 110 to 112 | 5 |
+| app: CPU, of one core | 0.78 % | 0.47 to 1.25 | 5 |
+| app: memory in RAM | 93.1 MB | 92.7 to 93.5 | 5 |
+| app: memory of its own | 108 MB | 108 to 108 | 5 |
+| service: CPU, of one core | 0.15 % | 0.00 to 0.16 | 5 |
+| service: memory in RAM | 10.4 MB | 10.3 to 10.4 | 5 |
+| service: memory of its own | 3.60 MB | 3.51 to 3.62 | 5 |
+| both: memory of their own | 111 MB | 111 to 112 | 5 |
 | agents running | 0.00  | 0.00 to 0.00 | 5 |
 
 ### Frames: nothing happens
@@ -187,142 +214,142 @@ one core, not of the whole processor. A frame's time is what the window's thread
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
 | frames a second | 117 /s | 117 to 117 | 5 |
-| drawing a frame, median | 2.36 ms | 2.34 to 2.61 | 5 |
-| drawing a frame, 99 % | 4.28 ms | 4.17 to 4.51 | 5 |
-| drawing a frame, worst | 5.16 ms | 4.67 to 5.40 | 5 |
-| with handing it to the GPU, 99 % | 4.38 ms | 4.26 to 4.61 | 5 |
-| between two frames, 99 % | 9.92 ms | 9.77 to 9.98 | 5 |
-| drawing, share of the window's thread | 28.7 % | 28.4 to 30.9 | 5 |
+| drawing a frame, median | 2.32 ms | 2.31 to 2.55 | 5 |
+| drawing a frame, 99 % | 3.88 ms | 3.79 to 4.58 | 5 |
+| drawing a frame, worst | 4.70 ms | 4.27 to 4.93 | 5 |
+| with handing it to the GPU, 99 % | 3.96 ms | 3.87 to 4.66 | 5 |
+| between two frames, 99 % | 9.73 ms | 9.68 to 9.87 | 5 |
+| drawing, share of the window's thread | 27.9 % | 27.6 to 30.4 | 5 |
 
 ### Opening a chat with a long history
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| 5,000 items, until drawn | 123 ms | 119 to 126 | 5 |
+| 5,000 items, until drawn | 125 ms | 121 to 126 | 5 |
 | what it holds | 3.41 MB | 3.41 to 3.41 | 5 |
 
 ### Frames: scrolling a chat of 5,000 items
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 117 /s | 117 to 117 | 5 |
-| drawing a frame, median | 1.55 ms | 1.54 to 1.59 | 5 |
-| drawing a frame, 99 % | 3.14 ms | 3.02 to 3.40 | 5 |
-| drawing a frame, worst | 3.74 ms | 3.73 to 4.62 | 5 |
-| with handing it to the GPU, 99 % | 3.21 ms | 3.09 to 3.47 | 5 |
-| between two frames, 99 % | 9.53 ms | 9.42 to 9.68 | 5 |
-| drawing, share of the window's thread | 19.7 % | 19.7 to 20.4 | 5 |
+| frames a second | 117 /s | 116 to 117 | 5 |
+| drawing a frame, median | 1.52 ms | 1.50 to 1.95 | 5 |
+| drawing a frame, 99 % | 2.99 ms | 2.93 to 3.76 | 5 |
+| drawing a frame, worst | 4.05 ms | 3.81 to 4.86 | 5 |
+| with handing it to the GPU, 99 % | 3.05 ms | 3.00 to 3.85 | 5 |
+| between two frames, 99 % | 9.54 ms | 9.49 to 9.88 | 5 |
+| drawing, share of the window's thread | 19.2 % | 19.0 to 23.1 | 5 |
 
 ### Frames: an answer streams into the chat of 5,000 items
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 117 /s | 117 to 117 | 5 |
-| drawing a frame, median | 2.52 ms | 2.46 to 2.66 | 5 |
-| drawing a frame, 99 % | 4.49 ms | 4.11 to 5.32 | 5 |
-| drawing a frame, worst | 5.92 ms | 4.63 to 6.47 | 5 |
-| with handing it to the GPU, 99 % | 4.62 ms | 4.20 to 5.45 | 5 |
-| between two frames, 99 % | 9.99 ms | 9.80 to 10.4 | 5 |
-| drawing, share of the window's thread | 30.5 % | 29.6 to 34.4 | 5 |
+| frames a second | 117 /s | 116 to 117 | 5 |
+| drawing a frame, median | 2.44 ms | 2.39 to 2.95 | 5 |
+| drawing a frame, 99 % | 4.81 ms | 3.95 to 4.88 | 5 |
+| drawing a frame, worst | 5.45 ms | 4.58 to 5.78 | 5 |
+| with handing it to the GPU, 99 % | 4.91 ms | 4.03 to 5.01 | 5 |
+| between two frames, 99 % | 9.81 ms | 9.79 to 10.1 | 5 |
+| drawing, share of the window's thread | 31.1 % | 28.8 to 35.3 | 5 |
 
 ### Frames: six answers stream in, three over three
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 48.4 /s | 47.0 to 49.6 | 5 |
-| drawing a frame, median | 13.8 ms | 12.4 to 14.5 | 5 |
-| drawing a frame, 99 % | 25.6 ms | 23.4 to 26.4 | 5 |
-| drawing a frame, worst | 26.8 ms | 25.1 to 28.4 | 5 |
-| with handing it to the GPU, 99 % | 25.8 ms | 23.6 to 26.7 | 5 |
-| between two frames, 99 % | 41.2 ms | 38.8 to 42.4 | 5 |
-| drawing, share of the window's thread | 69.2 % | 64.3 to 69.7 | 5 |
+| frames a second | 48.4 /s | 48.3 to 50.3 | 5 |
+| drawing a frame, median | 13.2 ms | 12.0 to 13.8 | 5 |
+| drawing a frame, 99 % | 24.7 ms | 22.5 to 25.5 | 5 |
+| drawing a frame, worst | 27.6 ms | 23.7 to 29.3 | 5 |
+| with handing it to the GPU, 99 % | 24.9 ms | 22.7 to 25.7 | 5 |
+| between two frames, 99 % | 40.7 ms | 37.7 to 43.1 | 5 |
+| drawing, share of the window's thread | 67.9 % | 62.9 to 68.5 | 5 |
 
 ### Frames: the swarm page of the demo
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 40.1 /s | 39.6 to 40.4 | 5 |
-| drawing a frame, median | 2.96 ms | 2.47 to 2.97 | 5 |
-| drawing a frame, 99 % | 4.29 ms | 3.90 to 4.87 | 5 |
-| drawing a frame, worst | 5.21 ms | 4.53 to 5.64 | 5 |
-| with handing it to the GPU, 99 % | 4.80 ms | 4.30 to 5.17 | 5 |
-| between two frames, 99 % | 44.3 ms | 43.8 to 44.5 | 5 |
-| drawing, share of the window's thread | 12.5 % | 10.6 to 12.8 | 5 |
+| frames a second | 40.2 /s | 39.8 to 40.6 | 5 |
+| drawing a frame, median | 2.91 ms | 2.36 to 3.06 | 5 |
+| drawing a frame, 99 % | 4.20 ms | 3.73 to 4.99 | 5 |
+| drawing a frame, worst | 5.01 ms | 3.85 to 5.35 | 5 |
+| with handing it to the GPU, 99 % | 4.67 ms | 4.07 to 5.35 | 5 |
+| between two frames, 99 % | 44.1 ms | 43.5 to 44.4 | 5 |
+| drawing, share of the window's thread | 12.4 % | 10.1 to 12.8 | 5 |
 
 ### Frames: all animations at once, with 20 helpers
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 42.5 /s | 41.3 to 49.9 | 5 |
-| drawing a frame, median | 2.64 ms | 2.09 to 2.81 | 5 |
-| drawing a frame, 99 % | 3.79 ms | 3.44 to 3.99 | 5 |
-| drawing a frame, worst | 3.90 ms | 3.67 to 4.77 | 5 |
-| with handing it to the GPU, 99 % | 4.00 ms | 3.64 to 4.17 | 5 |
-| between two frames, 99 % | 26.9 ms | 26.5 to 26.9 | 5 |
-| drawing, share of the window's thread | 11.5 % | 11.2 to 11.7 | 5 |
+| frames a second | 44.2 /s | 42.0 to 53.2 | 5 |
+| drawing a frame, median | 2.54 ms | 1.97 to 2.63 | 5 |
+| drawing a frame, 99 % | 3.44 ms | 2.79 to 3.67 | 5 |
+| drawing a frame, worst | 3.80 ms | 2.93 to 3.87 | 5 |
+| with handing it to the GPU, 99 % | 3.62 ms | 2.89 to 3.85 | 5 |
+| between two frames, 99 % | 26.6 ms | 25.9 to 27.0 | 5 |
+| drawing, share of the window's thread | 11.2 % | 10.9 to 11.6 | 5 |
 
 ### From a key to the frame that shows it
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| a short chat, median | 6.67 ms | 5.55 to 7.67 | 5 |
-| a short chat, 99 % | 10.6 ms | 9.87 to 11.4 | 5 |
-| a chat of 5,000 items, median | 6.32 ms | 5.69 to 7.00 | 5 |
-| a chat of 5,000 items, 99 % | 10.6 ms | 10.4 to 11.5 | 5 |
+| a short chat, median | 6.06 ms | 5.87 to 6.28 | 5 |
+| a short chat, 99 % | 9.93 ms | 9.51 to 10.8 | 5 |
+| a chat of 5,000 items, median | 6.91 ms | 6.25 to 7.57 | 5 |
+| a chat of 5,000 items, 99 % | 10.5 ms | 9.10 to 11.5 | 5 |
 
 ### Frames: a terminal prints 200,000 lines
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| frames a second | 54.6 /s | 54.3 to 55.1 | 5 |
-| drawing a frame, median | 3.38 ms | 3.05 to 3.75 | 5 |
-| drawing a frame, 99 % | 4.77 ms | 4.41 to 4.98 | 5 |
-| drawing a frame, worst | 5.01 ms | 4.58 to 5.36 | 5 |
-| with handing it to the GPU, 99 % | 4.93 ms | 4.56 to 5.13 | 5 |
-| between two frames, 99 % | 18.9 ms | 18.5 to 19.2 | 5 |
-| drawing, share of the window's thread | 19.0 % | 16.9 to 20.1 | 5 |
+| frames a second | 54.6 /s | 53.8 to 55.3 | 5 |
+| drawing a frame, median | 3.11 ms | 2.96 to 3.61 | 5 |
+| drawing a frame, 99 % | 4.71 ms | 4.08 to 5.58 | 5 |
+| drawing a frame, worst | 4.97 ms | 4.19 to 5.65 | 5 |
+| with handing it to the GPU, 99 % | 4.86 ms | 4.19 to 5.70 | 5 |
+| between two frames, 99 % | 18.5 ms | 18.3 to 19.2 | 5 |
+| drawing, share of the window's thread | 16.9 % | 16.5 to 19.8 | 5 |
 
 ### Terminal: 200,000 lines, through a real shell
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| until the last line is in the window | 1.72 s | 1.68 to 1.75 | 5 |
-| a second | 9.26 MB | 9.11 to 9.50 | 5 |
-| a second, if what it prints is thrown away | 13.4 MB | 13.1 to 13.6 | 5 |
+| until the last line is in the window | 1.70 s | 1.68 to 1.73 | 5 |
+| a second | 9.37 MB | 9.23 to 9.50 | 5 |
+| a second, if what it prints is thrown away | 13.2 MB | 13.1 to 13.6 | 5 |
 
 ### The service
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
-| start, until it answers | 14.9 ms | 14.5 to 15.5 | 5 |
+| start, until it answers | 15.0 ms | 14.9 to 15.3 | 5 |
 | the least it can be asked, median | 0.02 ms | 0.02 to 0.02 | 5 |
-| the least it can be asked, 99 % | 0.03 ms | 0.02 to 0.03 | 5 |
+| the least it can be asked, 99 % | 0.03 ms | 0.03 to 0.03 | 5 |
 | the state of everything, median | 0.23 ms | 0.23 to 0.24 | 5 |
-| the state of everything, 99 % | 0.34 ms | 0.32 to 0.35 | 5 |
-| what is new in a chat, median | 3.89 ms | 3.55 to 4.54 | 5 |
-| what is new in a chat, 99 % | 4.94 ms | 4.74 to 5.73 | 5 |
+| the state of everything, 99 % | 0.34 ms | 0.33 to 0.36 | 5 |
+| what is new in a chat, median | 3.80 ms | 3.76 to 4.44 | 5 |
+| what is new in a chat, 99 % | 4.89 ms | 4.62 to 5.49 | 5 |
 | without the app: CPU, of one core | 0.00 % | 0.00 to 0.00 | 5 |
-| without the app: memory in RAM | 12.4 MB | 12.0 to 12.6 | 5 |
-| without the app: memory of its own | 5.48 MB | 5.34 to 5.68 | 5 |
+| without the app: memory in RAM | 12.3 MB | 12.2 to 12.6 | 5 |
+| without the app: memory of its own | 5.46 MB | 5.29 to 5.61 | 5 |
 
 ### Claude Code
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
 | size on disk | 329 MB | 329 to 329 | 5 |
-| `--version` | 25.1 ms | 24.1 to 26.8 | 5 |
-| start, until its first screen is drawn | 214 ms | 205 to 216 | 5 |
-| that screen, idle: CPU, of one core | 0.00 % | 0.00 to 0.31 | 5 |
+| `--version` | 25.5 ms | 24.7 to 30.7 | 5 |
+| start, until its first screen is drawn | 216 ms | 212 to 220 | 5 |
+| that screen, idle: CPU, of one core | 0.00 % | 0.00 to 0.47 | 5 |
 | that screen, idle: memory in RAM | 173 MB | 173 to 174 | 5 |
-| that screen, idle: memory of its own | 164 MB | 158 to 170 | 5 |
+| that screen, idle: memory of its own | 168 MB | 163 to 171 | 5 |
 
 ### Codex
 
 | | Median | Lowest to highest | Runs |
 |---|---:|---:|---:|
 | size on disk | 406 MB | 406 to 406 | 5 |
-| `--version` | 23.7 ms | 22.9 to 63.9 | 5 |
-| start, until its first screen is drawn | 313 ms | 295 to 321 | 5 |
+| `--version` | 24.8 ms | 23.1 to 64.0 | 5 |
+| start, until its first screen is drawn | 302 ms | 297 to 330 | 5 |
 | that screen, idle: CPU, of one core | 0.00 % | 0.00 to 0.00 | 5 |
-| that screen, idle: memory in RAM | 47.9 MB | 47.7 to 47.9 | 5 |
-| that screen, idle: memory of its own | 22.7 MB | 22.3 to 22.7 | 5 |
+| that screen, idle: memory in RAM | 47.8 MB | 47.7 to 47.9 | 5 |
+| that screen, idle: memory of its own | 22.6 MB | 22.5 to 22.8 | 5 |

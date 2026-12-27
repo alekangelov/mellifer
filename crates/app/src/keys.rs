@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Focusable, Keystroke, Window};
 use mellifer_core::SessionKind;
+use mellifer_protocol::agents::Means;
 
 use crate::context::{open_at_top, places_here};
 use crate::layout::Zone;
 use crate::overlay::Overlay;
+use crate::pages::changes::{self, Do};
 use crate::pages::settings::{toggle_panel, zoom_by};
 use crate::pages::{Page, shortcuts};
 use crate::term_find;
@@ -37,6 +39,8 @@ pub enum When {
     File,
     /// The Review page.
     Review,
+    /// Reading what an agent changed.
+    Changes,
 }
 
 type Run = fn(&mut MainView, &mut Window, &mut Context<MainView>);
@@ -134,6 +138,7 @@ const TERM: &str = "In a terminal";
 const FILES: &str = "In an open file";
 const GO: &str = "Go to";
 const REVIEW: &str = "Review";
+const CHANGES: &str = "Reading changes";
 
 const MAC: bool = cfg!(target_os = "macos");
 const COPY: &str = if MAC {
@@ -148,6 +153,13 @@ const PASTE: &str = if MAC {
     "mod+v"
 } else {
     "ctrl+v, ctrl+shift+v, shift+insert"
+};
+
+/// Yes, yes from now on, no. On a Mac Option alone types letters.
+const ASK: [&str; 3] = if MAC {
+    ["mod+alt+y", "mod+alt+a", "mod+alt+n"]
+} else {
+    ["alt+y", "alt+a", "alt+n"]
 };
 
 /// The table. Default keys may not clash; a test looks.
@@ -167,6 +179,9 @@ pub const ALL: &[Cmd] = &[
     cmd("chat.new", CHATS, "New chat", "c, mod+n", new_chat).icon("sessions").unlisted(),
     cmd("chat.write", CHATS, "Write a message", "mod+l, mod+shift+l", write).ready(live).icon("pencil").words("focus message box composer"),
     cmd("chat.stop", CHATS, "Stop the answer", "mod+.", stop).ready(|v| working(v).is_some()).icon("stop").words("cancel interrupt agent"),
+    cmd("ask.once", CHATS, "Allow once what the agent asks", ASK[0], |v, _, cx| v.answer_by_key(Means::Once, cx)).ready(asked).icon("check").words("permission yes approve accept question"),
+    cmd("ask.always", CHATS, "Allow it for this chat", ASK[1], |v, _, cx| v.answer_by_key(Means::Always, cx)).ready(asked).icon("check").words("permission yes approve always question"),
+    cmd("ask.no", CHATS, "Don't allow what the agent asks", ASK[2], |v, _, cx| v.answer_by_key(Means::No, cx)).ready(asked).icon("close").words("permission no deny reject question"),
     cmd("chat.next", CHATS, "Next chat", "alt+down", |v, w, cx| step_chat(v, 1, w, cx)).icon("chevron-down"),
     cmd("chat.prev", CHATS, "Previous chat", "alt+up", |v, w, cx| step_chat(v, -1, w, cx)).icon("chevron-up"),
     cmd("inbox", CHATS, "Inbox: all that needs you", "i, mod+shift+i", crate::inbox::open).when(When::Over).ready(live).icon("inbox").words("unread notifications waiting"),
@@ -193,6 +208,27 @@ pub const ALL: &[Cmd] = &[
     cmd("term.down", TERM, "Scroll down a page", "shift+pagedown", |v, _, cx| term_find::term_page(v, false, cx)).when(When::Terminal).ready(term_find::terminal_in_front).unlisted(),
 
     cmd("file.save", FILES, "Save", "mod+s", |v, w, cx| editor_key(v, "s", w, cx)).when(When::File).ready(crate::editor::visible).icon("check").words("file write"),
+
+    cmd("changes.open", CHANGES, "Read the changes", "d, mod+shift+g", |v, _, cx| changes::open(v, cx)).ready(changes::here).icon("diff").words("diff review files lines what it changed"),
+    cmd("changes.beside", CHANGES, "Read the changes beside the chat", "shift+d", |v, _, cx| changes::open_beside(v, cx)).ready(changes::here).icon("diff").words("diff review pane split"),
+    cmd("changes.next", CHANGES, "Next part", "j", |v, w, cx| changes::press(v, Do::Next, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.prev", CHANGES, "Previous part", "k", |v, w, cx| changes::press(v, Do::Prev, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.next_file", CHANGES, "Next file", "shift+j", |v, w, cx| changes::press(v, Do::NextFile, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.prev_file", CHANGES, "Previous file", "shift+k", |v, w, cx| changes::press(v, Do::PrevFile, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.seen", CHANGES, "Read, on to the next part", "space", |v, w, cx| changes::press(v, Do::Seen, w, cx)).when(When::Changes).icon("check").words("seen viewed done"),
+    cmd("changes.comment", CHANGES, "Comment on this part", "m", |v, w, cx| changes::press(v, Do::Comment, w, cx)).when(When::Changes).icon("pencil").words("remark note"),
+    cmd("changes.send", CHANGES, "Send the comments", "shift+s", |v, w, cx| changes::press(v, Do::Send, w, cx)).when(When::Changes).icon("arrow-up").words("agent submit review"),
+    cmd("changes.undo", CHANGES, "Take back this part", "u", |v, w, cx| changes::press(v, Do::Undo, w, cx)).when(When::Changes).icon("back").words("undo revert discard hunk"),
+    cmd("changes.undo_file", CHANGES, "Take back this file", "shift+u", |v, w, cx| changes::press(v, Do::UndoFile, w, cx)).when(When::Changes).icon("back").words("undo revert discard"),
+    cmd("changes.why", CHANGES, "Why: the step that wrote it", "y", |v, w, cx| changes::press(v, Do::Why, w, cx)).when(When::Changes).icon("sessions").words("reason chat jump"),
+    cmd("changes.more", CHANGES, "Show more lines around it", "e", |v, w, cx| changes::press(v, Do::Unfold, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.file", CHANGES, "Open this file", "o", |v, w, cx| changes::press(v, Do::OpenFile, w, cx)).when(When::Changes).icon("file").words("editor"),
+    cmd("changes.two", CHANGES, "One column or side by side", "t", |v, w, cx| changes::press(v, Do::Two, w, cx)).when(When::Changes).icon("split").words("split unified diff columns"),
+    cmd("changes.wrap", CHANGES, "Wrap long lines", "w", |v, w, cx| changes::press(v, Do::Wrap, w, cx)).when(When::Changes).words("diff"),
+    cmd("changes.down", CHANGES, "Scroll down", "down", |v, w, cx| changes::press(v, Do::Down, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.up", CHANGES, "Scroll up", "up", |v, w, cx| changes::press(v, Do::Up, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.page_down", CHANGES, "Scroll down a page", "pagedown", |v, w, cx| changes::press(v, Do::PageDown, w, cx)).when(When::Changes).unlisted(),
+    cmd("changes.page_up", CHANGES, "Scroll up a page", "pageup", |v, w, cx| changes::press(v, Do::PageUp, w, cx)).when(When::Changes).unlisted(),
 
     cmd("go.session", GO, "Sessions", "g c", |v, _, cx| v.go(Page::Session, cx)).icon("sessions").unlisted(),
     cmd("go.boxes", GO, "Boxes", "g b", |v, _, cx| v.go(Page::Boxes, cx)).icon("boxes").unlisted(),
@@ -252,6 +288,11 @@ fn live(v: &MainView) -> bool {
 
 fn on_session(v: &MainView) -> bool {
     v.page == Page::Session
+}
+
+/// The agent on screen waits for a yes or no.
+fn asked(v: &MainView) -> bool {
+    on_session(v) && v.question().is_some()
 }
 
 /// The chat on screen while its agent answers.
@@ -845,6 +886,7 @@ pub fn press(
             When::Any | When::File => true,
             When::Terminal => t == Typing::Terminal,
             When::Review => v.page == Page::Review && t == Typing::No,
+            When::Changes => t == Typing::No && changes::front(v).is_some(),
         };
         place && c.can_run(v)
     };
@@ -906,7 +948,7 @@ mod tests {
     fn runs(s: &State, seq: &str, t: Typing) -> Option<&'static str> {
         let place = |c: &Cmd| match c.when {
             When::Terminal => t == Typing::Terminal,
-            When::File | When::Review => false,
+            When::File | When::Review | When::Changes => false,
             _ => true,
         };
         match meaning(s, &keys(seq), t, place) {

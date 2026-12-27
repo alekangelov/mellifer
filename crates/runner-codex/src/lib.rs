@@ -25,8 +25,9 @@ pub use catalog::{Catalog, Model, Skill, catalog};
 pub use mellifer_core::remote::Remote;
 use mellifer_core::session::Media;
 
+use mellifer_runner_acp::wire;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -38,6 +39,9 @@ pub use events::{Denial, Event, Item, TokenUsage, TurnEnd, TurnStatus};
 pub enum Error {
     #[error("codex is not installed; install it and sign in inside codex")]
     NotInstalled { bin: String },
+    /// It is there, but not in a way that is safe to start.
+    #[error(transparent)]
+    Unusable(#[from] mellifer_sys::program::Unusable),
     #[error("could not start {bin}: {source}")]
     Spawn { bin: String, source: std::io::Error },
     #[error("i/o error talking to codex: {0}")]
@@ -123,10 +127,15 @@ impl RunConfig {
     }
 
     fn thread_request(&self) -> (&'static str, Value) {
+        // Never full access: see the test.
+        let sandbox = match &*self.sandbox {
+            "read-only" => "read-only",
+            _ => "workspace-write",
+        };
         let mut p = json!({
             "cwd": self.cwd,
             "approvalPolicy": self.approval_policy,
-            "sandbox": self.sandbox,
+            "sandbox": sandbox,
         });
         if let Some(m) = &self.model {
             p["model"] = json!(m);
@@ -313,7 +322,7 @@ pub struct Run {
     cfg: RunConfig,
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: wire::Lines<BufReader<ChildStdout>>,
     stderr: Option<JoinHandle<String>>,
     record: Option<std::fs::File>,
     outbox: VecDeque<Value>,
@@ -338,12 +347,13 @@ impl Run {
             cwd: cfg.cwd.to_string_lossy().into_owned(),
             ..r.clone()
         });
+        let mut first = Vec::new();
         let (program, args, dir) = match &remote {
-            None => (
-                cfg.codex_bin.clone(),
-                vec!["app-server".to_string()],
-                cfg.cwd.clone(),
-            ),
+            None => {
+                let p = mellifer_sys::program::program(&cfg.codex_bin)?;
+                first = p.first;
+                (p.bin, vec!["app-server".to_string()], cfg.cwd.clone())
+            }
             Some(r) => {
                 let (bin, args) =
                     r.launch(&cfg.codex_bin.to_string_lossy(), &["app-server".into()]);
@@ -352,7 +362,8 @@ impl Run {
         };
         let bin = program.display().to_string();
         let mut cmd = Command::new(&program);
-        cmd.args(&args)
+        cmd.args(first)
+            .args(&args)
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -373,12 +384,8 @@ impl Run {
         let pid = child.id().unwrap_or_default();
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let stderr = tokio::spawn(async move {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s).await;
-            s
-        });
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = tokio::spawn(wire::tail(stderr));
         let record = match &cfg.record_to {
             Some(p) => Some(
                 std::fs::OpenOptions::new()
@@ -393,7 +400,7 @@ impl Run {
             cfg: cfg.clone(),
             child,
             stdin: Some(stdin),
-            lines: BufReader::new(stdout).lines(),
+            lines: wire::Lines::new(BufReader::new(stdout), wire::MAX_LINE),
             stderr: Some(stderr),
             record,
             outbox: VecDeque::new(),
@@ -727,7 +734,7 @@ impl Run {
             let deadline = self.signal_at;
             let accept_stop = !self.out.stop_requested;
             tokio::select! {
-                line = self.lines.next_line() => {
+                line = self.lines.next() => {
                     let Some(line) = line? else {
                         return Ok(None);
                     };
@@ -781,6 +788,29 @@ pub async fn run_task(cfg: &RunConfig, mut on_event: impl FnMut(&Event)) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `danger-full-access` codex trusts the folder by itself, for good,
+    /// and starts what the project's `.codex` names.
+    #[test]
+    fn full_access_is_never_asked_for() {
+        let mut c = RunConfig::new("/w", "x");
+        for resume in [None, Some("t".to_string())] {
+            c.resume = resume;
+            for sandbox in [
+                "danger-full-access",
+                "dangerFullAccess",
+                "",
+                "workspace-write",
+            ] {
+                c.sandbox = sandbox.into();
+                assert_eq!(c.thread_request().1["sandbox"], "workspace-write");
+            }
+            c.sandbox = "read-only".into();
+            assert_eq!(c.thread_request().1["sandbox"], "read-only");
+            let all = [c.thread_request().1, c.turn_params("t")].map(|v| v.to_string());
+            assert!(!all.concat().to_lowercase().contains("danger"));
+        }
+    }
 
     #[test]
     fn thread_requests() {

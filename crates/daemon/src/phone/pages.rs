@@ -125,10 +125,7 @@ fn ago(at: i64) -> String {
 }
 
 fn agent(k: SessionKind) -> &'static str {
-    match k {
-        SessionKind::Codex => "Codex",
-        _ => "Claude",
-    }
+    k.agent().map_or("Terminal", |a| a.label())
 }
 
 /// `shop on hz1 · Claude`

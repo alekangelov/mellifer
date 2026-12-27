@@ -349,6 +349,12 @@ fn control(v: &MainView, d: &'static Def, cx: &mut Context<MainView>) -> AnyElem
             return list(v, d, fonts("Same as code", true), " (not here)", cx);
         }
         "terminal_shell" => return list(v, d, shells::all(), " (not here)", cx),
+        "new_chat_agent" => {
+            let on = crate::agents::able("", |c| c.chat);
+            let all = on.into_iter();
+            let all = all.map(|a| (a.as_str().into(), crate::agents::label(a).into()));
+            return list(v, d, all.collect(), " (not here)", cx);
+        }
         "claude_model" | "claude_effort" | "codex_model" | "codex_effort" => {
             return list(v, d, offered(v, d), "", cx);
         }
@@ -644,6 +650,10 @@ static CHATS: &[Card] = &[
     (
         "In a chat",
         &[&prefs::SEND, &prefs::TOOLS, &prefs::WORKING, &prefs::COST],
+    ),
+    (
+        "Changes",
+        &[&prefs::DIFF, &prefs::DIFF_WRAP, &prefs::DIFF_SPACE],
     ),
 ];
 

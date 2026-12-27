@@ -588,6 +588,11 @@ fn act_row(v: &MainView, l: &Live, cx: &mut Context<MainView>) -> AnyElement {
                 .h(px(30.))
                 .px(px(11.))
                 .text_size(ts(13.)),
+            Act::Review if !v.model.demo => plain("review", "Read the changes").on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    super::changes::open_goal(this, id, cx);
+                }),
+            ),
             Act::Review => plain("review", "Review").on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     super::review::open_diff(this, id, Page::Review, cx);

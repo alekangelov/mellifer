@@ -24,6 +24,10 @@ pub fn interrupt_group(pid: u32) -> io::Result<()> {
     done(killpg(Pid::from_raw(pid as i32), Signal::SIGINT))
 }
 
+pub fn end_group(pid: u32) {
+    let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+}
+
 /// The program that runs as `pid`.
 pub fn program_of(pid: u32) -> Option<std::path::PathBuf> {
     let out = Command::new("ps")
@@ -37,6 +41,17 @@ pub fn program_of(pid: u32) -> Option<std::path::PathBuf> {
 pub fn end(pid: u32) -> io::Result<bool> {
     done(kill(Pid::from_raw(pid as i32), Signal::SIGKILL))?;
     Ok(true)
+}
+
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let s = nix::sys::statvfs::statvfs(dir).ok()?;
+    // Its types differ from system to system.
+    #[allow(clippy::useless_conversion)]
+    let (n, size) = (
+        u64::from(s.blocks_available()),
+        u64::from(s.fragment_size()),
+    );
+    n.checked_mul(size)
 }
 
 pub fn hostname() -> Option<String> {

@@ -69,7 +69,7 @@ pub fn run_config(
     cfg.resume = run.session_id.clone();
     cfg.model = match crew_agent {
         Agent::Claude => crew.model.clone(),
-        Agent::Codex => None,
+        _ => None,
     };
     match run.kind {
         RunKind::Lead => {
@@ -475,6 +475,9 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
     };
     d.db(|s| s.start_run(run.id, Some(&cwd), branch.as_deref()))?;
     // The lead always plans on claude (it needs `--json-schema`).
+    if run.kind == RunKind::Worker {
+        crate::agents::for_crew(run.agent)?;
+    }
     let out = match (run.kind, run.agent) {
         (RunKind::Worker, Agent::Codex) => drive_codex(d, run, crew, &cwd, remote.as_ref()).await,
         _ => drive_claude(d, run, crew, crew_agent, &cwd, remote.as_ref()).await,

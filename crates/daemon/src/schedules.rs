@@ -110,9 +110,16 @@ pub fn save(d: &Daemon, new: Schedule, now: i64) -> Result<Schedule> {
     }
     s.options.check().map_err(Error::Invalid)?;
     s.when.check().map_err(Error::Invalid)?;
+    let agent = crate::agents::of_chat(d, s.kind)?;
     if let Some(c) = s.cap_usd {
         if s.kind == SessionKind::Codex {
             return bad("Codex doesn't say what it costs, so a limit can't work with it.");
+        }
+        if !agent.can.cap {
+            return bad(&format!(
+                "{} doesn't stop at an amount by itself, so a limit can't work with it.",
+                agent.name
+            ));
         }
         if !(c.is_finite() && c > 0.0) {
             return bad("The limit must be more than $0.");

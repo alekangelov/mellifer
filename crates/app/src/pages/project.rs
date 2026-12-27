@@ -10,7 +10,7 @@ use gpui::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder,
 };
-use mellifer_core::{Agent, GoalStatus, RunStatus};
+use mellifer_core::{GoalStatus, RunStatus};
 use mellifer_protocol::{CrewView, StatusResult, method};
 use mellifer_ui::{
     BtnKind, Dot, button, button_sm, c, color::*, cs, dot, mono, mono_text, px, rd, text, ts,
@@ -180,17 +180,18 @@ fn live_board(st: &StatusResult, cv: &CrewView, today_start: i64) -> Board {
             cards.push(Card {
                 key: format!("run:{}", r.id),
                 name: run_name(r),
-                agent: match r.agent {
-                    Agent::Claude => "Claude".into(),
-                    Agent::Codex => "Codex".into(),
-                },
+                agent: crate::agents::label(r.agent).into(),
                 dot: dot_of(r.status),
                 col: col_of(r.status),
                 tool: None,
                 line: last_line(r),
                 result: None,
                 need: None,
-                meta: format!("{} · goal #{}", usd(r.cost_usd), gv.goal.id),
+                meta: crate::agents::with_cost(
+                    format!("goal #{}", gv.goal.id),
+                    r.agent,
+                    r.cost_usd,
+                ),
                 act,
             });
         }
@@ -751,7 +752,7 @@ mod tests {
             crew_id: 1,
             goal_id: Some(7),
             kind,
-            agent: Agent::Claude,
+            agent: mellifer_core::Agent::Claude,
             title: format!("task {id}"),
             prompt: String::new(),
             status,
@@ -843,7 +844,7 @@ mod tests {
         let w = b.cards.iter().find(|k| k.key == "run:2").unwrap();
         assert_eq!(w.name, "2-fix-thing");
         assert_eq!(w.line, "All tests pass.");
-        assert_eq!(w.meta, "$0.25 · goal #7");
+        assert_eq!(w.meta, "goal #7 · $0.25");
         assert_eq!(b.cards[0].name, "task 1");
         // A working run can be stopped; a failed one in an open goal is the
         // daemon's to retry.

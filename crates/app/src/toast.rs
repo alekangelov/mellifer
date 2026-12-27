@@ -182,6 +182,11 @@ pub fn push_undo(v: &mut MainView, text: impl Into<SharedString>, undo: Action) 
     v.toasts.show(text.into(), Some(("Undo".into(), undo)));
 }
 
+/// [`push_undo`] with another word on its button.
+pub fn push_act(v: &mut MainView, text: impl Into<SharedString>, label: &'static str, act: Action) {
+    v.toasts.show(text.into(), Some((label.into(), act)));
+}
+
 /// Show `text` with an "Open" button for `url`, a page on this computer.
 pub fn push_open(v: &mut MainView, text: impl Into<SharedString>, url: String) {
     let open: (SharedString, Action) = ("Open".into(), Rc::new(|_| {}));
@@ -306,12 +311,18 @@ pub fn render(v: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> 
             )
         });
     let vp = window.viewport_size();
+    // "Put back" must not lie on "Send" or "Commit".
+    let over = if crate::pages::changes::front(v).is_some() {
+        40.
+    } else {
+        0.
+    };
     div()
         .absolute()
         .left(px(0.))
         .w(vp.width)
         // In the corner, over the status bar: the message box stays free.
-        .bottom(px(36. - lift))
+        .bottom(px(36. + over - lift))
         .pr(px(16.))
         .flex()
         .justify_end()
