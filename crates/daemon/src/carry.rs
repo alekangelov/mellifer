@@ -157,6 +157,13 @@ pub fn move_chat(d: &Daemon, id: Id, to: Option<&str>) -> Result<()> {
     if !session.kind.is_chat() {
         return Err(Error::Invalid("a terminal stays where it is".into()));
     }
+    if session.copy.as_ref().is_some_and(|c| c.is_ready()) {
+        return Err(Error::Invalid(
+            "This chat works in its own copy. Bring its work into the folder and delete the copy, \
+             or keep it as a branch; then the chat can move."
+                .into(),
+        ));
+    }
     let agent = crate::agents::of_chat(d, session.kind)?;
     if project.box_name.as_deref() == to {
         return Err(Error::Invalid("the chat is there already".into()));
@@ -170,6 +177,7 @@ pub fn move_chat(d: &Daemon, id: Id, to: Option<&str>) -> Result<()> {
     let (from, dest) = (host(project.box_name.as_deref())?, host(to)?);
     let (from, dest) = (Place::new(d, from.as_ref()), Place::new(d, dest.as_ref()));
     let place = to.unwrap_or("this computer").to_string();
+    tell(d, id);
     let was_answering = chats::hold_for_move(d, id, &place)?;
     // Good for one move, whatever becomes of it.
     let asked = asked().remove(&(d.inner.cfg.home.clone(), id));
@@ -180,12 +188,88 @@ pub fn move_chat(d: &Daemon, id: Id, to: Option<&str>) -> Result<()> {
             .map(|all| allowed(a, &project, all.iter().map(|e| e.json.as_str())))
             .unwrap_or_default(),
     };
+    let under_way = UnderWay::new(d, id, to);
     let d = d.clone();
     tokio::spawn(async move {
         let r = go(&d, &session, &project, agent, (from, dest), yes).await;
         chats::end_move(&d, id, project, r, was_answering.then_some(chats::GO_ON));
+        drop(under_way);
     });
     Ok(())
+}
+
+/// The moves of this service. One that isn't in here was cut off.
+static UNDER_WAY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn under_way() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    UNDER_WAY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A file that is there while a chat moves; it holds the name of the box it
+/// goes to.
+struct UnderWay(PathBuf);
+
+impl UnderWay {
+    fn new(d: &Daemon, id: Id, to: Option<&str>) -> UnderWay {
+        let dir = crate::snapshots::shelf(d).join("moving");
+        let file = dir.join(id.to_string());
+        under_way().push(file.clone());
+        // Without it nobody hears of a move that was cut off, and that is all.
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&file, to.unwrap_or_default());
+        UnderWay(file)
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        under_way().retain(|f| *f != self.0);
+    }
+}
+
+/// Every chat whose move was cut off says so.
+pub(crate) fn tell_all(d: &Daemon) {
+    let dir = crate::snapshots::shelf(d).join("moving");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if let Ok(id) = e.file_name().to_string_lossy().parse() {
+            tell(d, id);
+        }
+    }
+}
+
+/// Chat `id` says it if its last move was cut off.
+fn tell(d: &Daemon, id: Id) {
+    let file = crate::snapshots::shelf(d)
+        .join("moving")
+        .join(id.to_string());
+    let busy = under_way();
+    if busy.contains(&file) {
+        return;
+    }
+    let Ok(to) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let to = Some(to).filter(|t| !t.is_empty());
+    let _ = d.db(|s| {
+        let is = s.project(s.session(id)?.project_id)?.box_name;
+        // It may have been through but for the last step.
+        if is != to {
+            let text = cut_text(is.as_deref(), to.as_deref());
+            s.append_session_event(id, &event(&text), 0.0)?;
+        }
+        Ok(())
+    });
+    let _ = std::fs::remove_file(file);
+}
+
+fn cut_text(is: Option<&str>, to: Option<&str>) -> String {
+    let name = |n: Option<&str>| n.unwrap_or("this computer").to_string();
+    let (is, to) = (name(is), name(to));
+    format!(
+        "Not moved: Mellifer stopped in the middle of it. The chat and its work are still on {is}. \
+         Move it to {to} again; what has arrived there is used."
+    )
 }
 
 /// Does the work. Returns the chat's new project and a line for the chat.
@@ -512,7 +596,7 @@ pub(crate) fn just_moved(events: &[serde_json::Value]) -> bool {
     let before = last.and_then(|l| events[..l].iter().rposition(|e| users(&e)));
     events[before.unwrap_or(0)..]
         .iter()
-        .any(|e| e["type"] == MOVED)
+        .any(|e| e["type"] == MOVED && e["quiet"] != true)
 }
 
 #[cfg(test)]

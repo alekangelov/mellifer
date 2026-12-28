@@ -17,12 +17,25 @@ use serde_json::{Value, json};
 mod fake;
 
 /// Does what the message says: `put <file> <text>`, `slow`, `limit`. Asked for
-/// a review it has two remarks, one of them on a line that isn't there.
+/// a review it has two remarks, one of them on a line that isn't there. Like the real
+/// one it stays for the next message until its input ends: one that ends by
+/// itself after its answer looks ready for a moment, and loses what it gets.
 const FAKE: &str = r##"use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a.starts_with("--input-format")) {
+        for l in std::io::stdin().lines().map_while(Result::ok) {
+            let Some((_, t)) = l.split_once(r#""text":""#) else { continue };
+            let text = t.split(r#"","type""#).next().unwrap().split(r#""}"#).next().unwrap().replace("\\n", "\n").replace("\\\"", "\"");
+            answer(&args, text);
+        }
+        return;
+    }
     let mut text = args.last().cloned().unwrap_or_default();
     if !args.iter().any(|a| a == "--") { let _ = std::io::stdin().read_to_string(&mut text); }
+    answer(&args, text);
+}
+fn answer(args: &[String], text: String) {
     println!("{}", r#"{"type":"system","subtype":"init","session_id":"s1"}"#);
     let mut result = String::from("ok");
     let mut bad = false;
@@ -101,6 +114,11 @@ impl Env {
             &["config", "user.email", "ann@example.com"],
         ] {
             git(&repo, a);
+        }
+        #[cfg(windows)]
+        {
+            mellifer_sys::set_interrupt_helper(env!("CARGO_BIN_EXE_melliferd").into());
+            mellifer_sys::allow_ctrl_c();
         }
         let d = Daemon::new(Config {
             socket: home.join("d.sock"),
@@ -559,6 +577,35 @@ async fn snapshots_go_with_their_chat() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("{} {} {}", left("chats"), left("trees"), left("now"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_the_service_did_not_finish_is_told() {
+    let e = Env::new();
+    let dir = e.d.config().home.join("snapshots/moving");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(e.chat.to_string());
+    std::fs::write(&file, "fast").unwrap();
+    let serving = tokio::spawn(e.d.clone().serve(Duration::from_secs(1)));
+    for _ in 0..200 {
+        if !file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = e.d.db(|s| s.session_events(e.chat, 0, 100)).unwrap();
+    let all: Vec<_> = events
+        .iter()
+        .filter(|e| e.json.contains("Not moved"))
+        .collect();
+    assert_eq!(all.len(), 1);
+    assert!(
+        all[0].json.contains("Move it to fast again"),
+        "{}",
+        all[0].json
+    );
+    e.d.request_shutdown();
+    serving.await.unwrap().unwrap();
 }
 
 /// What a move left that was killed, when somebody saved a file since.

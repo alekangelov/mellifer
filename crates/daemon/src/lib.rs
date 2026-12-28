@@ -6,6 +6,7 @@ mod acp;
 mod acts;
 pub mod agents;
 pub mod api;
+mod asks;
 pub mod attach;
 pub mod awake;
 pub mod box_files;
@@ -14,26 +15,41 @@ pub mod carry;
 pub mod catalog;
 pub mod chats;
 pub mod connect;
+mod copies;
+mod copy_ports;
 mod ends;
 pub mod exec;
+mod gate;
+pub mod history;
+pub mod homes;
+mod kept;
+mod late;
 pub mod launchd;
+mod left;
 pub mod library;
 pub mod lifecycle;
 pub mod limits;
 pub mod merge;
 mod now;
 mod own;
+mod pause;
 pub mod phone;
 pub mod ports;
 mod prove;
 pub mod proxy;
+pub mod reach;
 pub mod rent;
 mod repair;
+mod restored;
 pub mod review;
 pub mod schedules;
 mod second_look;
 pub mod server;
+mod ship;
 mod snapshots;
+mod start;
+mod talk;
+mod warm;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -52,6 +68,14 @@ pub enum Error {
     Invalid(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// Files of the project would start programs, and the user didn't allow
+    /// these.
+    #[error("not started: this project's files can start programs, and you haven't allowed these")]
+    Starts(Box<gate::Starts>),
+    /// An agent that a crashed service left, and nobody can tell for certain
+    /// that it is gone. Says what to do.
+    #[error("{0}")]
+    StillThere(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -135,6 +159,15 @@ impl Stopper {
             }
         };
     }
+
+    /// The process here: the agent, or the connection to its box.
+    pub fn pid(&self) -> u32 {
+        match self {
+            Self::Claude(s) => s.pid(),
+            Self::Codex(s) => s.pid(),
+            Self::Acp(s) => s.pid(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -152,9 +185,19 @@ pub(crate) struct LiveRun {
 pub(crate) struct Inner {
     pub cfg: Config,
     store: Mutex<Store>,
+    /// The database is from before an update since this start.
+    pub restored: bool,
     pub live: Mutex<HashMap<Id, LiveRun>>,
     /// Chats answering right now, by session.
     pub chats: Mutex<HashMap<Id, chats::LiveChat>>,
+    /// Agents that stay ready for the next message.
+    pub(crate) warm: warm::Warm,
+    /// See [`Daemon::codex_waits`].
+    pub codex_waits: std::sync::atomic::AtomicBool,
+    /// What agents left running after their answers.
+    pub(crate) running: left::Running,
+    /// Answers on boxes that don't hear a stop.
+    pub(crate) late: late::Late,
     /// What codex offers, by project.
     pub catalog: Mutex<catalog::Cache>,
     /// Agents that were looked for on boxes.
@@ -170,11 +213,15 @@ pub(crate) struct Inner {
     pub(crate) snapshots: snapshots::Waits,
     /// Checks of tests and second looks the app follows.
     pub jobs: prove::Jobs,
+    /// Questions before agents start.
+    pub gate: gate::Gate,
     /// Held while a schedule is read, changed and written back. Taken before
     /// `chats` and the store, never while holding one of them.
     pub schedules: Mutex<()>,
     pub wake: Notify,
     pub shutdown: watch::Sender<bool>,
+    /// Who is at work goes on when a service starts again.
+    pub go_on: std::sync::atomic::AtomicBool,
     pub awake: Mutex<awake::KeepAwake>,
     /// Goals being merged right now.
     /// True once somebody asked to try again while the merge was still ending.
@@ -187,6 +234,10 @@ pub(crate) struct Inner {
     pub ports: ports::Ports,
     /// The pages for the user's phone, off unless switched on.
     pub phone: phone::Phone,
+    /// Messages to the user while they are away, off unless switched on.
+    pub reach: reach::Reach,
+    /// Pull requests that chats follow.
+    pub ships: ship::Ships,
     /// Round-robin cursor per crew over its boxes.
     pub box_cursor: Mutex<HashMap<Id, usize>>,
     /// Crews told that their workers wait for a healthy box.
@@ -195,6 +246,12 @@ pub(crate) struct Inner {
     pub rent: Mutex<rent::Settings>,
     /// Boxes Hetzner is still creating, or whose rent failed before they had an address.
     pub renting: Mutex<std::collections::BTreeMap<String, rent::Pending>>,
+    /// Boxes on which another service of the user's runs.
+    pub(crate) homes: homes::Homes,
+    /// This is such a service: on a box, for the user's own computer.
+    pub always_on: bool,
+    /// Chats from outside Mellifer.
+    pub(crate) history: history::State,
 }
 
 /// Cheap handle to the daemon's shared state.
@@ -209,8 +266,42 @@ impl Daemon {
         self.inner.snapshots.set(limit);
     }
 
+    /// Where the agents keep the user's settings, for tests.
+    pub fn agents_home(&self, home: PathBuf) {
+        self.inner.warm.set_home(home);
+    }
+
+    /// Keep at most `most` agents ready between messages, each for `idle`.
+    pub fn keep_ready(&self, most: usize, idle: std::time::Duration) {
+        self.inner.warm.set(most, idle);
+    }
+
+    /// Ready agents get their message while the snapshot is taken, however
+    /// long that takes. For tests.
+    pub fn snapshots_meanwhile(&self) {
+        self.inner.snapshots.set_meanwhile();
+    }
+
+    /// Whether codex on this computer never starts what it was allowed, as on
+    /// Windows. For tests.
+    pub fn codex_waits(&self, yes: bool) {
+        let order = std::sync::atomic::Ordering::Relaxed;
+        self.inner.codex_waits.store(yes, order);
+    }
+
+    /// How many agents wait for a message right now.
+    pub async fn ready_agents(&self) -> usize {
+        warm::count(self).await
+    }
+
+    /// End the ready ones that are not needed any more.
+    pub async fn tidy_ready(&self) {
+        warm::look(self, false).await
+    }
+
     pub fn new(cfg: Config) -> Result<Daemon> {
         let store = Store::open(&cfg.db)?;
+        let restored = restored::calm(&store, &cfg.home)?;
         let recovered = store.recover_interrupted()?;
         if recovered > 0 {
             eprintln!(
@@ -218,12 +309,19 @@ impl Daemon {
             );
         }
         let (tx, _) = watch::channel(false);
+        let always_on = cfg.home.join(mellifer_protocol::homes::MARK).exists();
+        let history = history::State::new(history::files::Places::from_env(&cfg.home));
         Ok(Daemon {
             inner: Arc::new(Inner {
                 cfg,
                 store: Mutex::new(store),
+                restored,
                 live: Mutex::new(HashMap::new()),
                 chats: Mutex::new(HashMap::new()),
+                warm: Default::default(),
+                codex_waits: mellifer_sys::WINDOWS.into(),
+                running: Default::default(),
+                late: Default::default(),
                 catalog: Mutex::new(Default::default()),
                 agents: Default::default(),
                 transfers: Default::default(),
@@ -231,19 +329,26 @@ impl Daemon {
                 reviews: Default::default(),
                 writing: Default::default(),
                 jobs: Default::default(),
+                gate: Default::default(),
                 schedules: Mutex::new(()),
                 wake: Notify::new(),
                 shutdown: tx,
+                go_on: Default::default(),
                 awake: Mutex::new(awake::KeepAwake::default()),
                 merging: Mutex::new(Default::default()),
                 checking: Mutex::new(Default::default()),
                 connects: Default::default(),
                 ports: ports::Ports::default(),
                 phone: Default::default(),
+                reach: Default::default(),
+                ships: Default::default(),
                 box_cursor: Mutex::new(HashMap::new()),
                 box_waiting: Mutex::new(Default::default()),
                 rent: Mutex::new(rent::Settings::default()),
                 renting: Mutex::new(Default::default()),
+                homes: Default::default(),
+                always_on,
+                history,
             }),
         })
     }
@@ -258,6 +363,15 @@ impl Daemon {
         Ok(f(&store)?)
     }
 
+    /// [`Self::db`] for the one thing that puts another store in its place.
+    pub(crate) fn db_mut<T>(
+        &self,
+        f: impl FnOnce(&mut Store) -> mellifer_store::Result<T>,
+    ) -> Result<T> {
+        let mut store = self.inner.store.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(f(&mut store)?)
+    }
+
     /// Poke the scheduler.
     pub fn wake(&self) {
         self.inner.wake.notify_one();
@@ -269,7 +383,18 @@ impl Daemon {
     }
 
     pub fn request_shutdown(&self) {
-        let _ = self.inner.shutdown.send(true);
+        // `send` would forget it when nobody listens yet: the service may
+        // still be starting.
+        self.inner.shutdown.send_replace(true);
+    }
+
+    /// Told by the system: the computer turns off, or somebody stops the
+    /// service. A box goes on where it was once it is up again.
+    pub fn end_by_signal(&self) {
+        if self.inner.always_on {
+            pause::go_on_later(self);
+        }
+        self.request_shutdown();
     }
 
     pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
@@ -280,8 +405,16 @@ impl Daemon {
     /// out, live runs get SIGINT and up to `grace` to record their result.
     pub async fn serve(self, grace: Duration) -> Result<()> {
         let listener = server::bind(&self.inner.cfg.socket)?;
+        // Before anything that can't be taken back.
+        std::fs::write(
+            self.inner.cfg.home.join(mellifer_protocol::BEGAN),
+            mellifer_protocol::VERSION,
+        )?;
         acts::recover(&self);
-        let srv = tokio::spawn(server::accept_loop(self.clone(), listener));
+        let srv = tokio::spawn(server::accept_loop(
+            server::To::Here(self.clone()),
+            listener,
+        ));
         let sched = tokio::spawn(lifecycle::scheduler(self.clone()));
         // Runs a previous daemon left on boxes get SIGINT.
         tokio::spawn({
@@ -290,9 +423,21 @@ impl Daemon {
         });
         // Rented boxes that were installing when the daemon stopped.
         rent::resume(&self);
+        asks::recover(&self);
+        late::resume(&self);
+        left::clear_chats(&self);
         chats::resume_held(&self);
+        let ready = tokio::spawn(warm::watch(self.clone()));
+        pause::resume(&self);
+        gate::ask_again(&self);
+        homes::start(&self);
         let phones = tokio::spawn(phone::watch(self.clone()));
+        let reach = tokio::spawn(reach::watch(self.clone()));
+        let ships = tokio::spawn(ship::watch(self.clone()));
         let old = tokio::spawn(library::read_old(self.clone()));
+        let earlier = tokio::spawn(history::watch(self.clone()));
+        let tidy = tokio::spawn(history::tidy_up(self.clone()));
+        let kept = tokio::spawn(kept::tidy(self.clone()));
         let clock = tokio::spawn(schedules::watch(self.clone()));
         let mut rx = self.shutdown_requested();
         while !*rx.borrow() {
@@ -302,9 +447,17 @@ impl Daemon {
         }
         srv.abort();
         phones.abort();
+        reach.abort();
+        ships.abort();
         phone::hang_up(&self).await;
         old.abort();
+        earlier.abort();
+        tidy.abort();
+        kept.abort();
         clock.abort();
+        ready.abort();
+        homes::stop_all(&self);
+        pause::note(&self);
         lifecycle::stop_all(&self);
         chats::stop_all(&self);
         prove::stop_all(&self);
@@ -315,6 +468,9 @@ impl Daemon {
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // They share the time, but each gets a moment to write what it cost.
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        warm::end_all(&self, left.max(Duration::from_millis(500))).await;
         sched.abort();
         self.inner.awake.lock().map(|mut a| a.release()).ok();
         let _ = std::fs::remove_file(&self.inner.cfg.socket);

@@ -189,6 +189,14 @@ impl Backend {
         }
     }
 
+    /// It shows this and nothing else.
+    #[cfg(test)]
+    pub fn showing(model: Model) -> Backend {
+        let b = Self::demo();
+        b.shared.lock().unwrap().model = model;
+        b
+    }
+
     /// Connect to melliferd (starting it if needed) from a background thread.
     pub fn live() -> Backend {
         Backend::start(Shared {
@@ -451,6 +459,8 @@ struct Worker {
     /// What the selected chat's agent does.
     now: Option<Now>,
     resumes_at: Option<i64>,
+    /// What it left running.
+    left: Vec<String>,
     /// It is still answering: read it often.
     streaming: bool,
     /// The selection key `events` belong to.
@@ -500,6 +510,7 @@ impl Worker {
             waiting: Vec::new(),
             now: None,
             resumes_at: None,
+            left: Vec::new(),
             streaming: false,
             events_for: None,
             checkins: Vec::new(),
@@ -584,15 +595,18 @@ impl Worker {
             let now = (feed.working || feed.resumes_at.is_some()).then_some(Now {
                 activity: feed.activity,
                 away: feed.away,
+                unsent: feed.unsent,
                 moving: feed.moving,
                 resumes_at: feed.resumes_at,
             });
-            let more = n > 0 || feed.waiting != self.waiting || now != self.now;
+            let more =
+                n > 0 || feed.waiting != self.waiting || now != self.now || feed.left != self.left;
             self.changed |= more;
             self.wrote |= feed.partial != self.partial;
             new |= more || self.wrote;
             self.now = now;
             self.resumes_at = feed.resumes_at;
+            self.left = feed.left;
             self.waiting = feed.waiting;
             self.events.extend(&feed.events);
             self.partial = feed.partial;
@@ -793,6 +807,7 @@ impl Worker {
             self.waiting.clear();
             self.now = None;
             self.resumes_at = None;
+            self.left.clear();
             self.events_for = self.selected.clone();
         }
         self.streaming = false;
@@ -873,11 +888,12 @@ impl Worker {
 
     fn files_src(&self) -> Option<FilesSrc> {
         let status = self.status.as_ref()?;
+        let far = self.fleet.as_ref().is_some_and(|f| f.home.is_some());
         let folder = |repo: &PathBuf| FilesSrc::Dir {
             repo: repo.clone(),
             dir: repo.clone(),
         };
-        if let Some(run) = self.selected_run() {
+        if let Some(run) = self.selected_run().filter(|_| !far) {
             for cv in &status.crews {
                 let repo = &cv.crew.repo;
                 for r in cv.goals.iter().flat_map(|g| &g.runs) {
@@ -909,17 +925,17 @@ impl Worker {
                     || session_id(sel).is_some_and(|id| p.sessions.iter().any(|s| s.id == id))
             })
         }) {
-            return Some(match &p.project.box_name {
-                Some(name) => FilesSrc::Box {
-                    project: p.project.id,
-                    name: name.clone(),
-                    dir: p.project.path.clone(),
-                },
-                None => folder(&PathBuf::from(&p.project.path)),
-            });
+            let id = self.selected.as_deref().and_then(session_id);
+            let s = p.sessions.iter().find(|s| Some(s.id) == id);
+            return Some(crate::copies::files_of(&p.project, s));
         }
         let name = self.selected.as_deref()?.strip_prefix("crew:")?;
         let cv = status.crews.iter().find(|c| c.crew.name == name)?;
+        if let Some(repo) = crate::home::there(&cv.crew.repo) {
+            let all = &self.fleet.as_ref()?.projects;
+            let p = all.iter().find(|p| p.project.path == repo)?;
+            return Some(crate::copies::files_of(&p.project, None));
+        }
         Some(folder(&cv.crew.repo))
     }
 
@@ -945,6 +961,7 @@ impl Worker {
         if let Some(s) = &mut model.session {
             s.waiting = self.waiting.clone();
             s.resumes_at = self.resumes_at;
+            s.left = self.left.clone();
             s.now = self.now.clone();
         }
         let mut s = self.shared.lock().unwrap();
@@ -1004,7 +1021,11 @@ fn connect() -> Result<Client, mellifer_protocol::ClientError> {
 }
 
 fn start_daemon() -> Result<(), String> {
-    mellifer_sys::quiet(Proc::new(daemon_bin()).args(["run", "--detach"]))
+    let mut c = Proc::new(daemon_bin());
+    // In the window of a home, this computer's own is what is missing.
+    c.args(["run", "--detach"])
+        .env("MELLIFER_HOME", crate::home::own_folder());
+    mellifer_sys::quiet(&mut c)
         .status()
         .map_err(|e| format!("Couldn’t start Mellifer’s background service: {e}"))
         .and_then(|s| {
@@ -1019,8 +1040,15 @@ fn start_daemon() -> Result<(), String> {
 fn answered(e: &Value) -> Option<FeedItem> {
     let said = match e["means"].as_str()? {
         "once" => "You allowed it".to_string(),
-        "always" => "You allowed it for this chat".into(),
-        "no" | "never" => "You didn't allow it".into(),
+        "always" => match e["choice"].as_str() {
+            Some("project") => "You allowed it for good in this project".into(),
+            Some("prefix") => format!("You answered: {}", e["name"].as_str()?),
+            _ => "You allowed it for this chat".into(),
+        },
+        "no" | "never" => match e["reason"].as_str() {
+            Some(why) => format!("You didn't allow it: {why}"),
+            None => "You didn't allow it".into(),
+        },
         _ => format!("You answered “{}”", e["name"].as_str()?),
     };
     (e["by"] == "you").then(|| FeedItem::System(said.into()))
@@ -1069,8 +1097,12 @@ pub fn parse_status(raw: Value) -> Result<(StatusResult, Fleet), String> {
                 .collect()
         })
         .unwrap_or_default();
-    let info: StatusInfo = serde_json::from_value(raw)
+    let mut info: StatusInfo = serde_json::from_value(raw)
         .map_err(|e| format!("The background service answered something unexpected: {e}"))?;
+    let home = crate::home::here();
+    if let Some(b) = home {
+        far_folders(&mut info.status, b);
+    }
     let boxes = info
         .boxes
         .into_iter()
@@ -1096,12 +1128,29 @@ pub fn parse_status(raw: Value) -> Result<(StatusResult, Fleet), String> {
             chats_now: info.chats_now,
             runs_now: info.runs_now,
             questions: info.questions,
+            history: info.history,
+            homes: info.homes,
+            home: home.map(Into::into),
         },
     ))
 }
 
+/// The crews' folders are on box `home`: nothing here may take them for one
+/// of this computer's.
+fn far_folders(s: &mut StatusResult, home: &str) {
+    for c in &mut s.crews {
+        c.crew.repo = crate::home::away(home, &c.crew.repo);
+        for r in c.goals.iter_mut().flat_map(|g| &mut g.runs) {
+            r.worktree = r.worktree.take().map(|w| crate::home::away(home, &w));
+        }
+    }
+}
+
 /// `N boxes online`: this Mac plus every healthy box.
 pub fn online_text(fleet: &Fleet) -> String {
+    if let Some(b) = &fleet.home {
+        return format!("on {b}");
+    }
     let n = 1 + fleet.boxes.iter().filter(|b| b.usable()).count();
     if n == 1 {
         "1 box online".into()
@@ -1140,13 +1189,17 @@ pub fn build_model(
     // This Mac first: its projects, then every crew (the lead always runs
     // here), with the runs that are not on a box. A crew that works in a
     // project's folder is listed in that project.
-    let mut projects = folder_rows(fleet_ref, None);
+    // In the window of a home, everything is on that box.
+    let far = fleet_ref.home.as_ref();
+    let mut projects = folder_rows(fleet_ref, far);
     for cv in &st.crews {
-        let row = project_row(cv, true, |id| !rb.contains_key(&id));
+        let row = project_row(cv, true, |id| far.is_some() || !rb.contains_key(&id));
+        let repo = far.and_then(|_| crate::home::there(&cv.crew.repo));
+        let repo = repo.map_or_else(|| cv.crew.repo.clone(), PathBuf::from);
         let home = fleet_ref
             .projects
             .iter()
-            .find(|p| p.project.box_name.is_none() && same_folder(&p.project.path, &cv.crew.repo));
+            .find(|p| p.project.box_name.as_ref() == far && same_folder(&p.project.path, &repo));
         let home = home.map(|p| p.project.id);
         match projects.iter_mut().find(|r| home.is_some() && r.id == home) {
             Some(p) => {
@@ -1163,14 +1216,17 @@ pub fn build_model(
         }
     }
     let mut boxes = vec![BoxRow {
-        key: Some(HOST_KEY.into()),
+        key: Some(far.map_or(HOST_KEY.into(), |b| format!("box:{b}"))),
         name: st.hostname.clone(),
-        meta: mellifer_sys::THIS_MACHINE.into(),
+        meta: match far {
+            Some(_) => "always on".into(),
+            None => mellifer_sys::THIS_MACHINE.into(),
+        },
         down: false,
         projects,
     }];
     // Then each box, with the crews that have runs on it.
-    for b in &fleet_ref.boxes {
+    for b in fleet_ref.boxes.iter().filter(|_| far.is_none()) {
         let name = &b.view.name;
         let mut projects = folder_rows(fleet_ref, Some(name));
         projects.extend(
@@ -1314,7 +1370,8 @@ fn folder_view(
         let s = p.sessions.iter().find(|s| Some(s.id) == id)?;
         Some((p, Some(s)))
     })?;
-    let path = &p.project.path;
+    let copy = s.and_then(|s| s.copy.as_ref()).filter(|c| c.is_ready());
+    let path = copy.map_or(&p.project.path, |c| &c.path);
     let host = p
         .project
         .box_name
@@ -1342,6 +1399,7 @@ fn folder_view(
     };
     let Some(s) = s else { return Some(view) };
     view.title = s.title.clone();
+    view.port = s.port;
     if !s.kind.is_chat() {
         view.run = s.run.clone();
         return Some(view);
@@ -1423,6 +1481,7 @@ fn session_view(
     if sel == HOST_KEY {
         return Some(SessionView {
             run: Vec::new(),
+            port: None,
             place: String::new(),
             title: st.hostname.clone(),
             subtitle: format!("{} · {}", st.hostname, mellifer_sys::THIS_MACHINE),
@@ -1435,6 +1494,7 @@ fn session_view(
         let b = fleet.find(name)?;
         return Some(SessionView {
             run: Vec::new(),
+            port: None,
             place: String::new(),
             title: name.to_string(),
             subtitle: format!("{} · {}", b.view.destination, b.meta()),
@@ -1489,10 +1549,14 @@ fn session_view(
             .into();
         return Some(SessionView {
             run: Vec::new(),
+            port: None,
             place: String::new(),
             title: cv.crew.name.clone(),
             dot: None,
-            subtitle: format!("{} / {} · crew chat", st.hostname, cv.crew.repo.display()),
+            subtitle: match fleet.home {
+                Some(_) => format!("{} · crew chat", cv.crew.repo.display()),
+                None => format!("{} / {} · crew chat", st.hostname, cv.crew.repo.display()),
+            },
             feed,
             seqs: Default::default(),
             decision: None,
@@ -1506,9 +1570,11 @@ fn session_view(
             asked: String::new(),
             turns: turns.into(),
             ports: Vec::new(),
-            remote: None,
+            remote: crate::home::there(&cv.crew.repo)
+                .and_then(|dir| Some(box_shell(fleet, fleet.home.as_ref()?, Some(dir)))),
             waiting: Vec::new(),
             resumes_at: None,
+            left: Vec::new(),
             since: None,
             now: None,
         });
@@ -1521,7 +1587,9 @@ fn session_view(
             };
             let remote = remote_shell(fleet, r, &cv.crew);
             let local = r.worktree.as_ref().map(|w| w.display().to_string());
+            // That of a home begins at its root.
             let there = remote.as_ref().and_then(|x| x.dir.clone());
+            let there = there.map(|d| d.trim_start_matches('/').to_string());
             let asked = match r.kind {
                 RunKind::Lead => g.goal.text.clone(),
                 RunKind::Worker => r.title.clone(),
@@ -1540,6 +1608,7 @@ fn session_view(
                 .unwrap_or_else(|| st.hostname.clone());
             return Some(SessionView {
                 run: Vec::new(),
+                port: None,
                 place: String::new(),
                 title: run_name(r),
                 dot: Some(run_dot(r.status)),
@@ -1572,6 +1641,7 @@ fn session_view(
                 remote,
                 waiting: Vec::new(),
                 resumes_at: None,
+                left: Vec::new(),
                 since: r.started_at,
                 now: None,
             });
@@ -1588,18 +1658,26 @@ pub fn remote_shell(
     crew: &mellifer_core::Crew,
 ) -> Option<RemoteShell> {
     let name = fleet.run_boxes.get(&r.id)?;
-    let destination = fleet
-        .find(name)
-        .map(|b| b.view.destination.clone())
-        .unwrap_or_default();
-    Some(RemoteShell {
-        box_name: name.clone(),
-        destination,
-        dir: r
+    let dir = match fleet.home {
+        // The service there keeps its worktrees as one here does.
+        Some(_) => crate::home::there(r.worktree.as_ref().unwrap_or(&crew.repo)),
+        None => r
             .branch
             .as_deref()
             .map(|b| mellifer_core::remote::remote_worktree(crew.id, &crew.name, b)),
-    })
+    };
+    Some(box_shell(fleet, name, dir))
+}
+
+fn box_shell(fleet: &Fleet, name: &str, dir: Option<String>) -> RemoteShell {
+    RemoteShell {
+        box_name: name.into(),
+        destination: fleet
+            .find(name)
+            .map(|b| b.view.destination.clone())
+            .unwrap_or_default(),
+        dir,
+    }
 }
 
 /// `text` with the paths under folder `root` made relative to it. Agents on
@@ -1915,6 +1993,7 @@ impl Reading {
                 mellifer_protocol::MOVED
                 | mellifer_protocol::review::LOOKED_OVER
                 | mellifer_core::said::BRANCHED
+                | mellifer_core::history::IMPORTED
                 | asks::NOTE,
             ) => {
                 let text = e["text"].as_str().unwrap_or_default();
@@ -2436,6 +2515,48 @@ mod tests {
             r.dir.as_deref(),
             Some(".mellifer/worktrees/1-stats/mellifer-2-job")
         );
+    }
+
+    #[test]
+    fn a_home_has_its_crews_in_its_own_projects_and_no_folder_here() {
+        // As the service hands on what a box says (daemon/src/homes/relay.rs).
+        let mut v = status_json();
+        v["hostname"] = "gpu-box".into();
+        for r in ["1", "2"] {
+            v["run_boxes"][r] = "gpu-box".into();
+        }
+        let repo = "/home/me/stats";
+        for c in v["crews"].as_array_mut().unwrap() {
+            c["crew"]["repo"] = repo.into();
+        }
+        v["projects"] = json!([{"id": 3, "name": "stats", "path": repo, "box_name": "gpu-box",
+                                "created_at": 1, "sessions": []}]);
+        let (mut st, mut fleet) = parse_status(v).unwrap();
+        far_folders(&mut st, "gpu-box");
+        fleet.home = Some("gpu-box".into());
+        let crew = &st.crews[0].crew;
+        assert!(crew.repo.is_relative(), "{}", crew.repo.display());
+        let of = |sel: String| {
+            build_model(
+                Some((&st, &fleet)),
+                Some(&sel),
+                &mut Reading::default(),
+                "",
+                &[],
+                &BTreeMap::new(),
+                None,
+            )
+        };
+        let m = of(format!("crew:{}", crew.name));
+        assert_eq!(m.boxes.len(), 1);
+        assert_eq!(m.boxes[0].key.as_deref(), Some("box:gpu-box"));
+        assert_eq!(m.boxes[0].projects.len(), 1);
+        assert_eq!(m.boxes[0].projects[0].sessions[0].name, crew.name);
+        let shell = m.session.unwrap().remote.unwrap();
+        assert_eq!(shell.destination, "me@gpu");
+        assert_eq!(shell.dir.as_deref(), Some(repo));
+        let shell = of("run:2".into()).session.unwrap().remote.unwrap();
+        assert!(shell.dir.unwrap().starts_with('/'));
     }
 
     fn model(v: Value, sel: &str) -> Model {

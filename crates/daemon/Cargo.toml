@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 mellifer-sys = { version = "0.1.0", path = "../sys" }
 chrono = "0.4.46"
+iana-time-zone = "0.1.65"
 clap = { version = "4.6.10", features = ["derive"] }
 mellifer-box-hetzner = { version = "0.1.0", path = "../box-hetzner" }
 mellifer-keep = { path = "../keep" }
@@ -28,12 +29,14 @@ mellifer-runner-codex = { version = "0.1.0", path = "../runner-codex" }
 mellifer-store = { version = "0.1.0", path = "../store" }
 mellifer-worktree = { version = "0.1.0", path = "../worktree" }
 getrandom = "0.4.4"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde = "1.0.230"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 tokio = { version = "1.54.2", features = ["full"] }
 
 [dev-dependencies]

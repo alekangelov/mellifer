@@ -24,6 +24,10 @@ pub enum Event {
     TokenUsage(TokenUsage),
     /// The server asked for an approval and we declined it.
     Denied(Denial),
+    /// It wants to do something its mode doesn't allow, and waits.
+    Ask(Box<crate::talk::Ask>),
+    /// It doesn't wait for this answer any more: [`crate::talk::Ask::id`].
+    Settled(Value),
     /// About a thread that this one started: a helper's.
     Helper(Value),
     /// `turn/completed`: the run is over.

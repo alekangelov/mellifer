@@ -454,7 +454,7 @@ fn pages(demo: bool, crew: bool, keys: &State) -> Vec<Item> {
     v.push(settings.keys(keys.show("settings")));
     if crew {
         for (icon, label, id, page) in [
-            ("layers", "Project board", "go.project", Page::Project),
+            ("layers", "Project view", "go.project", Page::Project),
             ("checklist", "Goals", "go.goals", Page::Goal),
             ("swarm", "Swarm", "go.swarm", Page::Swarm),
         ] {
@@ -1022,6 +1022,8 @@ mod tests {
                         run: Vec::new(),
                         created_at: 0,
                         updated_at: *at,
+                        copy: None,
+                        port: None,
                     })
                     .collect(),
             });

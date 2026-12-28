@@ -33,6 +33,45 @@ verified and the mistakes to avoid. Re-check versions; they move.
 - Spawn in its own process group so a Ctrl-C in the user's terminal doesn't hit runs; stop with
   SIGINT to that pid; a SIGINT'd run still emits a final `result` (keep its cost).
 
+### A chat with the real one on a box (2026-12-27, 2.1.354, haiku, from Windows to WSL)
+
+- Order of an answer: `system/hook_started` and `hook_response` for the user's hooks, `command_lifecycle`
+  queued and started, `system/init`, `system/status`, thinking (`thinking_tokens`), text, `rate_limit_event`,
+  `result`, `command_lifecycle` completed. Thinking and text come as two `assistant` lines.
+- SIGINT in the middle: an `assistant` line with `aborted: true` and the text so far, a `user` line
+  "[Request interrupted by user]", then `result` with `error_during_execution`, `terminal_reason:
+  aborted_streaming`. The next message knows what was written until then.
+- **With a command left in the background, `claude -p` doesn't end when its stdin is closed.** One with a
+  server ran on for more than 11 minutes after its `result`, writing `keep_alive`, until it got SIGINT; that ended
+  the server too. The same on Windows (2.1.358). So an answer is over at its `result`, and what becomes of the
+  process is another matter: `Run::is_over`, then `warm.rs` keeps it or ends it, and only the chat's next message
+  waits until it is gone. A run that nobody talks to again (a crew's, a schedule's) gets SIGINT 3 s after its result.
+- **claude goes on by itself when what it left running ends**: `task_notification`, `init`, tools, text and a
+  `result` with `origin.kind: "task-notification"` and no `user_message_uuid(s)`, which it costs too. Seen with a
+  server that was killed. The chat hears it as an answer (`talk::by_itself`). One that comes between a message and
+  its answer must not be taken for that answer: its result names no message.
+- `task_started` says `is_backgrounded` and the `tool_use_id`, whose tool call has the command.
+- codex: a command of which `item/started` came and `item/completed` didn't is taken as still running. From its
+  protocol, with fakes only.
+- codex 0.179 on Windows with `approvalPolicy: "untrusted"`: a command that was allowed never began (no
+  `processId`, twice, 2.5 minutes). So "Asks first" isn't offered for Codex on Windows itself; on a box it is
+  (`Can::on_this_computer`). Why is not known. What codex's source at `rust-v0.179.0` shows, read in parts: with
+  "untrusted" an allowed command starts inside the sandbox, with `on-request` one that asked starts outside it. So
+  the case that hangs, asked first and then in the sandbox, never comes up with `on-request`. Nothing in the parts
+  read explains the wait, and no setting was found that asks before every command and avoids it. A rule that allows
+  the command would run it without the sandbox. Try again with a newer codex.
+- `tokio::sync::watch::Sender::send` does nothing while nobody listens. A stop that came while the service was
+  starting was lost, which looked like a slow test under load. `send_replace` keeps it.
+- claude writes `command_lifecycle … completed` after its `result`. Such a line can arrive after the next message was
+  sent and is no word about that one.
+- The end of a program's output can come later than its own end (Windows, or something it started holds it open). Ask
+  the process too before it gets another message: `Run::quiet` uses `try_wait`.
+- A fake claude for chats has to stay until its input ends, like the real one. One that exits after its answer looks
+  ready for a moment, gets the next message and loses it ("Claude ended without a word"). And a daemon test that stops
+  anything on Windows needs `set_interrupt_helper` and `allow_ctrl_c`, as `main` does: started from a shell that
+  ignores Ctrl-C, 200 of 200 went nowhere, although the helper said they were sent.
+- Windows' `ssh.exe` can hang after the remote command ended when its stdin is an open pipe. Give it null.
+
 ## `codex app-server` (from openai/codex `codex-rs/app-server-protocol`)
 
 - Newline-delimited JSON-RPC over stdio, no `"jsonrpc"` field. Requests `{id, method, params}`,
@@ -375,6 +414,10 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - Stop = `ssh … -- kill -INT <pid>` (a stop asked for before the pid arrives is sent
   when it does); after the run, `kill -INT -- -<pgid>` for leftovers. Never SIGTERM.
   Runs a crashed daemon left on a box get `kill -INT <pid>` at the next start.
+  All of these first look whether it is still that program: the wrapper says when it began (boot and start ticks
+  on Linux, `ps -o lstart` on a Mac), because a number is another program's soon and a stop is tried for a day.
+  For leftovers of an agent that is over, one in the group must have the agent's `MELLIFER_AT` in
+  `/proc/<pid>/environ`. A Mac has no such file, so there leftovers of an ended agent stay.
 - **Commit trust tradeoff:** the fallback commit on a box runs porcelain git inside the
   agent's worktree (`core.hooksPath=/dev/null`, fsmonitor off, `--no-verify`). An agent
   that rewrote its worktree's git pointers could make that git run its config, but only
@@ -593,6 +636,15 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   `GIT_INDEX_FILE` at the copy, `add -A`, `write-tree`, `commit-tree`.
 - Filters (`filter.*.clean`) are commands from a config. `carry.rs` turns off those that the
   repository's own config sets and keeps the user's global ones (git-lfs).
+- An ssh can stay for ever without a word: its connection was gone (the socket only bound), and neither
+  `ConnectTimeout` nor `ServerAliveInterval` ended it. Seen once in about 100, not brought back on purpose; the
+  others ended by themselves within 45 s. So every wait for a box needs an end of its own.
+- "It isn't on the box" doesn't mean "it never was": a finished command is deleted there. Before anything is sent
+  again, the box must have a mark for what is over (`keep/src/held.rs`).
+- Stopping by a process number hours later can hit another program. `link::end_script` looks whether the parent
+  still is the holder of that answer.
+- A program in the place of `ssh` must end the real one with it (on Windows a job object), or it stays behind and
+  goes on carrying the answer. It looked like our fault twice.
 - A health check that asks `codex login status` calls codex once more: fakes that count calls must
   answer `login` first.
 
@@ -608,6 +660,10 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - `/etc/hosts` on many boxes has `localhost` as 127.0.0.1 only: `-L …:localhost:…` misses a server on ::1.
 - WSL with `networkingMode=mirrored`: a port taken on Windows can't be bound on `::1` in WSL. A
   forward on the same number can so keep a `::1` server from restarting until the forward closes.
+- Whether a port is taken can be asked by binding it: Windows refuses (10048) also what listens in a mirrored WSL,
+  on both loopback addresses, though `netstat` doesn't list it. A connection every 3 s is worse than it looks:
+  sshd (9.8 and later, `PerSourcePenalties`) shuts out an address that comes without a login, and at `localhost`
+  that is everybody, our own chats too.
 - For a sleep without sleeping: freeze your own daemon (`NtSuspendProcess`) for 15 seconds.
 
 ## Carrying folders and holding commands (from the review, all reproduced)
@@ -638,6 +694,12 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   the new one its name with a hard link, which fails if something is there (`put.rs`, `undo.rs`).
 - `checkout-index --prefix` reads `.gitattributes` from the folder, `read-tree -u` from the index. To see what
   git will write, run `read-tree -u` with `GIT_WORK_TREE` on an empty folder.
+- `git status` writes the index anew when only times changed. To see if somebody staged something, compare
+  `ls-files -s`, never the bytes.
+- A branch on the new commit over the old files shows that commit as taken back. Whoever puts files back puts
+  the branch back too, or says that it couldn't.
+- `ls-files -m -d -o` names new files first. For a file that is a folder by now, `update-index --replace` then
+  drops `x` for `x/in` and fails at `x` ("is a directory"). Sort the names.
 - `File::try_lock` with `File::create` empties the file of whoever has the lock. Open it without truncating.
 - `git read-tree <tree>` makes a new index: `assume-unchanged` and `skip-worktree` are gone, and with them
   what hid the user's own edits. `update-index --index-info` does the same to single files.
@@ -735,6 +797,55 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - Phone size in headless Edge: `Emulation.setDeviceMetricsOverride` on its debugging port, which
   also clicks and types in a page that has no scripts.
 
+## Messages to the phone (2026-12-27, `crates/daemon/src/reach.rs`, fakes only)
+
+Telegram, from its documentation, not tried:
+- The bot's key is part of every address. An error of `reqwest` shows the address, so none is ever shown.
+- `getUpdates` answers 409 while another program reads the same bot, or one that was just broken off. Only the
+  third in a row says anything. A bot with a webhook can't be read at all.
+- Numbers of updates start anywhere after a week without one. Remembering "read up to" for longer loses messages.
+- Text goes with `entities`, not `parse_mode`: agents' text is not markup. Their offsets are UTF-16 units.
+- `callback_data` takes 64 bytes and whoever has the bot's key can make buttons. So it is a random word that is
+  looked up here with the number of the message it was sent with.
+- With the key alone nobody can write as the user: updates carry the sender, and the bot can't forge them.
+
+ntfy: a message over 4096 bytes becomes a file. A repeat with the same `sequence_id` replaces the first.
+`ntfy://host/topic` opens the app on Android only; on an iPhone the topic has to be typed. A server of one's own
+needs `upstream-base-url: https://ntfy.sh` to reach iPhones quickly.
+
+What the tests found:
+- After a broken connection nobody knows whether a message arrived. It is sent again and says so. Before it is
+  sent it is marked in the database, so a service that is ended in the middle knows it, too.
+- A `watch` receiver that was never marked as seen wakes at once: the first 429 was not waited for.
+- An acting service must not hear an update twice: it is marked before it is carried out. If it ended in between,
+  the user is asked to look.
+- A settings page that waits for something on the phone has to draw itself again with a timer. Asking the service
+  only while drawing asks once.
+- `runner-acp` writes hidden signs as `\u{202e}`, which looks like text. A command with that gets no yes from away.
+- What a yes gives is one text: command, folder, rights, files and where they go, reasons (`reach::offer`, `whole`).
+  Rights were shown beside it, cut at 300 signs, and "Allow once" was still there. Never show a part apart from it:
+  only what is in `whole` is compared when the answer arrives.
+
+Home screen: a page over plain http can't be installed as an app on Android, only kept as a bookmark; that needs a
+certificate. On an iPhone "Add to Home Screen" is said to open it like an app all the same. Not tried on either.
+
+### A real try, about ten minutes, with the user's own accounts
+
+Telegram:
+1. Settings › When you're away › Telegram › Set up. In Telegram, `@BotFather`: `/newbot`, a name, a name that ends
+   in `bot`. Paste the key, Continue.
+2. Scan the code with the phone, tap Start. "Paired with your computer" arrives. Press "Send a test".
+3. Ask an agent something, leave mouse and keyboard alone for two minutes: "… is done". Reply to it. The chat goes on.
+4. An agent that asks (Claude or Codex in the mode that asks): "Show it", then "Allow once". Look that the button is
+   gone and the command ran once. Once more with "No".
+5. Write `what needs me`, `chats`, and `stop` as a reply while one works.
+6. Pull the network cable, let an answer end, put it back: one message. Restart Mellifer while one waits.
+7. From a second account write `/start` to the bot: nothing happens. Add the bot to a group and write there: nothing.
+8. Cut it off. Write to the bot: nothing. `/revoke` or `/deletebot` at BotFather.
+
+ntfy: install the app, Set up, Turn on, subscribe to the topic (Android: scan), "Send a test", then 3. With
+Settings › Phone on through Tailscale, a tap on the notification opens the chat; answer a question there.
+
 ## Repairing merged work (2026-12-26, fakes only)
 
 - The daemon does the merge, not the agent. A conflict is committed as git left it (markers in,
@@ -764,6 +875,11 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   `refs/mellifer/` keeps the commits until the goal is done.
 - A goal is marked failed a moment before its merge returns. "Try again" in that moment was turned
   away by `merging` and lost its extra repair, so `merging` now remembers it.
+- That wasn't all: between "running again" and the look of `resume_goal` itself, the ending merge can look and
+  start a merge that knows of no retry. The goal failed again at once, with the same reason. So the wish is kept with
+  the goal first (`Repair::allowed`), and whoever starts the merge finds it.
+- Tests of goals wait for a goal that stands still, not for a total time: with the disk busy (three builds in WSL) one
+  `fsync` took 160 s, and SQLite and git wait for theirs. `TMPDIR=/dev/shm/…` runs `goals.rs` in 6 s then.
 - `merging` must be cleared before looking at the goal again: a fast repair run can end before the
   merge that queued it has returned, and its own call is then turned away.
 
@@ -903,6 +1019,15 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
 - An idle window costs about 0.5-1 % of one core: gpui's vsync thread on Windows (`begin_vsync_thread`) marks
   every window for painting at each refresh of the screen, also hidden ones, and has no setting for it. Without
   changing gpui that stays.
+- **Real chats are not like the benchmark's.** In a real database nine tenths of the bytes were tool results, up
+  to 0.8 MB each: a picture an agent reads is in its event twice, as base64. `chats::feed` empties them.
+- Never look through `json` of all events: `LIKE` or `json_extract` over a big project held the store for
+  seconds, and every chat waited. Use a partial index (`LOOKED_FOR` in `store`), with the same words in the
+  query. Claude's lines have no fixed order of keys, so don't match how a line begins.
+- Without statistics SQLite may prefer the primary key to a partial index. Hence `INDEXED BY` in `LAST_INIT`,
+  and the plans in a test.
+- `json_extract` fails on a line that is no JSON, and those are stored too. Put it in `CASE WHEN json_valid`;
+  `AND` promises no order.
 
 ## Reading changes (2026-12-26, `crates/keep/src/look.rs`, `crates/daemon/src/review.rs`)
 
@@ -1017,10 +1142,17 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   `enableAllProjectMcpServers` in the same settings its servers too, before the first word (2.1.358, tried on
   Windows). `--setting-sources=user` stops both, but drops the user's own project settings. So such files must
   not come from a box unseen: `keep/src/starts.rs`.
-- **Never start codex with `danger-full-access`.** It then writes `trust_level = "trusted"` for the folder into
-  the user's config by itself, and starts the servers of the project's `.codex/config.toml`. With
-  `workspace-write` and `read-only` it leaves an untrusted project's config, hooks and servers off; skills load
-  (0.179, tried on Windows with an empty `CODEX_HOME`).
+- **codex must not mark a folder as trusted for good.** `thread/start` with a `cwd` and `workspace-write` or
+  `danger-full-access` writes `trust_level = "trusted"` for that folder into the user's config, and from then on every
+  codex starts the servers of the project's `.codex/config.toml`. So Mellifer sends no `cwd` there: codex works in
+  the folder it was started in. `thread/resume` needs the `cwd` (else it goes on in the old folder) and, like
+  `thread/fork`, writes nothing. An untrusted project's config, hooks and servers stay off with `workspace-write` and
+  `read-only`; skills load. All tried with 0.179 on Windows and a `CODEX_HOME` of its own. With an empty one nothing
+  shows: without `[windows] sandbox` it only reads there.
+  **A folder can be trusted already**, by the user or by an older Mellifer, so `gate.rs` asks about `.codex` for
+  codex as well. From the source of 0.179: trust is noted for the main checkout and so holds for all its worktrees;
+  hooks also need codex's own yes to each one, servers don't. In a worktree the hooks come from the main checkout's
+  `.codex`, so the gate looks there too.
 - **git-lfs puts its hooks into `core.hooksPath`, also while it only reads a file.** On Windows it takes
   `/dev/null` for a folder in the project and makes `dev/null/pre-push` there. Use
   `mellifer_sys::NO_HOOKS`.
@@ -1053,3 +1185,426 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   system then resets. `lsof` right after found nobody listening (GitHub, 2026-12-27), so no agent keeps
   it. Probably a program between fork and exec, which has every open file; the child itself was never
   seen. So: try a port again for a moment before calling it taken.
+
+## Pull requests from a chat (2026-12-27, `crates/daemon/src/ship.rs`, fakes only)
+
+- **`gh pr merge --auto` merges at once** when nothing has to pass: it only waits if GitHub says `BLOCKED` or
+  `BEHIND`. "Merge when checks pass" is therefore the GraphQL mutation `enablePullRequestAutoMerge` with
+  `expectedHeadOid`, and it isn't offered when the pull request could be merged now.
+- `gh` started inside a repository runs git there, with settings an agent can write. It runs in Mellifer's own
+  folder and gets `--repo=host/owner/name`.
+- One GraphQL question brings checks, reviews, comments and what may be merged, for 1 of the 5,000 points an
+  account has each hour. `rateLimit` in the same answer says what is left.
+- A pull request of a fork is `--head=owner:branch`, and `pullRequests(headRefName:)` also finds branches of
+  the same name in other people's forks: compare `headRepositoryOwner`.
+- The answer to `gh pr create` or `merge` can get lost after it was done. Ask how it is before saying it failed.
+- `git ls-remote <name>` asks the address that is fetched from; `pushurl` may be another one. Before a push,
+  ask the one that is pushed to.
+- `git push` runs more than hooks: `credential.helper`, `url.*.insteadOf`, `http.*`, `core.sshCommand` and
+  `.lfsconfig` can start programs or lead it elsewhere. Those of the repository are shown and asked about once.
+- A secret that a later commit removes goes out too, so each commit is read by itself, not the sum of them.
+- What others wrote can hide in HTML comments, definitions of links (`[//]: # (…)`), footnotes nobody leads to and
+  letters without a shape. Those are taken out, but there is always one more way (a folded part, the text of a
+  picture): so comments can only be sent once their whole text is on screen here. Names of checks, people and files
+  are text of others too: every line of it has `>` in front.
+- **`refs/remotes` belong to a name, not to an address.** After `git remote set-url` they still say what the old
+  server had, and a whole private history goes out as "0 commits". What is new is what `ls-remote` of the address
+  that is pushed to lacks. If its newest commits aren't here, fetch them first (`--refmap=`, no ref moves), or
+  a colleague's push to `main` makes everything look new.
+- Asking the server runs `credential.helper` and `core.sshCommand`. Only with settings the user knows; before
+  that the panel says that its list is what git knew last.
+- `git log -p` shows nothing of a merge, of files with `-diff` and of UTF-16. A path after `--` also leaves out whole
+  sides of a merge. List the ids with `rev-list` first, then `log --no-walk --stdin`, `-c --raw` for merges, and
+  read the files without lines one by one.
+- `refs/replace`, `info/grafts` and a commit graph show other commits than a push sends:
+  `GIT_NO_REPLACE_OBJECTS=1`, `GIT_GRAFT_FILE` to nowhere, `core.commitGraph=false`.
+- "Merge when checks pass" stays on when new commits arrive. Off with it before the push, not after.
+- A `pre-commit` hook with `git add -A` commits what the user left out: compare the tree that was made with
+  the one that was meant.
+- During a rebase or bisect `HEAD` is no branch, and `git switch -c` works all the same. Look for the state files first.
+- Look for secrets before a line is cut for the screen: a minified file or JSON is one line, and the key is far in it.
+- What a limit is for counts too: one budget for all files let a single large one hide the rest. Ask for the sizes
+  first (`cat-file --batch-check`), then read the small ones first.
+- Killed between `git commit` and the update of the index, the old files stay staged, and the user's next commit takes
+  the work back. A note in the git folder says what to do; it is looked for before each look and push, and when the
+  service starts. While `HEAD` hasn't moved the note may belong to a commit whose hooks still run: leave it. Git and its
+  hooks outlive a killed service and may commit after it began again, so it goes on looking as long as there is a
+  note. A test that waits "long enough" for that fails under load.
+- A `post-commit` hook can commit as well. Never conclude from "the parent isn't what it was" that somebody else was
+  first, and never move a branch back over a commit that may not be ours.
+- Hooks can change git's settings while they run, and so can anything while a slow server answers. What the user
+  agreed to is compared again after the commit, and right before `git push`.
+- No answer from GitHub is not "no": "Merge when checks pass" may be on. Ask before the commit, not after it. Without
+  `gh` or its sign-in that never changes, so ask once per project and again only after `gh` has worked: a question at
+  every push teaches people to click it away.
+- A command that ended isn't read to its end: the thread on its pipe can be behind on a busy machine, and the words of
+  a hook that said no were lost. Wait for the end of the pipe, but not for long: what a hook left running holds it.
+- After a commit of ours the index is put right only while we hold `index.lock`, only if HEAD is the very commit that was
+  noted (tree, parent, message), and only for files of which it still has what it had at the start. "There is a newer
+  commit" isn't enough: it was the user's own, and their `git rm --cached` was gone. If in doubt, leave it and say so.
+- One `git cat-file --batch` for all files, never one git for each: 5,000 of those are half an hour on a busy Windows.
+- A list with a cap needs a last line that says how many are missing, and that line must not fall under the cap.
+- A test that makes the state after a kill has to make it at once. The service looks each second, so a half-made
+  state gets "finished" under load, and the test fails for a reason that can't happen.
+- A fake `ssh` (`core.sshCommand`, `ssh.variant=simple`) in front of a bare repository lets git believe that it
+  talks to `git@github.com:…`, without a network.
+
+### A real pull request, to be tried once the user agrees
+
+With a repository that can be thrown away: it needs `gh auth status` to be fine, and uses the user's account.
+
+1. `gh repo create mellifer-try --private --clone --add-readme`, then in it a workflow
+   `.github/workflows/ci.yml` (`on: pull_request`, one job `test` with `run: sh test.sh`) and a `test.sh` with
+   `exit 1`. Commit, `git push`.
+2. Add the folder as a project, start a chat with a real agent: "Write hello.txt". Changes, "Pull request…".
+   Look at repository, branch, commits, title and text. Press the button.
+3. The line above the message box: "1 check running", then "1 check failed". Press "Fix what failed": the agent
+   gets `exit 1`'s log as a quotation. Send the fix with "Commit and push to #1".
+4. Write a comment on a line on GitHub, wait a minute, press "Read 1 comment", then "Send 1 comment".
+5. "Merge…", "As one commit". The line says "Merged into main". Ask for one more change: the panel offers a new
+   branch.
+6. In a second one, public or with GitHub Pro (rulesets need it): a rule for `main` that `test` has to pass, and
+   "Allow auto-merge" in the settings. "Merge when checks pass…", then "Don't", then again, and wait.
+7. Try `main` itself ("Push to main itself" under Options) with the rule on: it says that main is protected.
+8. A fork: `gh repo fork cli/cli --clone` only up to the panel. It has to say "into trunk of cli/cli". Cancel.
+9. A box: the same as 2 for a project there, after `gh auth login` on the box.
+10. `gh repo delete mellifer-try` (needs `gh auth refresh -s delete_repo`).
+- **A lock of ours is complete from its first moment** (`commit::Lock`: written beside, then hard-linked). Created
+  first and written after, one kill in between left an empty `index.lock`: nobody's, so git stood still in that folder
+  and the old index stayed. Whatever takes git's `index.lock` uses it, so a dead one of ours is recognised.
+- `some.then_some(Guard(..))` makes the guard also when it is `false`, and its `Drop` runs. Use `then(|| ..)`.
+- Ending git doesn't end its hooks: end the group, also when git itself is gone already (`commit::until_done_within`).
+  A hook of a test waits with `while test -e .git/on && ! test -e .git/off`, or it waits for ever once its folder is gone.
+- A shell gives what it starts with `&` in a script an ignored Ctrl-C, and a shell script can't undo that. Fakes in
+  tests run that way can't be stopped. The service's own signal handler undoes it for what it starts.
+- A killed service leaves its agents at work, on Windows too: they are in no job object. A second one in the same
+  session wrote the same files in both failing tests (`daemon/tests/crash.rs`). A process is known by its number **and**
+  start time (`mellifer_sys::born`), never by the number or the name alone; on Linux the time counts from the start of
+  the computer, so the boot id belongs to it.
+- What is noted of a process (`runs.agent_proc`, `sessions.agent_proc`) is cleared when an older database becomes
+  current again (`store/src/restored.rs`): that agent may be at work for the version that was current meanwhile.
+- Wait for the agent of before a crash **before** asking what may start in the folder: until it ends it can still plant
+  something there.
+- `kill_on_drop` ends only the process itself. After `interrupt_group` wait, then `end_group` (`merge::run_cmd`).
+- A fresh file doesn't show that its writer is still at work: it may have ended a moment ago. A test looks twice and
+  compares the size.
+
+## Questions of claude and codex, and agents that stay (2026-12-27, `daemon/src/{asks,warm,talk}.rs`, fakes only)
+
+Read from the public docs, the public Agent SDK source and openai/codex; never tried with the real ones.
+
+- claude asks over stdin/stdout with `--permission-prompt-tool=stdio` and `--input-format stream-json`:
+  `control_request` / `can_use_tool` in, `control_response` with `behavior` allow (needs `updatedInput`) or deny
+  (`message` goes to the model) out. A question has no time limit; closing stdin cancels it.
+- In auto mode most refusals never become such a question: claude's own check refuses. Only the hook
+  `PermissionDenied` tells, and `retry: true` lets the model try again, not the command run. So a yes first sends
+  a message that names the exact command, then `retry`.
+- `total_cost_usd` is the running total of a **process** (plus what the session had). Each result of one process
+  holds the ones before it: count the difference to the last total of that session, never the sum. claude writes the
+  total to the session only when it ends by itself, so end it by closing stdin, not by killing it.
+- With stdin open claude doesn't exit after `result`. Which message a result answers is in `user_message_uuids`.
+- **Both agents write in the user's folder whenever one starts**: claude in `~/.claude/plugins` (2.1.358), codex a
+  `[projects.…]` part in `~/.codex/config.toml`. Taking the time of those files for "the settings changed" ended every
+  agent after its first message, and any other claude of the user's ended ours too. `warm.rs` compares what is in them,
+  without the folders codex trusts. Fakes that write nothing at their start never showed it; ours does now.
+- An open claude takes changed hooks from `.claude/settings*.json` by itself, and runs a new SessionEnd hook when it is
+  ended (measured by the security session, 2.1.358, Windows). `warm::may_go_on` is the one place that decides whether
+  an agent may take another message, asked before it is kept and before each reuse. What holds a change back, and what
+  the user is asked: "Before an agent starts" below.
+- codex: `approvalPolicy: on-request`, answers `accept` / `decline`. A no carries no reason: it follows as
+  `turn/steer`. Never answer with its own "always" (`acceptWithExecpolicyAmendment`): that writes a rule of codex's.
+- A rule for a beginning ("always `go test …`") must list what may follow, never what may not. A list of bad options
+  let `go test --exec evil`, `npm test --script-sh=evil` (npm takes shortened options), `dotnet build
+  --property:PreBuildEvent=…` and `mvn test deploy` through. Commands that hand words on to scripts have none at all.
+- A shell or a program named by a path (`tools/sh -c …`, `./cargo test`) can be anything. Only bare names, `/bin/` and
+  `/usr/bin/` count.
+- A question that scrolls hides its end: 14 comment lines were enough to push `; rm -rf x` out of sight. The app
+  takes no yes before the end was on screen, and says how many lines are below (`app/src/asks.rs`, `Seen`).
+- A part that hangs on the pane's lower edge loses its top in a low pane, and gpui still counts it as drawn. Compare
+  its bounds with `window.content_mask()`. A line that says "too low" takes room itself: without a rule for going back
+  the card changed between two heights for ever (`the_card_comes_to_rest_in_every_height`).
+- gpui keeps a pressed button by its element id. The same id on the next question gives it the click that began on the
+  last one: the question's id is part of the button's.
+- `cargo fmt` writes outside the project: `--all` in a crate it depends on by path, and through `#[path]`. Only
+  `cargo fmt --check` can be allowed as a beginning; `go fmt` not at all.
+- A command can end in lines that look like ours ("(in /src/web)"). What we say about it stands outside its block, and
+  the agent's own words there begin with ">" (`core/src/reach.rs`, `Offer::about`).
+- Tests can press Alt+Y and click: `#[gpui::test]`, `Backend::showing(model)`, `simulate_keystrokes`, and
+  `debug_selector` with `debug_bounds` for where a button is.
+- claude's question doesn't say in which folder its shell is, and a `cd` stays. `runner-claude/src/talk.rs` (`leaves`)
+  notices what may have moved it; from then on the folder isn't named. The hook `CwdChanged` could tell it: not tried.
+- An agent that got a message and died without a word may have done it. Sending it again by ourselves did it twice.
+- A ready agent has its working folder in the project: Windows won't rename or delete that folder until it ends
+  (`warm::end_of`).
+- A fake that reads its stdin to the end hangs now. Read up to the line with `"type":"user"`.
+- Stopping can't be tested in a test program on Windows: the helper that sends Ctrl-C is a copy of the running
+  program, and a test isn't one. The fake there ends by itself.
+- **A fake agent must stay after its answer**, as the real one does. One that ends can still pass for a ready agent
+  for a moment, takes the next message with it, and the chat fails with "ended without a word". Tests that wait for
+  the end of an answer have to check for `Idle`, not for "no longer Working" (`daemon/tests/review.rs`).
+- Limits in the product count in tests too, on a busy computer: a move waits 60 s for another one of the same folder,
+  the phone's service drops a silent connection after 10 s. Try again or measure the time; a sleep doesn't help.
+
+### To be tried with the real ones once the user agrees
+
+A script, `try_real.py` (kept outside the repository), sends 5 messages with haiku or 4 with codex, in a folder of its own.
+In `auto` claude asks nothing about a harmless command, and on Windows it picks Bash or PowerShell as it likes: rules
+for a test have to name both, or the chat is set to "Asks first" (`--permission-mode default`, now called "manual";
+codex: `approvalPolicy: untrusted`).
+It proves: the question arrives in stdio form and waits; nothing runs before the yes; a no with a reason; several
+answers, costs and uuids in one process; the refused-by-itself way (hook, then retry); stop with stdin open; going
+on in a new process with the cost right. Not in it: MCP questions of codex, a subagent that asks, a box.
+
+## A chat's own copy (worktrees made by copying)
+
+- `git worktree add` on 10,000 files took 4.4-5.1 s on Windows here, `--no-checkout` 0.12 s. Copying the files
+  of the user's folder with 16 threads, a folder per thread, took 2.0-2.3 s on a busy machine, and needs no
+  filter and no git-lfs. More threads were slower, and hard links no faster.
+- Hard links are wrong for files an agent can edit: many editors write in place, and the user's file changes too.
+- git's index of such a copy has no times yet: the first `git status` reads every file (0.9 s). Refresh it before
+  the agent starts, never beside it: `index.lock` was there for a few ms, and 3 of 60 `git commit`s on a busy
+  PC failed with "Another git process seems to be running".
+- A sync to a busy disk can take seconds. What a second call has to find is written without it first.
+- `git merge-tree --write-tree` came with git 2.38; Git for Windows here is 2.31. `read-tree -i -m --aggressive`
+  with an index of its own and `merge-file` for what is left do the same.
+- A lock file (`flock`) lives on in a child that was forked and hasn't called `exec` yet. "Nobody holds it" needs
+  a second look a moment later.
+- `git worktree prune` also forgets worktrees whose disk isn't plugged in. Only the one folder under
+  `worktrees/` whose `gitdir` names our copy is removed.
+- Windows moves no folder that is a program's working folder. An agent kept warm for the next message sits in
+  the chat's folder: let go of it before the copy goes.
+- pnpm's `node_modules` are links into its own store; copied they are useless. `pnpm install --offline` as the
+  setup command is quicker.
+- **A file that is gone from the copy's tree isn't always gone from the copy.** Added to `.gitignore` or `git rm
+  --cached`, it is still on the disk, and bringing the work back deleted the user's own. Ask the disk.
+- Undo has to put back all that the action moved, also what the copy counts from. Otherwise the next "bring"
+  finds nothing, and the copy counts as empty and goes with its chat.
+- "No changes" from git leaves out ignored files. An edited `.env` is work too: the versions that came along are
+  noted, and compared before anything is deleted.
+- **A limit that ends in "nothing found" is a lie.** The list of ignored files was empty when a chosen folder had
+  more than 2,000: its edits were lost at deleting without a word, and the untouched `.env` counted as work. What
+  wasn't looked at is named, and treated as work. Size and time
+  prove nothing: a write through a memory map changes no time on Windows, and tools put times back. So content is
+  read at each look (`noted`, `is_other`), and a file with only a time is "not compared".
+- The shelf's folder for new objects changes every four hours (`shelf.rs`, `TURN`). A tree made just before and its
+  commit just after gave "not a valid object" from `git commit-tree`. One `Git` now stays with the folder it wrote
+  to first (`wrote`).
+- Everything that can fail comes before the folder is changed. Git refused right after that, and the answer was
+  an error with the work already there, and no undo. What is to be noted is saved first (`Record::coming`), and
+  whoever opens the copy next looks whether that undo is done.
+- "Something answers on the port" doesn't say whose it is. `mellifer_sys::listen` asks for the program and looks at
+  its folder and those of its parents. A port between its check and the server's start can't be held for it: the
+  numbers are below those the systems give out by themselves, and each message looks again.
+- A stop on a box took 20 s now and then: the helper was in a sync (`jbd2_log_wait_commit`), which nothing can break
+  off, and we waited for it to say so. Ask it to stop, wait 4 s, and go on: it ends by itself, or the next message
+  finds the copy.
+- A port that a test has just freed can be another program's a moment later. Offer several, or try again.
+- A link with a whole path into the project leads out of the copy, back to the original: writing in the copy
+  changed the user's file. Such links are aimed at the copy, and at home again on the way back.
+- git's own line ends (`core.autocrlf`) belong to git's checkout, not to a file an agent wrote. Where only the copy
+  changed, its bytes are taken as they are. git 2.31 doesn't know `GIT_CONFIG_GLOBAL`: test with a newer one too.
+- A worktree made with `worktree.useRelativePaths` has a relative `gitdir`; compare folders, not text.
+- `aux`, `con` and `nul` are no folder names on Windows, and a branch may still be called so.
+- `commit --amend` in the copy and `git gc` in the project took away the commit a deleted copy starts from. A ref
+  holds it (`refs/mellifer/copies/<id>`) until the 30 days are over.
+- Whoever waits for a lock must read the record again after it: the copy may have been deleted meanwhile.
+- One look isn't enough when a chat is removed: its agent may still be ending, or the copy can't be read just then,
+  and an empty copy stayed for good. It is looked at again after 5, 20 and 60 seconds.
+- A free port: on Windows `bind` on 127.0.0.1 succeeds beside a server on 0.0.0.0, so somebody has to connect as well.
+  A port in a range that Windows keeps (`netsh int ipv4 show excludedportrange tcp`) gives "permission denied", not
+  "in use". Never bind 0.0.0.0 to find out: the firewall asks the user.
+- `cargo test`'s doc step reads the sources again, minutes after the crates were built. When somebody edits two crates
+  meanwhile, it finds names the built one doesn't have. Run `cargo test -p <crate> --doc` again before looking further.
+- Stop has to be looked at once more right before the agent gets the message (`chats::begins`): between the message
+  and that moment are the note of the files, the copy and its setup, together seconds.
+- Links that an agent makes with a whole path lead into the copy. They are turned at the one place that says how the
+  copy looks at home (`as_at_home`), and back again when a deleted copy returns, or a write there lands in the folder.
+- `git update-index --index-info` without `--replace` still drops a folder's files for a file of that name, silently.
+  Look for that yourself.
+- Git ignoring a file at home and not in the copy (or the other way) hides it from every tree: ask the disk as well.
+- A setup command that was stopped is run again as it is in the settings now, not as it was noted: whoever stops it
+  often does so to put it right.
+- Five copies at once: writing the files one copy after another took 12-19 s instead of 21-24 s on Windows, and the
+  first is ready long before the last. The rest (looking, git's index) stays side by side. `CopyFile` beat reading
+  and writing by far; `update-index`, `status` and fscache took about the same.
+
+## Installing and updating (`crates/update`), 2026-12-27
+
+- **Windows: a program that runs can't be written over or deleted, but it can be renamed**, also into another
+  folder of the same disk. That is how the small programs beside the versions and the uninstaller are replaced.
+- The start menu, autostart and a terminal point at small programs that never move and start the current version.
+  They must agree with the app on its `AppUserModelID`, or a pinned button starts an old version after an update.
+- The archive in the installer lies right behind the last section of the program. A signature is put behind that,
+  so it must be found from the front, never from the end of the file.
+- A name with "setup" in it makes Windows ask for an administrator, unless the manifest says `asInvoker`.
+- Asking the app to quit twice loses unsaved edits: the second time counts as "yes". To see whether it is still
+  open, `app_listens` looks without asking.
+- The version that is known to work changes versions, never the new one. Whatever the new one does wrong, the one
+  that has to put it right isn't it.
+- One step makes a version current: `state.json` names it together with what to go back to. Two files could
+  disagree after a power cut.
+- SQLite's `VACUUM INTO` makes a whole copy without `-wal`; it goes under its name only once it is on the disk.
+- An old version opened a newer database without a word before this. Now it refuses.
+- **A folder that couldn't be deleted whole still looks like a version.** Going back left the new version's folder
+  with its service (still running) and its mark, but without the app. The next update took it for complete and
+  started the old app with the new service. The mark is deleted first now.
+- A service started from a script keeps the script's pipe open for as long as it runs, and whoever reads that
+  output waits forever. Let go of the inherited handles first (`no_inherited_stdio`).
+- Right after an install or a sign-in the service may be starting while nobody can see it yet. A change of versions
+  then met the old one coming up late, so it stops that one and tries once more.
+- The app of the new version starts while the change is still being finished, so `state.json` says less than a
+  second later. It has to look again: at first "Go back" was missing, and an app that came back from a version
+  wanted to install that one again.
+- A download is gone on with only by its length. If the sum is wrong after that, all of it is fetched once more.
+- An update must stop the service with `go_on` (`daemon/src/pause.rs`). A plain stop, as before, loses the message
+  that waited and marks the answer as stopped by the user.
+- **"Is the file there?" isn't "did we just make it?"** A way back that failed took the `mellifer.db.newer` of an
+  earlier one for its own and put months-old chats in place of the current ones. A change notes in `state.json` what
+  it moves and which copies were there before; every copy has a name of its own; no move writes over anything.
+- A database that is brought back still has everything that waited: messages, tasks, due schedules, phones that were
+  locked out since, process numbers on boxes that belong to other programs by now. A file next to it
+  (`melliferd.restored`) makes the service take all that back before it starts anything.
+- No answer isn't nobody there. A service holds `melliferd.lock` before it opens the database; the system lets go of it
+  however the service ends.
+- The updater can be killed just after it started the new service. That one comes up seconds later, under a version
+  that went back meanwhile, and changes the database. So who goes back names the version *first*, and a service looks
+  at `state.json` after it has the lock and before it opens anything.
+- A named event on Windows lives as long as anybody has it open: a dying app for up to 8 s. Starting the app again in
+  that time ended without a word. Tell the other one, let go of the name, and look whether it took notice.
+- An error in a log is no error for the user. Whatever starts the app has to end in a window, also when nothing works.
+- Uninstalling goes by names, not by "looks like our folder": `MELLIFER_HOME` can be somebody's documents, their
+  profile in other letters, or a link. A folder is ours alone only if it was empty when the service first used it.
+- Folders made right on `C:\` can be written by everybody who uses the PC. The installer makes its own rights there.
+- Rust programs for Windows need `VCRUNTIME140.dll`, which a clean PC lacks, unless built with `+crt-static`.
+- Static imports are looked for beside the program first, so an installer in the downloads loads what was planted
+  there: `userenv.dll` was the only one that isn't a KnownDLL. `/DEPENDENTLOADFLAG:0x800` ends that. Delay-loading
+  doesn't: it looks beside the program too, only later.
+- `signtool` writes where the signature is into the program's head. Cutting the signature off without that entry
+  leaves a file that nobody can sign again.
+
+## Earlier chats and the first screen (2026-12-27, made-up histories and fakes only)
+
+- `auto_vacuum` has to be set before anything is written to a new database, also before `journal_mode=WAL`.
+  Later it only works with a whole `VACUUM`.
+- Deleting rows leaves their text in an FTS5 index with its own table: 33 MB came down to 7.6 MB, and to
+  0.3 MB after `merge` steps (`Store::tidy_search`). The file itself gets shorter at `wal_checkpoint(TRUNCATE)`.
+- Search shows the highest rowid first. What is brought in gets negative ones by the time it was said, or old
+  chats would stand before new ones (`first_id` in `store/src/history.rs`).
+- An import notes at its start which reader made it. Without that, one cut off in the middle looked like one of
+  an older reader, and the rest of the chat was skipped without a word.
+- claude's lines carry `entrypoint`. Only the first says whose chat it is: going on with a user's chat through
+  `-p --resume` adds lines with `sdk-cli` to the same file.
+- Both agents mostly add to a chat's file, so the number of events already here is enough to go on from, as long as
+  they still come to `chat_imports.mark`. A cut or replaced file is compared as a whole, by place: the same words
+  ("go on") come often (`core::history::anew`). When it can't be told, something is shown twice rather than hidden.
+- After an answer of ours the file also holds what we know. Never mark it all as known: the service may have died,
+  or the user went on in claude's window. `core::history::Ours` compares it with what was said here since
+  `chat_imports.known`; what it doesn't find is added. Lines of ours that aren't in the file yet can still come.
+- A grown file says nothing about another window: claude adds lines of its own after its answer. Only a new
+  message counts. The claude that stays ready is ours, and has to end when something was said elsewhere.
+- Looking for the end of a tag that has none, again for each of 150,000 of them, took 71 s for one line.
+- What a chat's user did last has to be decided in the transaction that deletes: `went_on` is set with the message.
+- `claude auth status` and `codex login status` are asked for their exit code only. What they print has the
+  user's address in it, and it is dropped. No credential file is opened.
+- To try this without anybody's files: `MELLIFER_HISTORY=<folder>` with `claude/projects`, `codex/sessions`
+  and `home` in it. Without it a service you start looks in the user's own folders once Find is clicked.
+- **Tests used the real `~/.mellifer`.** Everything that makes a `MainView` read and wrote the person's open tabs and
+  settings, and one run overwrote them (2026-12-27). `home_dir()` now gives a test program (known by
+  cargo's name and folder for it, which changed with cargo 1.101) a folder of its own unless `MELLIFER_HOME` is set. So ask only `home_dir()`, never
+  put `.mellifer` together by hand.
+
+## Before an agent starts (2026-12-27, `crates/daemon/src/gate.rs` and `gate/`)
+
+- Start agents only through `gate::claude`, `gate::codex` and `gate::acp`. A test fails if another file in
+  `daemon/src` calls a runner's `Run::spawn` or `run_task`.
+- The look is repeated right before each start. An answer can come hours later, and a merge, a move or the
+  agent before can have changed the files.
+- A yes is kept as the list of files with the SHA-256 of each, not as one short sum. A file that is gone asks
+  again too, as it may have held an agent back; only `*.local.*` may be missing, because git ignores those and
+  a worktree has none.
+- What can't be read, is over 256 MB in all or over 4000 files asks at every start.
+- **claude 2.1.358 looks further than the repository** (tried by starting it). It takes `.mcp.json` from every
+  folder up to the top of the disk. Without git it takes skills, agents and commands from the folders above too.
+  In a linked worktree it also takes skills from the main checkout, committed or not, and codex takes its hooks
+  from there. The gate looks at all of these. The home folder itself is left out: what is in it is the user's own.
+- **Its skills can be in a folder with any name**, `node_modules` and `.git` among them. Leave out packages only
+  where no agent searches.
+- **claude reads settings that `serde_json` refuses**: UTF-16, a BOM, more than 128 levels, half a surrogate
+  pair, `1e999`. Whatever isn't read as expected is shown as "it may start anything", never left out. So is
+  whatever stands under `hooks` with a key that isn't known: copilot takes `powershell` and `bash` before
+  `command`, codex `commandWindows`, and claude has `prompt` and `mcp_tool` hooks.
+- **Finding the script in a command is a guess.** `gate/shell.rs` splits it as a shell would, takes a variable or
+  `$(...)` at the beginning for any folder it could be, and tries the endings that node and Windows add. Don't chase
+  every spelling: a file that is named and not watched, and what can't be followed (`find -exec sh`, `git -c
+  core.hooksPath=`), stands on the card under "Not watched".
+- **A question at every message is as bad as none.** Ten messages in ordinary projects asked ten times. What a
+  formatter, linter or test runner is given (`TOOLS` in `gate/shell.rs`) isn't watched, as an agent edits it all day; a
+  pattern counts only where what it matches is run; a hook's `if` and `matcher` name no files. In `.claude` only what
+  claude reads there counts (`is_read` in `gate/look.rs`, from its program), and scripts. A program built in the
+  project asks after every build, and the card says so. `an_ordinary_project_asks_once` holds this for six projects.
+- **python writes `__pycache__` beside every file it imports, and runs what it finds there** if the time and size in it
+  fit the source; a planted one ran (3.10). So it isn't left out. Agents here get `PYTHONPYCACHEPREFIX`, a folder in
+  `~/.mellifer`: python then neither writes nor reads the ones in the project. With `python -I` or `-E` it does again,
+  so they stay watched. A user who has set the variable keeps theirs.
+- **Never trust a file's size and times.** On Windows a program can set back all of them, the time of change too
+  (`SetFileInformationByHandle`), and a script changed that way ran without a question. Every look reads and hashes
+  every file; only what settings say is kept, by their hash. 256 MB in all are read; with more it asks at every start.
+- Not seen: files in folders below the one the agent starts in; what a script, a program or a tool calls or loads in
+  turn (a linter's settings, the packages that `npm ci` brings, git's own hooks); files a script reads, such as
+  `.claude/hooks/config.json`; what a command builds from variables; programs over 4 MB outside the repository (the
+  card names them), and those of the system. A command with more than 10,000 words is called too long to be read. Agents
+  on boxes aren't looked at.
+- **Any program of the same user can say yes**, an agent without a sandbox among them: whoever can open the
+  service's socket is the user, for all it can tell. `AnswerParams::by` is only what the caller says. A yes that
+  doesn't claim to be the app's leaves a line in the chat, and the project's settings list the last ones with
+  their time. This shows an honest program, it doesn't stop a hostile one.
+- claude's own "don't ask again" writes `settings.local.json`. Mellifer never lets it: its "always" is in its own
+  database. So a changed `settings.local.json` comes from elsewhere, and asks.
+- The phone, Telegram and ntfy say that a chat or goal waits and where to allow it. None of them can say yes or no.
+- Two waiters need two entries. With one per chat, a second look asked for right after a "no" took the old
+  answer.
+- **claude takes changed settings while it runs** (2.1.358, tried on Windows in Mellifer's mode without sending
+  a message): new hooks in `settings.json` and `settings.local.json` counted at once, also when there was no
+  `.claude` at the start. Closing its stdin or Ctrl-Break then ran the *new* `SessionEnd` hook, so ending the
+  process doesn't help. `gate::claude` therefore passes a `ConfigChange` hook of its own that says no
+  (`exit 2`): changed, new and deleted settings were refused until the process ended. It is not called when the
+  project or the user sets `disableAllHooks`: the question then says that the protection is off, and a change
+  in the middle of an answer still gets through. Repeat these checks with each new claude version. A changed `.mcp.json` was not taken by an open process.
+- **An agent that stays open between messages keeps the sum of the files it was started with** (`gate::Stamp`).
+  Before it is kept and before each message the files must have that sum and still be allowed; else it is ended and
+  another one started through the gate. The question comes first: a "no" leaves its server running, a "yes" ends it
+  and the chat says so.
+- **Where hooks are off, ours is off as well**: with `disableAllHooks` in the project's or the user's settings, or a
+  settings file that can't be read, no claude is kept, also not for its dev server, and the chat says why. Settings
+  that a company manages (`allowManagedHooksOnly`) aren't looked at. codex wasn't tried with changed hooks.
+- **Reading codex's list of models starts codex too**, and with it the servers of a trusted project. Until the files
+  are allowed that runs in an empty folder, and the list is asked for again later.
+- **Files are compared without CR.** With `core.autocrlf` a worktree has other line ends than a folder where the file
+  was written by an agent, and every copy asked again.
+- `asks::answer` refuses "start-" questions, so nothing that speaks for a phone or a messenger can allow one.
+
+## A home on a box (2026-12-27, `crates/daemon/src/homes`, Windows to WSL, pretend agents)
+
+- **A server's clock is mostly UTC.** "At 7" would have come at 8 or 9. The set-up passes this computer's time zone
+  (`iana-time-zone` gives the IANA name on Windows too), and the service there runs with `TZ`. chrono reads
+  `/usr/share/zoneinfo`; a zone the box doesn't have would silently be UTC, so that is checked and said.
+- What a service says is true where it runs. A question of the box said "On this computer, in /home/…" in the window
+  here. `homes/relay.rs` marks projects, runs, questions and copies as being on the box; a new field that says where
+  something is has to be marked there too.
+- The app takes a crew's folder for one here (git, `is_dir`, Finder). In a home's window it is kept as
+  `hz1 · /home/me/shop` (`home::away`), which no function can open. Ask `home::there` for the real path.
+- An address the box gives as `localhost` means this computer in a browser here: `copy.port` is refused there.
+- One ssh with `melliferd pipe` answers in 3 to 5 ms (WSL).
+- `systemctl --user` finds the user's systemd only with `XDG_RUNTIME_DIR`, which an ssh without PAM doesn't set.
+  Look for `$XDG_RUNTIME_DIR/systemd/private`, with `/run/user/<uid>` as the default.
+- `loginctl enable-linger` for oneself needs no root by Arch's polkit rules (read, not tried: ours was a pretend one).
+  Whether it worked is only known by asking `show-user -p Linger`.
+- **Trying a user unit and leaving nothing behind**: a second `systemd --user` with its own `HOME` and
+  `XDG_RUNTIME_DIR` needs a cgroup it may write to: start it in `systemd-run --user --scope -p Delegate=yes`. Put a
+  pretend `loginctl` first in `PATH`, since the real one knows only one user.
+- A panic in a task ends the whole program with `panic = "abort"`. The profile of the small box helper has that; a
+  service must not (`box-service`).
+- `melliferd` as a static musl program works, with SQLite, TLS and the system's certificates. It needs musl's C
+  compiler for its own kind of processor, so each kind is built on its own machine.
+- `rustup toolchain install` also updates rustup itself, in `~/.cargo`, whatever `RUSTUP_HOME` says. Add
+  `--no-self-update` when it isn't yours.

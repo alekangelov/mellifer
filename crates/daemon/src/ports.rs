@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use mellifer_core::BoxHost;
 use mellifer_core::ports::{
-    Listening, PortOwner, Reach, SCAN_END, WSL_BOX, is_web, listening_port, port_owner,
+    Listening, PortOwner, Reach, SCAN_END, WSL_BOX, is_ssh, is_web, listening_port, port_owner,
     port_watch_script, project_of,
 };
 use mellifer_core::remote::{printable, sh_c};
@@ -143,8 +143,10 @@ struct Auto {
     failures: HashMap<u16, u8>,
     /// The box is a WSL distro. One on this PC shares its `localhost` already.
     wsl: bool,
-    /// WSL only: ports that didn't answer here in the last scan.
+    /// WSL only: ports that nobody had here in the last scan.
     unshared: HashSet<u16>,
+    /// WSL only: servers that Windows shares, by port, with their inode.
+    shared: HashMap<u16, u64>,
     /// Forwarded ports not seen in the last scans.
     missing: HashMap<u16, u8>,
     /// The last scan.
@@ -241,6 +243,10 @@ fn name_of(list: &[Fwd], f: &Fwd) -> Option<String> {
 /// `change`, and calls this before it lists them: a client that hears of a new
 /// port should get its name with it.
 async fn serve_names(d: &Daemon, views: &[ForwardView]) {
+    // No port is opened on a box.
+    if d.inner.always_on {
+        return;
+    }
     let wanted = views.iter().any(|v| project_slug(v).is_some());
     if !wanted || lock(&d.inner.ports.names).is_some() {
         return;
@@ -299,13 +305,24 @@ pub(crate) async fn answers(port: u16) -> bool {
     v4 || v6
 }
 
+/// Whether something listens on `port` at this computer's own address, over
+/// IPv4 or IPv6, without a connection to it: who listens could be an sshd, or
+/// a database that notes each one. Windows says so of what listens in a WSL
+/// that shares its ports, too.
+fn is_taken(port: u16) -> bool {
+    let bind = |a: SocketAddr| std::net::TcpListener::bind(a).map(drop);
+    [
+        (Ipv4Addr::LOCALHOST, port).into(),
+        (Ipv6Addr::LOCALHOST, port).into(),
+    ]
+    .into_iter()
+    .any(|a| bind(a).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse))
+}
+
 /// Whether a forward can listen on `port`. Binding alone isn't enough: on
 /// Windows it succeeds next to a server listening on every address.
 async fn free(port: u16) -> bool {
-    !answers(port).await
-        && tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_ok()
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() && !answers(port).await
 }
 
 /// `ssh -N -L …` for one forward, up when this returns.
@@ -369,7 +386,8 @@ async fn start_tunnel(d: &Daemon, host: &BoxHost, f: &Fwd) -> Result<Child> {
                 why
             }));
         }
-        if answers(f.view.local_port).await {
+        // A connection to it would go on to the server on the box.
+        if is_taken(f.view.local_port) {
             return Ok(child);
         }
         if Instant::now() >= until {
@@ -438,17 +456,30 @@ async fn close(d: &Daemon, host: Option<&BoxHost>, f: &Fwd) {
 }
 
 /// Forward `127.0.0.1:<local>` here to `localhost:<remote>` on the box.
+/// `local_port` 0: the forward there is, else one that closes by itself.
 pub async fn forward(
     d: &Daemon,
     name: &str,
     remote_port: u16,
     local_port: u16,
 ) -> Result<ForwardView> {
-    if remote_port == 0 || local_port == 0 {
+    if remote_port == 0 {
         return Err(Error::Invalid("ports must be 1-65535".into()));
     }
     let host = d.db(|s| s.box_named(name))?;
     let _change = d.inner.ports.change.lock().await;
+    let any = local_port == 0;
+    let local_port = if any {
+        let is = |v: &ForwardView| v.box_name == host.name && v.remote_port == remote_port;
+        if let Some(v) = forwards(d).into_iter().find(is) {
+            return Ok(v);
+        }
+        pick_local(d, remote_port)
+            .await
+            .ok_or_else(|| Error::Invalid(format!("no free local port near {remote_port}")))?
+    } else {
+        local_port
+    };
     let taken = {
         let mut list = lock(&d.inner.ports.list);
         let other = list.iter_mut().find(|f| f.view.local_port == local_port);
@@ -476,6 +507,8 @@ pub async fn forward(
             box_name: host.name.clone(),
             remote_port,
             local_port,
+            // A click on a link isn't a wish to keep it.
+            auto: any,
             ..Default::default()
         };
         describe(&mut v, &scan, &box_projects(d, name));
@@ -489,12 +522,13 @@ pub async fn forward(
         .ok_or_else(|| Error::Invalid(format!("port {remote_port} was closed again")))
 }
 
-/// Name and path of the projects on a box.
+/// Name and path of the projects on a box, and of the copies chats have.
 fn box_projects(d: &Daemon, name: &str) -> Vec<(String, String)> {
     let all = d.db(|s| s.projects()).unwrap_or_default();
     all.into_iter()
         .filter(|p| p.box_name.as_deref() == Some(name))
         .map(|p| (p.name, p.path))
+        .chain(crate::copies::on(d, name))
         .collect()
 }
 
@@ -868,20 +902,53 @@ async fn pick_local(d: &Daemon, remote: u16) -> Option<u16> {
 }
 
 /// Of `ports` on a WSL box, those Windows doesn't share by itself. A port that
-/// answers here is taken to be the box's own; sharing a new one can take a
+/// is taken here is thought to be the box's own; sharing a new one can take a
 /// moment, so a port must be silent for two scans before it is forwarded.
-async fn unshared(d: &Daemon, name: &str, ports: Vec<u16>) -> Vec<u16> {
-    let mut silent = Vec::new();
-    for p in ports {
-        if !answers(p).await {
-            silent.push(p);
-        }
-    }
+async fn unshared(
+    d: &Daemon,
+    name: &str,
+    ports: Vec<u16>,
+    open: &BTreeMap<u16, Listening>,
+) -> Vec<u16> {
     let mut autos = lock(&d.inner.ports.auto);
     let a = autos.entry(name.to_string()).or_default();
+    // Once for each server: it stays shared for as long as it listens.
+    let inode = |p: &u16| open.get(p).map_or(0, |l| l.inode);
+    a.shared.retain(|p, i| *i != 0 && inode(p) == *i);
+    let mut silent = Vec::new();
+    for p in ports {
+        if a.shared.contains_key(&p) {
+            continue;
+        }
+        match is_taken(p) {
+            true => drop(a.shared.insert(p, inode(&p))),
+            false => silent.push(p),
+        }
+    }
     let before = std::mem::replace(&mut a.unshared, silent.iter().copied().collect());
     silent.retain(|p| before.contains(p));
     silent
+}
+
+/// Whether `port` of a WSL box is one that [`unshared`] leaves to Windows:
+/// open there, and at `localhost` without a forward.
+pub(crate) async fn is_shared(d: &Daemon, name: &str, port: u16) -> bool {
+    let open = lock(&d.inner.ports.auto)
+        .get(name)
+        .is_some_and(|a| a.wsl && a.scan.open.contains_key(&port));
+    open && answers(port).await
+}
+
+/// Which ports are open on box `name`, as far as the last look at it tells,
+/// and whose `port` is: the folder its program runs in.
+pub(crate) fn seen(d: &Daemon, name: &str, port: u16) -> (HashSet<u16>, Option<String>) {
+    let autos = lock(&d.inner.ports.auto);
+    let Some(scan) = autos.get(name).map(|a| &a.scan) else {
+        return Default::default();
+    };
+    let owner = scan.open.get(&port).and_then(|l| scan.owners.get(&l.inode));
+    let dir = owner.map(|o| o.cwd.clone()).filter(|d| !d.is_empty());
+    (scan.open.keys().copied().collect(), dir)
 }
 
 /// Bring the forwards in line with a scan.
@@ -898,7 +965,13 @@ async fn apply(d: &Daemon, host: &BoxHost, scan: &Scan) {
             })
             .collect()
     };
-    let open_ports: BTreeSet<u16> = scan.open.keys().copied().collect();
+    // Not an sshd: it has no use for a browser, and is not to be knocked at.
+    let is_sshd = |l: &Listening| {
+        let owner = scan.owners.get(&l.inode);
+        owner.is_some_and(|o| o.command.as_deref().is_some_and(is_ssh))
+    };
+    let ours = scan.open.values().filter(|l| !is_sshd(l));
+    let open_ports: BTreeSet<u16> = ours.map(|l| l.port).collect();
     let (mut to_open, to_close, wsl) = {
         let mut autos = lock(&d.inner.ports.auto);
         let a = autos.entry(host.name.clone()).or_default();
@@ -908,7 +981,7 @@ async fn apply(d: &Daemon, host: &BoxHost, scan: &Scan) {
     };
     serve_names(d, &mine).await;
     if wsl {
-        to_open = unshared(d, &host.name, to_open).await;
+        to_open = unshared(d, &host.name, to_open, &scan.open).await;
     }
     let owner = |port: &u16| {
         let l = scan.open.get(port)?;
@@ -1138,6 +1211,66 @@ mod tests {
             .map(|p| fw(p, p, true))
             .collect();
         assert!(plan(&mine, &many, &mut a).0.is_empty());
+    }
+
+    /// Looking at a box must not show in what listens there: an sshd shuts out
+    /// who connects again and again without a login.
+    #[tokio::test]
+    async fn looking_at_a_port_does_not_knock() {
+        let (_dir, d) = crate::exec::tests::daemon();
+        d.db(|s| s.add_box("pc", "box")).unwrap();
+        // As WSL does it: what listens there is at this address here too.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        l.set_nonblocking(true).unwrap();
+        let mut knocks = 0;
+        for inode in [77, 77, 77, 78, 78] {
+            let at = Listening {
+                port,
+                reach: Reach::Localhost,
+                inode,
+            };
+            let left = unshared(&d, "pc", vec![port], &[(port, at)].into()).await;
+            assert!(left.is_empty(), "it is here already");
+            while l.accept().is_ok() {
+                knocks += 1;
+            }
+        }
+        assert_eq!(knocks, 0);
+        // Not there: only then it is for us, and after a second look.
+        drop(l);
+        let none = BTreeMap::new();
+        assert!(unshared(&d, "pc", vec![port], &none).await.is_empty());
+        // A program that another test starts can hold it a moment longer.
+        let mut free = Vec::new();
+        for _ in 0..100 {
+            free = unshared(&d, "pc", vec![port], &none).await;
+            if !free.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(free, [port]);
+    }
+
+    /// Nobody opens an sshd in a browser.
+    #[tokio::test]
+    async fn an_sshd_is_not_forwarded() {
+        let (_dir, d) = crate::exec::tests::daemon();
+        let host = d.db(|s| s.add_box("far", "box")).unwrap();
+        let mut scan = Scan::default();
+        let sshd = "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups";
+        for (inode, port, args) in [(1, 2229, sshd), (2, 3000, "vite")] {
+            let reach = Reach::Localhost;
+            scan.open.insert(port, Listening { port, reach, inode });
+            let line = format!("proc\t{inode}\t{inode}\t/w\t{args}");
+            scan.owners.extend(port_owner(&line));
+        }
+        apply(&d, &host, &scan).await;
+        // No ssh starts here, so what was tried failed.
+        let autos = lock(&d.inner.ports.auto);
+        let tried: Vec<u16> = autos["far"].failures.keys().copied().collect();
+        assert_eq!(tried, [3000]);
     }
 
     #[tokio::test]

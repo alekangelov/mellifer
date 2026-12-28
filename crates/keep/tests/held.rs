@@ -1,7 +1,7 @@
 //! The holder with real commands: `mellifer-box` as ssh starts it on a box.
 #![cfg(unix)]
 
-use mellifer_keep::frame;
+use mellifer_keep::{frame, link};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -65,6 +65,78 @@ impl Conn {
         }
         (out, None)
     }
+}
+
+/// Why nothing is there, for one that isn't.
+fn gone(home: &Path, id: &str, script: &str) -> Vec<u8> {
+    let mut c = Conn::new(home, id, "0", "-", script);
+    match frame::read(&mut c.from) {
+        Ok(Some((frame::GONE, why))) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Ends `id` as the other side does.
+fn end(home: &Path, id: &str) -> Option<i32> {
+    let mut c = Command::new("sh");
+    c.args(["-c", &link::end_script(id)]).env("HOME", home);
+    c.status().unwrap().code()
+}
+
+/// A message is sent again when the box says that it was never there. So it
+/// must know what it had, also when that is over and forgotten.
+#[test]
+fn nothing_runs_twice_under_one_name() {
+    let home = tempfile::tempdir().unwrap();
+    let ran = || std::fs::read_to_string(home.path().join("ran")).unwrap_or_default();
+    let script = "echo x >> \"$HOME/ran\"";
+    assert_eq!(gone(home.path(), "a", ""), frame::NEVER);
+    let mut c = Conn::new(home.path(), "a", "0", "-", script);
+    assert_eq!(c.read(|_| false).1, Some(0));
+    frame::write(&mut c.to, frame::DONE, &[]).unwrap();
+    let t = Instant::now();
+    while home.path().join(".mellifer/held/a").exists() {
+        assert!(t.elapsed() < Duration::from_secs(20), "not forgotten");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(gone(home.path(), "a", script), frame::OVER);
+    assert_eq!(gone(home.path(), "a", ""), frame::OVER);
+    assert_eq!(ran(), "x\n");
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "it looks in /proc, as boxes have it"
+)]
+#[test]
+fn a_stop_finds_its_agent_by_name() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let script = "trap 'echo stopped; exit 5' INT; echo \"mellifer-pid $$ $$\"; \
+                  while :; do sleep 0.1; done";
+    let mut c = Conn::new(home, "a-1", "0", "-", script);
+    c.read(|o| o.contains("mellifer-pid"));
+    assert_eq!(end(home, "a-1"), Some(0));
+    let (out, code) = c.read(|_| false);
+    assert_eq!((out.as_str(), code), ("stopped\n", Some(5)));
+    // Stopped before the box had it: it doesn't begin any more.
+    assert_eq!(end(home, "b-1"), Some(0));
+    assert_eq!(gone(home, "b-1", "echo no"), frame::OVER);
+    // The number is another program's by now.
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let script = format!("echo \"mellifer-pid {} 1\"; sleep 60", other.id());
+    let mut c = Conn::new(home, "c-1", "0", "-", &script);
+    c.read(|o| o.contains("mellifer-pid"));
+    assert_eq!(end(home, "c-1"), Some(0));
+    assert!(other.try_wait().unwrap().is_none(), "nobody ended it");
+    other.kill().unwrap();
+    other.wait().unwrap();
+    // One that doesn't hear it is said to go on.
+    let script = "trap '' INT; echo \"mellifer-pid $$ $$\"; \
+                  n=0; while [ $n -lt 200 ]; do n=$((n+1)); sleep 0.1; done";
+    let mut c = Conn::new(home, "d-1", "0", "-", script);
+    c.read(|o| o.contains("mellifer-pid"));
+    assert_eq!(end(home, "d-1"), Some(3));
 }
 
 #[test]

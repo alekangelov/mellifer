@@ -1,0 +1,4 @@
+# The Windows programs bring the C library with them: a clean PC has no
+# VCRUNTIME140.dll, and without it none of them starts.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

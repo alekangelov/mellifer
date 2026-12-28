@@ -1,0 +1,276 @@
+# Makes everything people download, for a tag like v0.2.0, as a *draft*
+# release: nobody sees it, and no app gets it, until you publish it by hand.
+# Started by hand it only builds; the files are then under "Artifacts".
+# What the secrets are, where they come from, and what has to be set in GitHub:
+# docs/RELEASE.md.
+#
+# Actions of others are named by commit: a tag can be moved to something else.
+# Nothing is signed before the tests of this very commit have passed and
+# somebody has approved it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on the main branch
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/${{ github.event.repository.default_branch }}" ||
+            { echo "::error::The tag isn't on the main branch"; exit 1; }
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          have=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$have" ] || { echo "::error::Cargo.toml says $have"; exit 1; }
+
+  # On macOS, Windows and Linux.
+  tests:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  box:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: sh scripts/box-helper.sh target/release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: box-helpers
+          path: target/release/box
+          if-no-files-found: error
+      # Made here, so that the job with the key builds nothing.
+      - run: cargo build --release --locked -p mellifer-update --bin mellifer-release --features release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tool
+          path: target/release/mellifer-release
+          if-no-files-found: error
+
+  # The service for boxes that stay on: C in it, so each kind on its own.
+  box-service:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: sh scripts/box-service.sh target/release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: box-service-${{ matrix.arch }}
+          path: target/release/box
+          if-no-files-found: error
+
+  packages:
+    needs: [box, box-service, tests]
+    # Has the certificates of Microsoft and Apple. A build by hand has none.
+    environment: ${{ github.ref_type == 'tag' && 'code-signing' || 'unsigned' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x86_64 }
+          - { os: macos-latest, name: macos-aarch64, target: aarch64-apple-darwin }
+          - { os: macos-latest, name: macos-x86_64, target: x86_64-apple-darwin }
+          # The oldest one, so that it runs on systems with an older libc too.
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-aarch64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      BOX_HELPERS: box-helpers
+      # A secret can't be asked for in an `if`.
+      AZURE: ${{ secrets.AZURE_CLIENT_ID != '' }}
+      APPLE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: box-*
+          path: box-helpers
+          merge-multiple: true
+      - run: sh scripts/package.sh build
+
+      # ---- Windows
+      - name: Sign the programs
+        if: runner.os == 'Windows' && env.AZURE == 'true'
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}/dist/stage
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      # ---- macOS
+      - name: Sign the app, and have Apple check it
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: sh scripts/sign-mac.sh app
+
+      - run: sh scripts/package.sh pack
+
+      - name: Sign the installer
+        if: runner.os == 'Windows' && env.AZURE == 'true'
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/dist/Mellifer-Setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign the disk image
+        if: runner.os == 'macOS' && env.APPLE == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: sh scripts/sign-mac.sh dmg
+
+      # What we made has to work, not only be there.
+      - name: Install it, look, uninstall it
+        if: runner.os == 'Windows'
+        run: |
+          export MELLIFER_HOME="$RUNNER_TEMP/home"
+          dir="$(cygpath -w "$RUNNER_TEMP/M")"
+          dist/Mellifer-Setup.exe --quiet --no-open --dir "$dir"
+          "$RUNNER_TEMP/M/bin/mellifer.exe" --version
+          "$RUNNER_TEMP/M/mellifer-setup.exe" uninstall --quiet
+          test ! -e "$RUNNER_TEMP/M/versions"
+      - name: Install it, look, uninstall it
+        if: runner.os == 'Linux'
+        run: |
+          sudo dpkg -i dist/mellifer_*.deb
+          mellifer --version && melliferd --version
+          sudo dpkg -r mellifer
+          mkdir t && tar -xzf dist/mellifer-*-linux-*.tar.gz -C t
+          t/*/mellifer-setup --quiet
+          ~/.local/bin/mellifer --version
+          ~/.local/share/mellifer/current/mellifer-setup uninstall --quiet
+          test ! -e ~/.local/bin/mellifer
+      - name: Look at the app
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict dist/stage/Mellifer.app
+          dist/stage/Mellifer.app/Contents/MacOS/mellifer --version
+
+      - run: rm -rf dist/stage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  # The only job that sees the update key. It has no other task, builds
+  # nothing and can't write to the repository.
+  sign:
+    if: github.ref_type == 'tag'
+    needs: [packages, tests]
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      KEY: ${{ secrets.MELLIFER_RELEASE_KEY != '' }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tool
+          path: tool
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: all
+          pattern: "{windows,macos,linux}-*"
+          merge-multiple: true
+      - name: Sign what the app looks at
+        if: env.KEY == 'true'
+        env:
+          MELLIFER_RELEASE_KEY: ${{ secrets.MELLIFER_RELEASE_KEY }}
+        run: chmod +x tool/mellifer-release && tool/mellifer-release sign all
+      - name: No key, no updates
+        if: env.KEY != 'true'
+        run: |
+          echo "::warning::No MELLIFER_RELEASE_KEY, so no update.json. Installed apps won't see this release."
+          echo "This release has no update.json: there was no key to sign it with." > all/NO-UPDATES.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed
+          path: |
+            all/update.json
+            all/NO-UPDATES.txt
+          if-no-files-found: error
+
+  draft:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: all
+          pattern: "{windows,macos,linux}-*"
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed
+          path: all
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          rm -f all/NO-UPDATES.txt
+          cd all && sha256sum * > SHA256SUMS && cd ..
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "Mellifer ${GITHUB_REF_NAME#v}" all/*

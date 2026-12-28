@@ -56,7 +56,7 @@ fn works(can: &Can) -> Vec<&'static str> {
         (can.images, "Images"),
         (can.pdfs, "PDFs"),
         (can.commands, "Commands"),
-        (can.asks, "Asks before it acts"),
+        (can.asks, "Asks first"),
         (can.cost, "Says what it costs"),
         (can.crew, "Crews"),
         (can.second_look, "Second look"),

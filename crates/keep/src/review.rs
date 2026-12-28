@@ -17,7 +17,7 @@ use crate::prove::{self, Ask, Look};
 use crate::shelf::Shelf;
 use crate::snap::Taken;
 use crate::undo::{self, Outcome};
-use crate::{edit, frame, snap};
+use crate::{edit, frame, ship, snap};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -226,6 +226,10 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<(String, String)> {
             head(outcome(undo::undo(&expand(dir), &store, id, &w)?))
         }
         ["redo", id, new] => head(outcome(undo::redo(&store, id, new)?)),
+        ["copy", rest @ ..] => {
+            let r = crate::copy::serve(rest, || read_asked(&mut stdin))?;
+            Ok(("copy".into(), r))
+        }
         ["is-done", id] => head(&undo::is_done(&store, id)?.to_string()),
         ["commit", dir, old, new, seen] => {
             let t = read_asked(&mut stdin)?;
@@ -241,14 +245,68 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<(String, String)> {
                 seen: seen.trim_start_matches('-').into(),
             };
             match commit::make(&expand(dir), &shelf(), &wish)? {
-                Made::Commit { id, runs, left } => {
-                    let left = left.iter().map(|n| n.replace('\n', " "));
-                    let left = left.collect::<Vec<_>>().join("\n");
-                    Ok((format!("commit {id}"), format!("{runs}\0{left}")))
+                Made::Commit {
+                    id,
+                    runs,
+                    left,
+                    more,
+                    lost,
+                    untidy,
+                } => {
+                    let list = |all: Vec<String>| {
+                        let all = all.iter().map(|n| n.replace('\n', " "));
+                        all.collect::<Vec<_>>().join("\n")
+                    };
+                    let (left, more, lost) = (list(left), list(more), list(lost));
+                    let rest = format!("{runs}\0{left}\0{more}\0{lost}\0{untidy}");
+                    Ok((format!("commit {id}"), rest))
                 }
                 Made::Changed => head("changed"),
                 Made::Look(l, print) => Ok((format!("look {print}"), l.join("\n"))),
             }
+        }
+        // An argument that is empty gets lost on the way, so each has a sign
+        // in front.
+        ["ship-state", dir, remote] => {
+            let t = read_asked(&mut stdin)?;
+            let ask = ship::Ask::read(&t).ok_or("the question makes no sense")?;
+            let s = ship::state(&expand(dir), remote.strip_prefix('+'), &ask)?;
+            say(out, HEAD, b"state").map_err(|e| e.to_string())?;
+            for p in s.text().chunks(PIECE) {
+                say(out, frame::OUT, p).map_err(|e| e.to_string())?;
+            }
+            Ok(Default::default())
+        }
+        ["ship-closed", dir, old, new] => {
+            let all = ship::read_closed(&read_asked(&mut stdin)?);
+            let (lines, unread) = ship::closed(&expand(dir), &shelf(), (old, new), &all)?;
+            say(out, HEAD, b"closed").map_err(|e| e.to_string())?;
+            for p in ship::found_text(&lines, &unread).chunks(PIECE) {
+                say(out, frame::OUT, p).map_err(|e| e.to_string())?;
+            }
+            Ok(Default::default())
+        }
+        ["ship-branch", dir, name, at] => {
+            let made = ship::branch(
+                &expand(dir),
+                name.trim_start_matches('+'),
+                at.strip_prefix('+'),
+            )?;
+            head(&made.to_string())
+        }
+        ["ship-push", dir] => {
+            let t = read_asked(&mut stdin)?;
+            let w = ship::Push::read(&t).ok_or("the question makes no sense")?;
+            let sent = ship::push(&expand(dir), &w)?;
+            let (kind, said) = sent.text();
+            Ok((kind.into(), said.into()))
+        }
+        ["gh"] => {
+            let t = read_asked(&mut stdin)?;
+            let (args, input) = ship::read_gh(&t).ok_or("the question makes no sense")?;
+            let gh = ship::gh("gh".as_ref(), &expand("~"), &args, input)?;
+            let err = gh.err.replace('\0', " ");
+            Ok((format!("gh {}", gh.ok), format!("{err}\0{}", gh.out)))
         }
         ["prove", dir, old, new] => {
             let dir = expand(dir);

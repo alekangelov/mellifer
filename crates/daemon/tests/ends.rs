@@ -14,12 +14,14 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 mod fake;
 
+/// With a file `slow` it waits before it says anything: an answer is over at
+/// its result, and then there is nothing to stop.
 fn fake_claude(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let rules = [
-            ("", "show say.jsonl".into()),
             ("", "wait-if slow 3000".into()),
+            ("", "show say.jsonl".into()),
         ];
         fake::claude(dir, &rules)
     }
@@ -28,7 +30,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
         let p = dir.join("claude");
         std::fs::write(
             &p,
-            "#!/bin/sh\nd=$(dirname \"$0\")\ncat \"$d/say.jsonl\"\n[ -e \"$d/slow\" ] && exec sleep 3\nexit 0\n",
+            "#!/bin/sh\nl=; case \"$*\" in *--input-format*) while read -r l; do case \"$l\" in *'\"type\":\"user\"'*) break;; esac; done;; esac; set -- \"$* $l\"\nd=$(dirname \"$0\")\n[ -e \"$d/slow\" ] && exec sleep 3\ncat \"$d/say.jsonl\"\nexit 0\n",
         )
         .unwrap();
         runnable(&p);
@@ -62,6 +64,8 @@ fn env() -> Env {
         auto_ports: false,
     })
     .unwrap();
+    // The fake one ends after one answer: it must not pass for a ready one.
+    d.keep_ready(0, Duration::ZERO);
     Env { d, tmp }
 }
 

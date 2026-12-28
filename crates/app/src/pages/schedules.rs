@@ -17,9 +17,18 @@ use crate::library_sheets::{self as sheets, moment, now, switch, when_text};
 use crate::projects::session_key;
 use crate::view::{MainView, clipped};
 
-const MISSED: &str = "They are sent while this computer is on and awake, also with this window \
-                      closed. If a time was missed, it is sent once when Mellifer is back. Three \
+const MISSED: &str = "If a time was missed, it is sent once when Mellifer is back. Three \
                       failures in a row turn a schedule off.";
+
+fn when() -> String {
+    let when = match crate::home::here() {
+        Some(b) => format!("They are sent on {b}, also while this computer is off."),
+        None => "They are sent while this computer is on and awake, also with this window \
+                 closed."
+            .into(),
+    };
+    format!("{when} {MISSED}")
+}
 
 fn new_button(kind: BtnKind, cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
     button_sm(kind)
@@ -160,7 +169,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .w_full()
         .max_w(px(920.))
         .mx_auto()
-        .child(para(MISSED, MUTE).mb(px(10.)))
+        .child(para(when(), MUTE).mb(px(10.)))
         .child(list);
     page.child(top("Schedules", None, new_button(BtnKind::Default, cx)))
         .child(rank("schedules").child(col))

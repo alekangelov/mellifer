@@ -29,6 +29,15 @@ const NEED: &str = "mellifer-need ";
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// No answer for this long: the connection is dead, whatever ssh thinks.
 const DEAD: Duration = Duration::from_secs(12);
+/// How long the box's first word may take. A login can wait for a name server
+/// or a slow start-up file, and ssh itself finds out within 45 s that nobody
+/// is there, and says why: this is for the one that never does. Putting the
+/// helper on the box is a call of its own, see [`INSTALL`].
+const FIRST_WORD: Duration = Duration::from_secs(60);
+/// How long the helper may take to get there: a megabyte or two over a bad line.
+const INSTALL: Duration = Duration::from_secs(300);
+/// The same for a word that is said in passing ([`until_connected`]).
+const IN_PASSING: Duration = Duration::from_secs(60);
 /// Input goes in pieces, so a ping gets between them.
 const CHUNK: usize = 64 << 10;
 
@@ -37,6 +46,11 @@ pub const EXIT_GONE: i32 = 98;
 /// The exit code of a terminal's link when the helper doesn't run on the box:
 /// a real `ssh -t` does better there than pipes can.
 pub const EXIT_PLAIN: i32 = 97;
+/// Why it ended with [`EXIT_GONE`]. It may have done something in these.
+pub const RESTARTED: &str = "the box was restarted while this was running";
+pub const OVER: &str = "this ended while nobody was connected to the box";
+/// In this one it certainly never began.
+pub const NEVER: &str = "the box never got this";
 /// ssh's own exit code when it could not connect.
 pub const EXIT_SSH: i32 = 255;
 
@@ -47,6 +61,36 @@ pub const TALK_END: u8 = 4;
 pub const LOST: &str = "mellifer-link: lost";
 pub const BACK: &str = "mellifer-link: back";
 
+/// For `sh` on a box: end what runs there as `id`, and see to it that it never
+/// begins if it didn't yet. Exit code 3: it goes on all the same.
+pub fn end_script(id: &str) -> String {
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+        .collect();
+    // The agent's number is in its first line. It may be another program's by
+    // now: only one whose parent holds `id` is told.
+    format!(
+        r#"umask 077; m="$HOME/.mellifer"; d="$m/held/{id}"
+mkdir -p "$m/over" && : > "$m/over/{id}" || exit 4
+[ -d "$d" ] || exit 0
+n=0
+while [ $n -lt 60 ]; do
+p=$(head -c 4096 "$d/log.0" 2>/dev/null | LC_ALL=C tr -c 'a-z0-9 -' '\n' |
+sed -n 's/^.*mellifer-pid \([0-9][0-9]*\).*/\1/p' | head -n 1)
+if [ -n "$p" ]; then
+q=$(sed -n 's/^PPid:[^0-9]*//p' "/proc/$p/status" 2>/dev/null)
+cat "/proc/${{q:-none}}/cmdline" 2>/dev/null | tr '\000' ' ' | grep -q -- "/held/{id} " || exit 0
+[ -z "$told" ] || [ $n -eq 30 ] && kill -INT "$p" 2>/dev/null
+told=y
+elif [ $n -ge 25 ]; then exit 0
+fi
+n=$((n+1)); sleep 0.2 2>/dev/null || sleep 1
+done
+exit 3"#
+    )
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -56,10 +100,19 @@ pub fn helper_dir() -> PathBuf {
     std::env::var_os("MELLIFER_BOX_HELPERS").map_or_else(
         || {
             let me = std::env::current_exe().unwrap_or_default();
-            me.with_file_name("box")
+            helpers_beside(&me)
         },
         PathBuf::from,
     )
+}
+
+/// The same for another program of ours. In a Mac app only programs of the
+/// Mac may lie beside programs, so they are among its resources.
+pub fn helpers_beside(program: &Path) -> PathBuf {
+    match program.parent() {
+        Some(d) if d.ends_with("Contents/MacOS") => d.with_file_name("Resources").join("box"),
+        _ => program.with_file_name("box"),
+    }
 }
 
 /// The helper file for what `uname -sm` said.
@@ -203,17 +256,25 @@ impl Spec {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        if let Some(mut i) = c.stdin.take() {
+        let (to, said) = (c.stdin.take(), c.stderr.take().map(listen));
+        let ssh = Arc::new(Stop::default());
+        ssh.has(c);
+        let _in_time = ssh.stop_after(INSTALL);
+        if let Some(mut i) = to {
             // ssh says why it ended early.
             let _ = i.write_all(&bytes);
         }
-        let out = finish(c)?;
-        if out.status.success() {
+        if ssh.wait() == 0 {
             return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(20));
+        let said = said.map(|s| lock(&s).trim().to_string());
+        let why = match ssh.asked() {
+            true => "it took too long".into(),
+            false => said.unwrap_or_default(),
+        };
         Err(io::Error::other(format!(
-            "couldn't put Mellifer's helper on the box: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "couldn't put Mellifer's helper on the box: {why}"
         )))
     }
 }
@@ -322,6 +383,38 @@ impl Stop {
     pub fn asked(&self) -> bool {
         self.asked.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn has(&self, ssh: Child) {
+        *lock(&self.ssh) = Some(ssh);
+        if self.asked() {
+            self.stop();
+        }
+    }
+
+    /// [`Stop::stop`] after `most`, unless what this gives back is dropped
+    /// before.
+    fn stop_after(self: &Arc<Self>, most: Duration) -> Sender<()> {
+        let (in_time, wait) = channel();
+        let s = self.clone();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(most) == Err(RecvTimeoutError::Timeout) {
+                s.stop();
+            }
+        });
+        in_time
+    }
+
+    /// Until it ended: its exit code. It can be stopped meanwhile.
+    fn wait(&self) -> i32 {
+        loop {
+            match lock(&self.ssh).as_mut().map(Child::try_wait) {
+                Some(Ok(Some(s))) => return s.code().unwrap_or(EXIT_SSH),
+                Some(Ok(None)) => {}
+                _ => return EXIT_SSH,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// Like [`call`], for more than a few words: `with` gets the command's input
@@ -351,10 +444,7 @@ pub fn talk<T>(
             return Err(Trouble::Said("no pipes".into()));
         };
         let said = listen(err);
-        *lock(&stop.ssh) = Some(ssh);
-        if stop.asked() {
-            stop.stop();
-        }
+        stop.has(ssh);
         let r = with(to, from);
         let mut ssh = lock(&stop.ssh).take();
         let code = match (&r, &mut ssh) {
@@ -508,8 +598,14 @@ fn read_input(term: bool, talk: bool, input: &Mutex<Input>) {
             }
             Ok(n) if n > 0 => lock(input).add(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // Nobody is there to talk to it. What it does goes on.
-            _ if talk => std::process::exit(0),
+            // Nobody is there to talk to it. What it does goes on, and our
+            // ssh doesn't: one that hangs would stay for ever.
+            _ if talk => {
+                if let Some(ssh) = lock(&NOW).take() {
+                    ssh.stop();
+                }
+                std::process::exit(0)
+            }
             _ => break,
         }
     }
@@ -518,9 +614,14 @@ fn read_input(term: bool, talk: bool, input: &Mutex<Input>) {
     i.send(frame::END, i.end_at().to_le_bytes().to_vec());
 }
 
+/// The ssh of the last try to connect.
+static NOW: Mutex<Option<Arc<Stop>>> = Mutex::new(None);
+
 /// How a try to connect went.
 enum Dial {
     Up(Conn),
+    /// ssh said nothing for too long. The box may have the command or not.
+    Silent,
     /// The box is not one the helper runs on.
     Plain,
     /// ssh ended; what it said, and its exit code.
@@ -528,16 +629,23 @@ enum Dial {
 }
 
 struct Conn {
-    ssh: Child,
+    ssh: Arc<Stop>,
     frames: Receiver<(u8, Vec<u8>)>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
         // Only our ssh. The box's side ends with it, the holder doesn't.
-        let _ = self.ssh.kill();
-        let _ = self.ssh.wait();
+        self.ssh.stop();
+        self.ssh.wait();
     }
+}
+
+/// [`FIRST_WORD`], or less for a test.
+fn first_word() -> Duration {
+    let ms = std::env::var("MELLIFER_FIRST_WORD_MS").ok();
+    ms.and_then(|ms| ms.parse().ok())
+        .map_or(FIRST_WORD, Duration::from_millis)
 }
 
 /// The most a command on a box may answer. A box can say anything, and what
@@ -612,8 +720,22 @@ fn dial(s: &Spec, version: &str, from: &str, input: &Mutex<Input>) -> io::Result
             return Err(io::Error::other("no pipes"));
         };
         let said = listen(err);
+        let stop = Arc::new(Stop::default());
+        stop.has(ssh);
+        *lock(&NOW) = Some(stop.clone());
         let mut other = Vec::new();
-        if frame::find_hello(&mut out, &mut other)? {
+        let in_time = stop.stop_after(first_word());
+        let hello = frame::find_hello(&mut out, &mut other);
+        drop(in_time);
+        if stop.asked() {
+            stop.wait();
+            return Ok(Dial::Silent);
+        }
+        if hello.is_err() {
+            stop.stop();
+            stop.wait();
+        }
+        if hello? {
             let (to, wanted) = channel::<(u8, Vec<u8>)>();
             std::thread::spawn(move || {
                 for (k, d) in wanted {
@@ -634,10 +756,10 @@ fn dial(s: &Spec, version: &str, from: &str, input: &Mutex<Input>) -> io::Result
                     }
                 }
             });
-            return Ok(Dial::Up(Conn { ssh, frames }));
+            return Ok(Dial::Up(Conn { ssh: stop, frames }));
         }
         drop(inp);
-        let code = ssh.wait()?.code().unwrap_or(EXIT_SSH);
+        let code = lock(&stop.ssh).as_mut().map_or(EXIT_SSH, ended);
         std::thread::sleep(Duration::from_millis(20));
         let other = String::from_utf8_lossy(&other).into_owned();
         let need = other.lines().find_map(|l| l.strip_prefix(NEED));
@@ -686,9 +808,24 @@ struct Teller {
     /// A line of output is not finished: ours would land inside it.
     mid_line: bool,
     lost: bool,
+    /// The box has it: from the first connection on, or from before.
+    taken: bool,
 }
 
 impl Teller {
+    /// The box has the command: it isn't sent a second time from here on.
+    fn taken(&mut self) {
+        if !std::mem::replace(&mut self.taken, true) && !self.term {
+            self.say("taken");
+        }
+    }
+
+    fn say(&self, state: &str) {
+        let mut o = io::stdout();
+        let _ = writeln!(o, r#"{{"type":"mellifer_link","state":"{state}"}}"#);
+        let _ = o.flush();
+    }
+
     fn state(&mut self, lost: bool) {
         if self.lost == lost || (!self.term && self.mid_line) {
             return;
@@ -697,10 +834,12 @@ impl Teller {
         if self.term {
             eprintln!("{}", if lost { LOST } else { BACK });
         } else {
-            let state = if lost { "lost" } else { "back" };
-            let mut o = io::stdout();
-            let _ = writeln!(o, r#"{{"type":"mellifer_link","state":"{state}"}}"#);
-            let _ = o.flush();
+            self.say(match lost {
+                true if self.taken => "lost",
+                // Nothing of it got there, as far as is known.
+                true => "unsent",
+                false => "back",
+            });
         }
     }
 }
@@ -724,6 +863,31 @@ fn rest(d: Duration) {
     }
 }
 
+/// Whether what ssh said is about the way to the box, which can be there again
+/// the next moment, and not about who may in.
+fn may_pass(why: &str) -> bool {
+    [
+        "Connection refused",
+        "Connection reset",
+        "Connection closed",
+        "Connection timed out",
+        "Connection abort",
+        "Operation timed out",
+        "Broken pipe",
+        "No route to host",
+        "Network is unreachable",
+        "Network is down",
+        "Host is down",
+        "not responding",
+        "Could not resolve hostname",
+        "banner exchange",
+        "kex_exchange_identification",
+        "Unknown error",
+    ]
+    .iter()
+    .any(|w| why.contains(w))
+}
+
 fn keep(s: &Spec) -> io::Result<i32> {
     let version = version(&s.helpers);
     let input = Arc::new(Mutex::new(Input {
@@ -739,6 +903,7 @@ fn keep(s: &Spec) -> io::Result<i32> {
         term: s.term,
         mid_line: false,
         lost: false,
+        taken: s.script.is_empty(),
     };
     // Where we are in the log, once the box said.
     let mut at: Option<u64> = s.from.parse().ok();
@@ -757,7 +922,24 @@ fn keep(s: &Spec) -> io::Result<i32> {
             }
             Ok(Dial::Plain) if !known && s.term => return Ok(EXIT_PLAIN),
             Ok(Dial::Plain) if !known => return plain(s, &input),
-            Ok(Dial::Plain) => return Ok(EXIT_GONE),
+            Ok(Dial::Plain) => {
+                eprintln!("{OVER}");
+                return Ok(EXIT_GONE);
+            }
+            // Asked again under the same name, which the box takes only once.
+            Ok(Dial::Silent) => {
+                known = true;
+                tell.state(true);
+                continue;
+            }
+            // A chat's message waits here. A crew goes on elsewhere, and a
+            // terminal says what is wrong.
+            Ok(Dial::Failed(why, code))
+                if !known && s.talk && code == EXIT_SSH && may_pass(&why) =>
+            {
+                tell.state(true);
+                continue;
+            }
             Ok(Dial::Failed(why, code)) if !known => {
                 eprintln!("{why}");
                 return Ok(code);
@@ -808,6 +990,7 @@ fn keep(s: &Spec) -> io::Result<i32> {
                         at = Some(pos);
                         i.again();
                         drop(i);
+                        tell.taken();
                         tell.state(false);
                     }
                 }
@@ -829,13 +1012,13 @@ fn keep(s: &Spec) -> io::Result<i32> {
                 }
                 frame::GONE => {
                     let why = String::from_utf8_lossy(&d);
-                    eprintln!(
-                        "{}",
-                        match why.trim() {
-                            "" => "the box was restarted while this was running",
-                            w => w,
-                        }
-                    );
+                    let why = match &d[..] {
+                        frame::NEVER => NEVER,
+                        frame::OVER => OVER,
+                        _ if why.trim().is_empty() => RESTARTED,
+                        _ => why.trim(),
+                    };
+                    eprintln!("{why}");
                     return Ok(EXIT_GONE);
                 }
                 _ => {}
@@ -858,10 +1041,17 @@ pub fn until_connected(ssh: PathBuf, args: Vec<String>) {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            match mellifer_sys::quiet(&mut c).status() {
-                Ok(s) if s.code() == Some(EXIT_SSH) => rest(wait_before(n + 1)),
-                _ => return,
+            let Ok(c) = mellifer_sys::quiet(&mut c).spawn() else {
+                return;
+            };
+            let ssh = Arc::new(Stop::default());
+            ssh.has(c);
+            let _in_time = ssh.stop_after(IN_PASSING);
+            let code = ssh.wait();
+            if code != EXIT_SSH && !ssh.asked() {
+                return;
             }
+            rest(wait_before(n + 1));
         }
     });
 }

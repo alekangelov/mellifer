@@ -17,7 +17,9 @@ const MAX_PATH: usize = 4000;
 /// Of a file, or of what a tool said.
 const MAX_TEXT: usize = 400_000;
 /// Of a file, in a question: those are asked for every second.
-const MAX_ASKED: usize = 8000;
+const MAX_ASKED: usize = 40_000;
+/// Files in a question.
+const MAX_FILES: usize = 20;
 const MAX_PATHS: usize = 100;
 
 /// One tool call as far as it is known.
@@ -496,7 +498,9 @@ pub fn ask(id: String, agent: Agent, tool: &Tool, p: &Value) -> Ask {
         Some(t) => clean::line(t, MAX_TITLE),
         None => tool.title(),
     };
-    let edits = tool.edits().into_iter().map(|e| {
+    let edits: Vec<Edit> = tool.edits();
+    let many = edits.len() > MAX_FILES;
+    let edits = edits.into_iter().take(MAX_FILES).map(|e| {
         let short = |s: &str| s.chars().take(MAX_ASKED).collect::<String>();
         let long = |s: &str| s.len() > MAX_ASKED;
         FileEdit {
@@ -504,8 +508,10 @@ pub fn ask(id: String, agent: Agent, tool: &Tool, p: &Value) -> Ask {
             cut: long(&e.new) || e.old.as_deref().is_some_and(long),
             old: e.old.as_deref().map(short),
             new: short(&e.new),
+            everywhere: false,
         }
     });
+    let edits: Vec<FileEdit> = edits.collect();
     let paths = tool.paths();
     let mut choices: Vec<Choice> = Vec::new();
     for o in p["options"].as_array().into_iter().flatten().take(20) {
@@ -535,6 +541,10 @@ pub fn ask(id: String, agent: Agent, tool: &Tool, p: &Value) -> Ask {
             .collect::<Vec<_>>()
             .join("\n")
     });
+    let mut cut = command
+        .as_ref()
+        .is_some_and(|c| c.chars().count() > MAX_COMMAND);
+    cut |= many || paths.len() > MAX_PATHS || edits.iter().any(|e| e.cut);
     let mut detail = clean::exact(&clean::prose(&said), 4000);
     if let Some(dir) = subject["cwd"].as_str() {
         detail = format!("In {}\n{detail}", clean::exact(dir, MAX_PATH));
@@ -543,11 +553,14 @@ pub fn ask(id: String, agent: Agent, tool: &Tool, p: &Value) -> Ask {
     if command.is_none() && paths.is_empty() && detail.is_empty() {
         let raw = tool.get("rawInput");
         if !raw.is_null() {
-            detail = clean::exact(&raw.to_string(), 4000);
+            let raw = raw.to_string();
+            cut |= raw.chars().count() > 4000;
+            detail = clean::exact(&raw, 4000);
         }
     }
     Ask {
         question: Question {
+            goal: None,
             id,
             session: 0,
             chat: String::new(),
@@ -561,10 +574,16 @@ pub fn ask(id: String, agent: Agent, tool: &Tool, p: &Value) -> Ask {
                 .take(MAX_PATHS)
                 .map(|p| clean::exact(p, MAX_PATH))
                 .collect(),
-            edits: edits.take(20).collect(),
+            edits,
             outside: true,
             choices,
             at: 0,
+            shell: String::new(),
+            folder: String::new(),
+            machine: String::new(),
+            cut,
+            careful: false,
+            reasons: false,
         },
         plain,
         paths,

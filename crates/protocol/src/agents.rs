@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Id;
 pub use mellifer_core::agents::{AgentHere, AgentInfo, Can, How, OwnAgent};
-pub use mellifer_core::asks::{AskKind, Choice, FileEdit, Means, Question};
+pub use mellifer_core::asks::{Allowed, AskKind, Choice, FileEdit, Means, Question};
 
 /// Every agent, built in and the user's own, and whether it is there: on
 /// this computer, or on the box of a project. Starts none of them.
@@ -22,8 +22,23 @@ pub const TEST: &str = "agents.test";
 /// own instead of the shell. [`AgentOpenParams`] → `Session`, with the
 /// command in `Session::run`.
 pub const OPEN: &str = "agents.open";
+/// Take back what the user allowed a project's files to start.
+/// [`FolderParams`] → whether there was anything.
+pub const FORGET_STARTS: &str = "project.forget_starts";
+/// What the user allowed there. [`FolderParams`] → `Vec<`[`AllowedStarts`]`>`,
+/// the newest first.
+pub const ALLOWED_STARTS: &str = "project.allowed_starts";
+/// `AnswerParams::by` of the app and of the command line.
+pub const BY_APP: &str = "app";
+pub const BY_CLI: &str = "cli";
+pub use mellifer_core::asks::START;
 /// Answer a question of `StatusInfo::questions`. [`AnswerParams`].
 pub const ANSWER: &str = "session.answer";
+/// What the user allowed for good in a project. [`AllowedParams`] →
+/// `Vec<`[`Allowed`]`>`.
+pub const ALLOWED: &str = "agents.allowed";
+/// Ask about it again. [`ForgetParams`].
+pub const FORGET: &str = "agents.forget_allowed";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentsParams {
@@ -57,12 +72,49 @@ pub struct AgentOpenParams {
     pub sign_in: bool,
 }
 
+/// A folder on this computer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FolderParams {
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AnswerParams {
     /// The chat.
     pub id: Id,
+    /// `Question::goal`: the goal that waits instead of a chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Id>,
     /// `Question::id`
     pub question: String,
     /// `Choice::id`
     pub choice: String,
+    /// Why not, for the agent. Only where `Question::reasons` says so.
+    #[serde(default)]
+    pub reason: String,
+    /// Who answers: [`BY_APP`], [`BY_CLI`]. Nobody checks it.
+    #[serde(default)]
+    pub by: String,
+}
+
+/// One yes to files that can start programs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AllowedStarts {
+    pub at: i64,
+    /// In words, "the app". Empty: not known.
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AllowedParams {
+    pub project_id: Id,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ForgetParams {
+    /// `Allowed::id`
+    pub id: Id,
 }

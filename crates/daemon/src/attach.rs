@@ -13,6 +13,9 @@ use mellifer_protocol::{ChatMessage, files::from_box};
 
 use crate::{Error, Result};
 
+/// The box that is this computer, for files another one sent here. No box can
+/// have that name.
+pub const HERE: &str = "-";
 /// What the agents' APIs take for one image, before base64.
 const MAX_IMAGE: u64 = 3_900_000;
 const MAX_PDF: u64 = 20_000_000;
@@ -93,7 +96,8 @@ pub fn load(m: &ChatMessage, kind: SessionKind, on: Option<&str>) -> Result<(Str
         let name = file_name(path);
         let bad = |why: &str| Error::Invalid(format!("{name}: {why}"));
         if let Some((there, path)) = from_box(path) {
-            if on != Some(there) {
+            // `HERE`: this is a home on a box, and the user's computer sent it.
+            if on != Some(there) && (there != HERE || on.is_some()) {
                 return Err(bad(&format!("it was sent to {there}; attach it again")));
             }
             // Only what `box_files::send` made.

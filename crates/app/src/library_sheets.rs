@@ -14,6 +14,7 @@ use mellifer_core::library::{
     ProjectCommand, ProjectSettings, Prompt, Schedule, When, blanks, fill,
 };
 use mellifer_core::session::{ChatMode, ChatOptions};
+use mellifer_protocol::agents;
 use mellifer_protocol::library::method;
 use mellifer_ui::{BtnKind, button_sm, c, color::*, icon, mono_text, px, rd, sans, text, ts};
 use serde_json::json;
@@ -34,6 +35,11 @@ pub enum Sheet {
         set: ProjectSettings,
         /// What the project's files offer, once they have been read.
         found: Option<Vec<ProjectCommand>>,
+        /// Files that git ignores and a chat's own copy could need.
+        wanted: Vec<String>,
+        /// What the user allowed its files to start was taken back, or there
+        /// was nothing.
+        forgot: Option<bool>,
     },
     /// The file behind a command changed: what it was, and is now.
     Agree {
@@ -56,6 +62,7 @@ pub struct Inputs {
     model: Entity<InputState>,
     cmd_name: Entity<InputState>,
     cmd_line: Entity<InputState>,
+    setup: Entity<InputState>,
     date: Entity<InputState>,
     time: Entity<InputState>,
     every: Entity<InputState>,
@@ -75,6 +82,7 @@ impl Inputs {
             model: mk("The agent's default", window, cx),
             cmd_name: mk("dev server", window, cx),
             cmd_line: mk("npm run dev", window, cx),
+            setup: mk("npm ci", window, cx),
             date: mk("2027-01-31", window, cx),
             time: mk("09:00", window, cx),
             every: mk("2 hours", window, cx),
@@ -92,7 +100,9 @@ impl Inputs {
             },
         )
         .detach();
-        let submits = [&i.name, &i.model, &i.date, &i.time, &i.every, &i.cap];
+        let submits = [
+            &i.name, &i.model, &i.setup, &i.date, &i.time, &i.every, &i.cap,
+        ];
         for s in submits.into_iter().chain(&i.blanks) {
             cx.subscribe_in(s, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -130,6 +140,7 @@ impl Inputs {
             &self.model,
             &self.cmd_name,
             &self.cmd_line,
+            &self.setup,
             &self.date,
             &self.time,
             &self.every,
@@ -200,8 +211,41 @@ pub fn project(v: &mut MainView, id: Id, window: &mut Window, cx: &mut Context<M
     put(&model, set.model.as_deref().unwrap_or(""), window, cx);
     put(&name, "", window, cx);
     put(&line, "", window, cx);
-    let found = None;
-    open(v, Sheet::Project { id, set, found }, cx);
+    let setup = v.inputs.lib.setup.clone();
+    put(&setup, &set.setup, window, cx);
+    let s = Sheet::Project {
+        id,
+        set,
+        found: None,
+        wanted: Vec::new(),
+        forgot: None,
+    };
+    open(v, s, cx);
+    v.act_then(
+        mellifer_protocol::copies::WANTED,
+        json!({"project_id": id}),
+        "wanted",
+        None,
+        move |this, a, _, cx| {
+            let w: mellifer_protocol::copies::Wanted =
+                serde_json::from_value(a.clone()).unwrap_or_default();
+            if let Some(Sheet::Project { id: on, wanted, .. }) = sheet(this)
+                && *on == id
+            {
+                *wanted = w.files;
+            }
+            cx.notify();
+        },
+        cx,
+    );
+    v.load_allowed(id, cx);
+    let here = v.model.fleet.as_ref().and_then(|f| {
+        let mut all = f.projects.iter().map(|p| &p.project);
+        all.find(|p| p.id == id && p.box_name.is_none())
+    });
+    if let Some(path) = here.map(|p| p.path.clone()) {
+        v.load_starts(id, &path, cx);
+    }
     v.act_then(
         method::PROJECT_COMMANDS,
         json!({"id": id}),
@@ -363,6 +407,7 @@ pub fn submit(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>)
             let (id, mut set) = (*id, set.clone());
             set.instructions = body;
             set.model = model.filter(|_| set.agent.is_some());
+            set.setup = read(&i.setup, cx);
             // Typed and not added yet.
             let (n, l) = (read(&i.cmd_name, cx), read(&i.cmd_line, cx));
             if !n.is_empty() || !l.is_empty() {
@@ -630,9 +675,16 @@ pub fn render(v: &MainView, o: &Open, cx: &mut Context<MainView>) -> Div {
             }
             (d, "Put in the message box")
         }
-        Sheet::Project { id, set, found } => {
-            (project_sheet(v, *id, set, found.as_deref(), cx), "Save")
-        }
+        Sheet::Project {
+            id,
+            set,
+            found,
+            wanted,
+            forgot,
+        } => (
+            project_sheet(v, *id, set, found.as_deref(), wanted, *forgot, cx),
+            "Save",
+        ),
         Sheet::Agree { old, now, .. } => agree_sheet(old, now.as_ref()),
         Sheet::Schedule(s, kind) => (schedule_sheet(v, s, *kind, cx), "Save"),
     };
@@ -685,6 +737,8 @@ fn project_sheet(
     id: Id,
     set: &ProjectSettings,
     found: Option<&[ProjectCommand]>,
+    wanted: &[String],
+    forgot: Option<bool>,
     cx: &mut Context<MainView>,
 ) -> Div {
     let i = &v.inputs.lib;
@@ -824,7 +878,104 @@ fn project_sheet(
                  before it runs.",
             ));
     }
+    d = copies_part(v, d, id, set, wanted, cx);
+    if let Some(list) = v.allowed_list(id, cx) {
+        d = d
+            .child(rlab("Agents may always run"))
+            .child(list)
+            .child(hint("You allowed these when an agent asked."));
+    }
+    let here = v.model.fleet.as_ref().and_then(|f| {
+        let mut all = f.projects.iter().map(|p| &p.project);
+        all.find(|p| p.id == id && p.box_name.is_none())
+    });
+    if let Some(p) = here {
+        let path = p.path.clone();
+        d = d.child(rlab("Files that start programs"));
+        if forgot.is_none() {
+            let said = v.starts_said(id, now());
+            d = d.children(said.into_iter().map(hint));
+        }
+        d = d
+            .child(
+                div().mt(px(8.)).flex().child(
+                    button_sm(BtnKind::Default)
+                        .id("forget-starts")
+                        .cursor_pointer()
+                        .child("Ask me again")
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                            let p = json!(agents::FolderParams { path: path.clone() });
+                            let then =
+                                |this: &mut MainView,
+                                 had: &serde_json::Value,
+                                 _: &mut Window,
+                                 cx: &mut Context<MainView>| {
+                                    if let Some(Sheet::Project { forgot, .. }) = sheet(this) {
+                                        *forgot = had.as_bool();
+                                    }
+                                    cx.notify();
+                                };
+                            v.act_then(agents::FORGET_STARTS, p, "forget-starts", None, then, cx);
+                        })),
+                ),
+            )
+            .child(hint(match forgot {
+                None => {
+                    "Takes back what you allowed this project's hooks, servers and scripts to do."
+                }
+                Some(true) => "Taken back. You are asked before the next agent starts here.",
+                Some(false) => "You haven't allowed any files here, so you are asked anyway.",
+            }));
+    }
     d
+}
+
+/// What a chat's own copy of the project gets.
+fn copies_part(
+    v: &MainView,
+    d: Div,
+    id: Id,
+    set: &ProjectSettings,
+    wanted: &[String],
+    cx: &mut Context<MainView>,
+) -> Div {
+    let all = copy_files(set, wanted);
+    let files = (!all.is_empty()).then(|| {
+        crate::copies::file_rows(&all, cx, |v, ix| {
+            if let Some(Sheet::Project { set, wanted, .. }) = sheet(v) {
+                let mut all = copy_files(set, wanted);
+                if let Some(f) = all.get_mut(ix) {
+                    f.1 = !f.1;
+                }
+                set.copy_files = Some(all.into_iter().filter(|f| f.1).map(|f| f.0).collect());
+            }
+        })
+    });
+    d.child(rlab("When a chat gets its own copy"))
+        .child(field(v, &v.inputs.lib.setup).mt(px(8.)))
+        .child(hint(
+            "Runs in each new copy before the chat begins. Leave it empty if nothing is needed.",
+        ))
+        .children(files)
+        .child(
+            div().mt(px(10.)).flex().child(
+                button_sm(BtnKind::Default)
+                    .id("copies-list")
+                    .cursor_pointer()
+                    .child("Show its copies")
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        crate::copies::list(v, id, cx);
+                    })),
+            ),
+        )
+}
+
+/// The files a copy could get, and which do.
+fn copy_files(set: &ProjectSettings, wanted: &[String]) -> Vec<(String, bool)> {
+    let picked = set.copy_files.as_deref().unwrap_or_default();
+    let more = picked.iter().filter(|f| !wanted.contains(f));
+    let all = wanted.iter().chain(more);
+    all.map(|f| (f.clone(), picked.contains(f))).collect()
 }
 
 /// It is known to have no mode that only reads.

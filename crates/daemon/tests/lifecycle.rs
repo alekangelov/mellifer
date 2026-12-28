@@ -94,8 +94,13 @@ fn codex_fixture(name: &str) -> PathBuf {
 /// `fixtures` in turn: the first run gets the first, the next run the next.
 fn fake_codex(dir: &Path, fixtures: &[&str]) {
     let mut body = String::from(
-        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 0.0.0 (fake)'; exit 0; }\n[ \"$1\" = login ] && exit 0\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\ncase $n in\n",
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'codex-cli 0.0.0 (fake)'; exit 0; }\n[ \"$1\" = login ] && exit 0\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$0.count\"\n",
     );
+    // Where it is started. It is never told: it would trust the folder for good.
+    body.push_str(&format!(
+        "echo \"in $(pwd -P)\" >> '{}'\ncase $n in\n",
+        dir.join("codex.log").display()
+    ));
     for (i, f) in fixtures.iter().enumerate() {
         body.push_str(&format!(
             "  {i}) exec python3 '{}' '{}' '{}' \"$@\";;\n",
@@ -223,7 +228,9 @@ fn goal_status(d: &Daemon, id: i64) -> GoalStatus {
 }
 
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..400 {
+    // Only for what never comes: a busy computer can take over 20 s.
+    let begun = std::time::Instant::now();
+    while begun.elapsed() < Duration::from_secs(180) {
         if f() {
             return;
         }
@@ -375,6 +382,11 @@ async fn failed_task_retries_once_then_stops_goal() {
     );
     assert!(workers.iter().all(|r| r.status == RunStatus::Failed));
     assert_eq!(workers[0].error.as_deref(), Some("tests broke"));
+    // Said after the goal's state is written.
+    wait_for("the chat says it", || {
+        chat(&e.d).iter().any(|(_, t)| t.contains("failed twice"))
+    })
+    .await;
     let text: Vec<String> = chat(&e.d).into_iter().map(|(_, t)| t).collect();
     assert!(text.iter().any(|t| t.contains("Retrying once")));
     assert!(text.iter().any(|t| t.contains("failed twice")));
@@ -471,6 +483,33 @@ async fn budget_pauses_goal_and_budget_command_resumes_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_stops_leaves_no_agent_behind() {
+    let e = setup(0.01, "");
+    set_plan(&e.dir, &["SLOW job"]);
+    let srv = start(&e.d);
+    let p = json!({"crew": "web", "text": "slow goal"});
+    let gid = call(&e.d, method::GOAL_CREATE, p)["id"].as_i64().unwrap();
+    let worker = || {
+        let runs = e.d.db(|s| s.runs_for_goal(gid)).unwrap();
+        runs.into_iter().find(|r| r.kind == RunKind::Worker)
+    };
+    wait_for("worker running", || {
+        worker().is_some_and(|w| w.status == RunStatus::Running && w.session_id.is_some())
+    })
+    .await;
+    let agents = || {
+        let mut c = std::process::Command::new("pgrep");
+        let out = c.arg("-f").arg(e.dir.join("claude")).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    };
+    assert_eq!(agents(), 1);
+    e.d.request_shutdown();
+    srv.await.unwrap();
+    assert_eq!(agents(), 0);
+    assert_eq!(worker().unwrap().status, RunStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_commands() {
     let e = setup(0.01, "");
     set_plan(&e.dir, &["SLOW x"]);
@@ -535,6 +574,7 @@ async fn codex_crew_workers_run_through_app_server() {
     assert!(sent.contains("codex task"), "{sent}");
     assert!(sent.contains("You are a worker in a crew"), "{sent}");
     assert!(sent.contains(".mellifer-worktrees/web"), "{sent}");
+    assert!(!sent.contains("\"cwd\""), "{sent}");
 
     // Its events are stored; account notices and deltas are not.
     let evs = e.d.db(|s| s.events(w.id, 0, 100)).unwrap();
@@ -817,7 +857,7 @@ async fn box_run_stops_with_sigint_over_ssh_and_resumes_on_the_same_box() {
     .await;
     assert!((worker().unwrap().cost_usd - 0.02).abs() < 1e-9);
     let log = ssh_log(&e.dir);
-    assert!(log.contains("cmd=kill -INT "), "{log}");
+    assert!(log.contains("kill -INT "), "{log}");
     assert!(!log.contains("TERM"), "{log}");
     // Its worktree stays on the box to resume in.
     assert_eq!(box_worktrees(&e.dir).len(), 1);
@@ -833,6 +873,49 @@ async fn box_run_stops_with_sigint_over_ssh_and_resumes_on_the_same_box() {
     let session = w.session_id.unwrap();
     assert!(files.contains(&format!("resumed-{session}.txt")), "{files}");
     assert!(box_worktrees(&e.dir).is_empty());
+    e.d.request_shutdown();
+    srv.await.unwrap();
+}
+
+/// The service before noted an agent on a box, and its number is another
+/// program's by now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_service_left_on_a_box_is_ended_only_if_it_is_still_that() {
+    let e = setup(0.01, "");
+    let add = json!({"name": "hz1", "destination": "hz1-alias"});
+    acall(&e.d, method::BOX_ADD, add).await;
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    e.d.db(|s| {
+        let r = s.insert_run(&mellifer_store::NewRun {
+            crew_id: s.crews()?[0].id,
+            goal_id: None,
+            kind: RunKind::Worker,
+            agent: mellifer_core::Agent::Claude,
+            title: "left".into(),
+            prompt: "left".into(),
+            attempt: 1,
+            session_id: None,
+        })?;
+        s.set_run_box(r.id, Some("hz1"))?;
+        let was = mellifer_core::remote::BoxProc {
+            pid: other.id(),
+            pgid: None,
+            since: "boot.1".into(),
+        };
+        s.set_remote_proc(r.id, Some(&was))?;
+        s.set_run_status(r.id, RunStatus::Stopped, None)
+    })
+    .unwrap();
+    let srv = start(&e.d);
+    wait_for("the note is gone", || {
+        e.d.db(|s| s.remote_orphans()).unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ended = other.try_wait().unwrap();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(ended, None, "somebody else's program was ended");
     e.d.request_shutdown();
     srv.await.unwrap();
 }
@@ -866,9 +949,10 @@ async fn codex_worker_runs_app_server_on_a_box() {
     let w = runs.iter().find(|r| r.kind == RunKind::Worker).unwrap();
     assert_eq!(w.session_id.as_deref(), Some("thr_worker"));
     assert_eq!(status_info(&e.d).run_box(w.id), Some("cx"));
-    // The thread's cwd is the worktree on the box.
+    // It is started in the worktree on the box.
     let sent = std::fs::read_to_string(e.dir.join("codex.log")).unwrap();
     assert!(sent.contains("boxhome/.mellifer/worktrees"), "{sent}");
+    assert!(!sent.contains("\"cwd\""), "{sent}");
     let branch = e.d.db(|s| s.goal(gid)).unwrap().branch.unwrap();
     let files = sh(&e.origin, &format!("git ls-tree --name-only {branch}"));
     assert!(files.contains("codex-did-it.txt"), "{files}");
@@ -1041,6 +1125,21 @@ async fn ports_forward_through_the_control_master() {
     )
     .await;
     assert_eq!(f["local_port"], 5173);
+    // A click on a link takes the forward there is, or makes one.
+    let click = |port: u16| json!({"name": "hz1", "remote_port": port, "local_port": 0});
+    let f = acall(&e.d, method::BOX_FORWARD, click(3000)).await;
+    assert_eq!(f["local_port"], 8080);
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let f = acall(&e.d, method::BOX_FORWARD, click(port)).await;
+    let local = f["local_port"].as_u64().unwrap() as u16;
+    assert!(local > port && f["auto"] == true, "{f}");
+    acall(
+        &e.d,
+        method::BOX_UNFORWARD,
+        json!({"name": "hz1", "local_port": local}),
+    )
+    .await;
     // A local port is used once.
     assert!(
         api::handle_async(

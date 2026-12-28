@@ -38,7 +38,7 @@ so change rules here. What works, what doesn't and what's next: `docs/STATUS.md`
 |---|---|---|
 | `core` | types, plan schema, budget rules, chat commands, remote quoting | know about GPUI or do I/O |
 | `store` | SQLite schema, migrations, queries | be locked twice in one call path |
-| `protocol` | JSON-RPC types and the client, over `~/.mellifer/d.sock` | |
+| `protocol` | JSON-RPC types and the client, over `~/.mellifer/d.sock`; the lock on the data folder (`service.rs`) | |
 | `daemon` | `melliferd`: scheduler, crews, chats, boxes, merge, proof, PR | know about UI |
 | `runner-claude`, `runner-codex` | start the agent, parse its events, stop it | fail on unknown events |
 | `runner-acp` | the same for every agent that speaks the Agent Client Protocol; hands out its questions | answer a question by itself, offer files or terminals |
@@ -47,6 +47,7 @@ so change rules here. What works, what doesn't and what's next: `docs/STATUS.md`
 | `sys` | everything that differs between macOS, Linux and Windows | |
 | `keep` | what runs on boxes: the holder, the link, carrying a folder's work | depend on more than std, rustix and `sys` |
 | `cli` | the `mellifer` command | |
+| `update` | installing, updating, going back, uninstalling; the tool that packs and signs releases | take anything unsigned or older; end work without noting it (`daemon/src/pause.rs`) |
 | `ui` | colours, fonts, radii and shared parts, matching docs/prototype.html | |
 | `app` | the GPUI app | reach the daemon except through `protocol` |
 
@@ -55,7 +56,7 @@ so change rules here. What works, what doesn't and what's next: `docs/STATUS.md`
 In the daemon: `lifecycle.rs` is goal → plan → workers → merge, `exec.rs` one run, `merge.rs`
 merge, proof and PR, `agents.rs` which agents there are, `acp.rs` one answer of a protocol agent and
 its questions, `limits.rs` usage limits, `chats.rs` chats without a crew, `boxes.rs` and
-`ports.rs` ssh. In the app: one file per page in `pages/`, `live.rs` is the daemon connection.
+`ports.rs` ssh, `homes.rs` a whole service of ours on a box. In the app: one file per page in `pages/`, `live.rs` is the daemon connection.
 
 ## Easy to get wrong
 

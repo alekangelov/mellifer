@@ -14,10 +14,12 @@ mod changes;
 mod composer;
 mod composer_ui;
 mod context;
+mod copies;
 mod editor;
 mod feed;
 mod fold;
 mod forms;
+mod home;
 mod inbox;
 mod inspect;
 mod keys;
@@ -26,6 +28,7 @@ mod layout;
 mod library;
 mod library_sheets;
 mod live;
+mod local_links;
 mod looks;
 mod markdown;
 mod model;
@@ -49,6 +52,8 @@ mod term_find;
 mod term_links;
 mod toast;
 mod transfers;
+mod trouble;
+mod updates;
 mod view;
 
 use std::borrow::Cow;
@@ -78,6 +83,7 @@ const ICONS: &[(&str, &[u8])] = embedded!(
     "back",
     "bell",
     "bot",
+    "board",
     "boxes",
     "branch",
     "check",
@@ -273,6 +279,30 @@ fn report_start(
     });
 }
 
+/// What every window of ours needs: parts, fonts and colours.
+fn prepare(cx: &mut App) {
+    components(cx);
+    stage("components");
+    // Not every computer has them, and their stand-ins look nothing alike.
+    if let Err(e) = cx
+        .text_system()
+        .add_fonts(FONTS.map(std::borrow::Cow::Borrowed).to_vec())
+    {
+        eprintln!("could not load the app's fonts: {e:#}");
+    }
+    stage("fonts loaded");
+    let fonts: Vec<SharedString> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    mellifer_ui::init_fonts(&fonts);
+    stage("font names");
+    theme(cx);
+    stage("theme");
+}
+
 fn main() {
     stage("main");
     let args: Vec<String> = std::env::args().collect();
@@ -300,17 +330,32 @@ fn main() {
     // terminal with `--tab terminal`.
     let start_file = arg("--attach").map(std::path::PathBuf::from);
     let start_at: f32 = arg("--at").and_then(|t| t.parse().ok()).unwrap_or(0.);
+    let place = || mellifer_update::Place::here();
+    if let Some(why) = arg(mellifer_update::finish::TROUBLE).filter(|_| !demo) {
+        return trouble::run(why);
+    }
+    // An update that was cut off is put right first. That starts the app again.
+    if !demo && mellifer_update::finish::cut_off(&place()) {
+        let away = args.iter().any(|a| a == "--away");
+        let how = if away { "--away" } else { "--open" };
+        match mellifer_update::finish::hand_over(&place(), &["recover", how]) {
+            Ok(()) => return,
+            Err(e) => eprintln!("mellifer: {e}"),
+        }
+    }
     // Closing the window leaves the app running, so starting it again brings
     // that window back. One app for each Mellifer home.
     #[cfg(windows)]
     if !demo {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        mellifer_protocol::home_dir().hash(&mut h);
-        if !mellifer_sys::first_instance(&format!("{:x}", h.finish())) {
+        let name = mellifer_update::app_name(&mellifer_protocol::home_dir());
+        if !mellifer_sys::first_instance(&name) {
             return;
         }
     }
+    #[cfg(windows)]
+    mellifer_sys::desktop::name_process();
+    // After an update that nobody asked for just now: ready, but not in the way.
+    let away = !demo && args.iter().any(|a| a == "--away");
     // It asks the service while Windows still sets up the graphics.
     let backend = if demo {
         live::Backend::demo()
@@ -324,27 +369,7 @@ fn main() {
     app.on_reopen(shell::reopen);
     app.run(move |cx: &mut App| {
         stage("running");
-        components(cx);
-        stage("components");
-        // Not every computer has them, and their stand-ins look nothing alike.
-        if let Err(e) = cx
-            .text_system()
-            .add_fonts(FONTS.map(std::borrow::Cow::Borrowed).to_vec())
-        {
-            eprintln!("could not load the app's fonts: {e:#}");
-        }
-        stage("fonts loaded");
-        let fonts: Vec<SharedString> = cx
-            .text_system()
-            .all_font_names()
-            .into_iter()
-            .map(SharedString::from)
-            .collect();
-        mellifer_ui::init_fonts(&fonts);
-        stage("font names");
-        theme(cx);
-        stage("theme");
-
+        prepare(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
@@ -353,11 +378,15 @@ fn main() {
                 // and on macOS the traffic lights sit at the top of the
                 // icon rail.
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Mellifer".into()),
+                    title: Some(match home::here().filter(|_| !demo) {
+                        Some(b) => format!("Mellifer on {b}").into(),
+                        None => "Mellifer".into(),
+                    }),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(9.), px(12.))),
                 }),
                 window_min_size: Some(size(px(1100.), px(640.))),
+                show: !(away && cfg!(windows)),
                 #[cfg(feature = "bench")]
                 inactive_frame_interval: None,
                 #[cfg(feature = "bench")]
@@ -372,6 +401,13 @@ fn main() {
                     if !demo {
                         shell::stay_open(window, cx);
                         away::start(&mut v, window, cx);
+                        // The user's own window looks for new versions.
+                        if home::here().is_none() {
+                            updates::start(&mut v, window, cx);
+                        }
+                        if away && cfg!(not(windows)) {
+                            shell::put_away(window, cx);
+                        }
                     }
                     if let Some(p) = start_page {
                         v.go(p, cx);
@@ -421,7 +457,7 @@ fn main() {
             },
         )
         .detach_and_log_err(cx);
-        if !cfg!(feature = "bench") {
+        if !cfg!(feature = "bench") && !away {
             cx.activate(true);
         }
     });

@@ -241,7 +241,9 @@ impl About {
             let plan = self.plan_mode().ok_or(NoPlan)?;
             return Ok((plan != now).then_some(plan));
         }
-        if !only_reads(now) && !never_asks(now) {
+        // One that asks for commands but not for files has a name of its own.
+        let asks = mode != ChatMode::Ask || ASKING.contains(&word(now).as_str());
+        if !only_reads(now) && !never_asks(now) && asks {
             return Ok(None);
         }
         let ids = || self.mode.picks.iter().map(|p| p.id.as_str());
@@ -308,7 +310,11 @@ mod tests {
 
     #[test]
     fn a_mode_for_what_the_user_chose() {
-        use ChatMode::{Edit, Plan};
+        use ChatMode::{Ask, Edit, Plan};
+        let a = modes("auto-edit", &["default", "auto-edit"]);
+        assert_eq!(a.mode_for(Edit), Ok(None));
+        assert_eq!(a.mode_for(Ask), Ok(Some("default")));
+        assert_eq!(modes("own", &["own"]).mode_for(Ask), Ok(None));
         let a = modes("default", &["default", "yolo", "plan"]);
         assert_eq!(a.mode_for(Plan), Ok(Some("plan")));
         assert_eq!(a.mode_for(Edit), Ok(None));

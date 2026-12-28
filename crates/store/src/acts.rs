@@ -144,6 +144,13 @@ impl Store {
         Ok(())
     }
 
+    /// As if nothing had been noted there.
+    pub fn forget_runs(&self, place: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM review_runs WHERE place=?1", [place])?;
+        Ok(())
+    }
+
     /// The places that begin with `start`, without it.
     pub fn runs_places(&self, start: &str) -> Result<Vec<String>> {
         let mut st = self

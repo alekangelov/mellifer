@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mellifer_sys::spot::{Item, Root, Spot};
 
 use crate::carry::{Change, Git, Temp, words};
+use crate::commit::Lock;
 use crate::moves::{self, Moves};
 use crate::shelf::{names, private};
 use crate::undo::{FORGET, TELL};
@@ -41,6 +42,10 @@ const NONE: &str = "-";
 const DIR: &str = "d";
 /// A program that starts just now has our lock too until it runs.
 const MOMENT: Duration = Duration::from_millis(300);
+/// Files that get their name when they are whole.
+const HALF: [&str; 2] = ["note.new", "state.new"];
+/// The start of the name of a file with what is to be said of git's side.
+const GIT_SAYS: &str = "git-";
 /// In what [`saved`] says.
 const NOW: &str = "in this very moment";
 
@@ -404,7 +409,7 @@ impl<'a> Files<'a> {
         for (n, p) in self.note.pieces.iter().enumerate() {
             if p.was == NONE {
                 match self.is(&p.name).map_err(|e| no(p, e))? {
-                    i if i == NONE => continue,
+                    i if !is_file(&i) => continue,
                     _ => return Err(saved(&p.name)),
                 }
             }
@@ -538,11 +543,15 @@ pub(crate) fn head(g: &Git) -> String {
 }
 
 pub(crate) fn set_head(g: &Git, to: &str) -> Result<()> {
-    let r = match to.strip_prefix("ref: ") {
+    set_head_for(GIT_WAIT, g, to)
+}
+
+fn set_head_for(wait: Duration, g: &Git, to: &str) -> Result<()> {
+    let set = || match to.strip_prefix("ref: ") {
         Some(r) => g.run(&["symbolic-ref", "HEAD", r]),
         None => g.run(&["update-ref", "--no-deref", "HEAD", to]),
     };
-    r.map(|_| ())
+    patient_for(wait, set).map(|_| ())
 }
 
 /// Does the index have what `tree` has, and nothing else?
@@ -570,52 +579,100 @@ fn has(g: &Git, tree: &str) -> bool {
     index == words(&tree).map(|w| one(w, true)).collect::<Vec<_>>()
 }
 
-fn index_same(g: &Git, at: &Path, note: &Note) -> bool {
-    let now = g
-        .dir()
-        .and_then(|d| fs::read(d.join("index")).map_err(text));
-    match note.index {
-        true => now.is_ok() && now.ok() == fs::read(at.join("index")).ok(),
-        false => now.is_err(),
-    }
+/// What is in the index, or in the copy `of` it. Its bytes say less: a mere
+/// `git status` writes new times into it. `all`: with the marks of files.
+fn listed(g: &Git, of: Option<PathBuf>, all: bool) -> Result<Vec<u8>> {
+    let mut g = g.clone();
+    g.index = of;
+    let how = ["ls-files", "-s", "-z", "-v"];
+    g.bytes(&how[..if all { 4 } else { 3 }], b"")
+}
+
+fn index_same(g: &Git, at: &Path, note: &Note, all: bool) -> Result<bool> {
+    let was = match note.index {
+        true => listed(g, Some(at.join("index")), all)?,
+        false => Vec::new(),
+    };
+    Ok(listed(g, None, all)? == was)
 }
 
 /// Is the index as it was, or as the move makes it?
-fn index_ours(g: &Git, at: &Path, note: &Note) -> bool {
-    index_same(g, at, note) || has(g, &note.side.tree)
+fn index_ours(g: &Git, at: &Path, note: &Note) -> Result<bool> {
+    Ok(index_same(g, at, note, false)? || has(g, &note.side.tree))
+}
+
+/// How long another git may take; and when somebody only looks, who will look
+/// again.
+const GIT_WAIT: Duration = Duration::from_secs(5);
+const LOOK_WAIT: Duration = Duration::from_millis(400);
+
+fn busy(lock: &str) -> String {
+    format!(
+        "another git is at work in this folder. Try again when it is done. If none is running, \
+         one broke off, and {lock} can be deleted"
+    )
+}
+
+/// Run `f` again while another git holds what it needs.
+pub(crate) fn patient<T>(f: impl FnMut() -> Result<T>) -> Result<T> {
+    patient_for(GIT_WAIT, f)
+}
+
+fn patient_for<T>(wait: Duration, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let until = Instant::now() + wait;
+    loop {
+        match f() {
+            Err(e) if e.contains(".lock") && e.contains("File exists") => {
+                if Instant::now() > until {
+                    let name = e.split('\'').find(|w| w.ends_with(".lock"));
+                    return Err(busy(name.unwrap_or("its lock")));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Wait until no other git changes the index.
+pub(crate) fn wait_for_git(g: &Git) -> Result<()> {
+    let dir = g.dir()?;
+    let lock = dir.join("index.lock");
+    patient(|| match there(&lock) {
+        true if !Lock::clear(&dir) => Err(format!("'{}': File exists", lock.display())),
+        _ => Ok(()),
+    })
 }
 
 /// The index as it was, the way git changes it: nobody else can meanwhile.
-fn index_back(g: &Git, at: &Path, note: &Note) -> Result<()> {
-    let index = g.dir()?.join("index");
-    let lock = index.with_extension("lock");
-    let until = Instant::now() + Duration::from_secs(5);
-    let mut f = loop {
-        match File::options().write(true).create_new(true).open(&lock) {
-            Ok(f) => break f,
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(text(e)),
-            Err(_) if Instant::now() > until => {
-                return Err(format!("git's index is in use ({})", lock.display()));
+fn index_back(wait: Duration, g: &Git, at: &Path, note: &Note) -> Result<()> {
+    let dir = g.dir()?;
+    let until = Instant::now() + wait;
+    let _lock = loop {
+        match Lock::take(&dir).map_err(text)? {
+            Some(l) => break l,
+            None if Instant::now() > until => {
+                return Err(busy(&dir.join("index.lock").display().to_string()));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    let r = (|| {
-        if !index_ours(g, at, note) {
-            return Err(io::Error::other("git's index was changed just now"));
-        }
-        if !note.index {
-            return fs::remove_file(&index);
-        }
+    if !index_ours(g, at, note)? {
+        return Err("git's index was changed just now".into());
+    }
+    let index = dir.join("index");
+    if !note.index {
+        return fs::remove_file(&index).map_err(text);
+    }
+    let new = Temp::new(&dir, "index");
+    (|| {
+        let mut f = File::create(&new.0)?;
         f.write_all(&fs::read(at.join("index"))?)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&lock, &index)
-    })();
-    if r.is_err() || !note.index {
-        let _ = fs::remove_file(&lock);
-    }
-    r.map_err(text)
+        fs::rename(&new.0, &index)
+    })()
+    .map_err(text)
 }
 
 // ------------------------------------------------------------------- the move
@@ -737,7 +794,11 @@ impl Move {
         let f = Files::open(&self.note).map_err(text)?;
         for c in changes {
             let bad = |e: io::Error| format!("{} can't be read: {e}", show(&c.name));
-            let was = f.is(&c.name).map_err(bad)?;
+            let was = match f.is(&c.name).map_err(bad)? {
+                // It goes when it is empty, or the move ends.
+                i if i == DIR && c.kind == b'A' && !c.is_inside() => NONE.into(),
+                i => i,
+            };
             let new = match c.kind {
                 b'D' => NONE.into(),
                 // Its folder, if it is new. All else is its own.
@@ -771,7 +832,8 @@ impl Move {
             }
             let above = c.name.iter().enumerate().filter(|(_, b)| **b == b'/');
             for d in above.map(|(i, _)| &c.name[..i]) {
-                if !there(&g.path(d)) && !dirs.iter().any(|x| x == d) {
+                let is = fs::symlink_metadata(g.path(d));
+                if !is.is_ok_and(|m| m.is_dir()) && !dirs.iter().any(|x| x == d) {
                     dirs.push(d.to_vec());
                 }
             }
@@ -810,9 +872,11 @@ impl Move {
                 true => "0".repeat(s.branch_new.len()),
                 false => s.branch_was.clone(),
             };
-            if !g.ok(&["check-ref-format", &s.branch])
-                || !g.ok(&["update-ref", &s.branch, &s.branch_new, &was])
-            {
+            let set = || match g.run(&["update-ref", &s.branch, &s.branch_new, &was]) {
+                Err(e) if !e.contains("File exists") => Ok(false),
+                r => r.map(|_| true),
+            };
+            if !g.ok(&["check-ref-format", &s.branch]) || !patient(set)? {
                 return Ok(false);
             }
         }
@@ -856,7 +920,7 @@ impl Move {
         if why == CRASH {
             return why;
         }
-        match back(&self.at, &mut self.note) {
+        match back(&self.at, &mut self.note, GIT_WAIT) {
             Ok(None) if why.contains(NOW) => format!("{why}. Everything else is as it was"),
             Ok(None) => format!("{why}. Everything is as it was"),
             Ok(Some(left)) => format!("{why}. {left}"),
@@ -868,7 +932,7 @@ impl Move {
 /// The user hears this until it works.
 fn waits(at: &Path, note: &Note, why: &str) -> String {
     format!(
-        "The files could not all be put back yet: {why}. That is tried again when somebody looks \
+        "The files, or git's side of them, could not be put back yet: {why}. That is tried again when somebody looks \
          at this folder. As they were, they are in {}",
         at.join(&note.before).display()
     )
@@ -877,7 +941,7 @@ fn waits(at: &Path, note: &Note, why: &str) -> String {
 /// The way back from wherever the move got to. `Some`: not everything is as it
 /// was, and this says what and where the copies are. An error: it can't be
 /// done now, but maybe later.
-fn back(at: &Path, note: &mut Note) -> Result<Option<String>> {
+fn back(at: &Path, note: &mut Note, wait: Duration) -> Result<Option<String>> {
     if note.far == Far::Through {
         return clear(at, note).map(|()| None);
     }
@@ -885,7 +949,7 @@ fn back(at: &Path, note: &mut Note) -> Result<Option<String>> {
     let (now, s) = (head(&g), note.side.clone());
     let ours = match note.far {
         Far::Files => crate::undo::stamp(&g).is_some_and(|t| t.0 == note.stamp),
-        Far::Git => (now == s.head_was || now == s.head_new) && index_ours(&g, at, note),
+        Far::Git => (now == s.head_was || now == s.head_new) && index_ours(&g, at, note)?,
         _ => true,
     };
     let other = match note.far {
@@ -893,28 +957,68 @@ fn back(at: &Path, note: &mut Note) -> Result<Option<String>> {
         _ => Files::open(note).and_then(|f| f.back(ours)).map_err(text)?,
     };
     step("files back")?;
-    if ours {
-        if note.far == Far::Git {
-            if !index_same(&g, at, note) {
-                index_back(&g, at, note)?;
-            }
-            step("index back")?;
-            if now != s.head_was && !s.head_was.is_empty() {
-                set_head(&g, &s.head_was)?;
-            }
+    let whole = other.changed.is_empty() && other.new.is_empty();
+    let mut git = Vec::new();
+    if note.far == Far::Git {
+        if ours && !index_same(&g, at, note, true)? {
+            index_back(wait, &g, at, note)?;
+        } else if !ours {
+            git.push("what is staged".to_string());
+        }
+        step("index back")?;
+    }
+    // With the files as they were, a branch on the commit that came would show
+    // all of that commit as taken back.
+    if ours || whole {
+        if note.far == Far::Git && now == s.head_new && now != s.head_was && !s.head_was.is_empty()
+        {
+            set_head_for(wait, &g, &s.head_was)?;
         }
         // Only if it still is what we set.
-        if !s.branch.is_empty() && s.branch_was != s.branch_new {
-            let _ = match s.branch_was.is_empty() {
+        let set = |g: &Git| g.id(&s.branch) == Some(s.branch_new.clone());
+        if !s.branch.is_empty() && s.branch_was != s.branch_new && set(&g) {
+            let r = patient_for(wait, || match s.branch_was.is_empty() {
                 true => g.run(&["update-ref", "-d", &s.branch, &s.branch_new]),
                 false => g.run(&["update-ref", &s.branch, &s.branch_was, &s.branch_new]),
-            };
+            });
+            if set(&g) {
+                r?;
+            }
         }
     }
-    let left = match other.changed.is_empty() && other.new.is_empty() {
-        true => None,
-        false => Some(keep(at, note, &other)?),
-    };
+    let short = |c: &str| c.get(..9).unwrap_or("nothing").to_string();
+    let is = g.id(&s.branch).unwrap_or_default();
+    if !s.branch.is_empty() && is != s.branch_was {
+        let name = s.branch.trim_start_matches("refs/heads/");
+        let (is, was) = (short(&is), short(&s.branch_was));
+        git.push(format!(
+            "the branch {name} at {is} (it was at {was} before the move)"
+        ));
+    }
+    if head(&g) != s.head_was {
+        let was = s.head_was.trim_start_matches("ref: refs/heads/");
+        git.push(format!(
+            "the checked out branch (it was {was} before the move)"
+        ));
+    }
+    let mut left = Vec::new();
+    if !whole {
+        left.push(keep(at, note, &other)?);
+    }
+    if !git.is_empty() {
+        let all = git.join(", and ");
+        let what = format!(
+            "Git was used meanwhile, so this stays as it is: {all}. Look at `git status` before you commit"
+        );
+        let head = g.id("HEAD^{commit}").unwrap_or_default();
+        let n = (1..)
+            .find(|n| !there(&at.join(format!("{GIT_SAYS}{n}.txt"))))
+            .unwrap_or(1);
+        let file = at.join(format!("{GIT_SAYS}{n}.txt"));
+        fs::write(file, format!("{}\n{head}\n{what}", note.top)).map_err(text)?;
+        left.push(what);
+    }
+    let left = (!left.is_empty()).then(|| left.join(". "));
     note.far = Far::Through;
     note.save(at)?;
     let _ = clear(at, note);
@@ -937,21 +1041,32 @@ fn keep(at: &Path, note: &Note, other: &Other) -> Result<String> {
     let mut what = Vec::new();
     if !other.changed.is_empty() {
         let (from, mut to) = (at.join(&note.before), at.join(format!("kept-{n}")));
+        let mut late = Vec::new();
         if let Ok(f) = Files::open(note) {
             for (n, p) in f.late() {
-                let to = Git::at(&from).path(&[&p.name[..], b".later"].concat());
+                let name = [&p.name[..], b".later"].concat();
+                let to = Git::at(&from).path(&name);
                 fs::copy(f.g.path(&f.aside('o', n)), to).map_err(text)?;
+                late.push(name);
             }
         }
         // One of them can be open somewhere.
         if there(&from) && fs::rename(&from, &to).is_err() {
             to = from;
         }
-        what.push(format!(
-            "What {} is now stays. As it was before the move, it is in {}",
-            few(&other.changed),
-            to.display()
-        ));
+        let (names, late) = (few(&other.changed), few(&late));
+        let dir = to.display();
+        what.push(match (note.far, late.is_empty()) {
+            (Far::Through, false) => format!(
+                "Another program wrote to {names} just as a move into this folder ended. The move \
+                 is done, and {names} is as it came. What was written is in {late}, in {dir}"
+            ),
+            (_, false) => format!(
+                "What {names} is now stays. What another program wrote to it meanwhile is in \
+                 {late}. That and the file as it was before the move are in {dir}"
+            ),
+            _ => format!("What {names} is now stays. As it was before the move, it is in {dir}"),
+        });
     }
     if !other.new.is_empty() {
         let new = few(&other.new);
@@ -959,7 +1074,11 @@ fn keep(at: &Path, note: &Note, other: &Other) -> Result<String> {
     }
     let what = what.join(". ");
     let file = at.join(format!("kept-{n}.txt"));
-    fs::write(file, format!("{}\n{what}", note.top)).map_err(text)?;
+    let first = match note.far {
+        Far::Through => "",
+        _ => "A move into this folder broke off. ",
+    };
+    fs::write(file, format!("{}\n{first}{what}", note.top)).map_err(text)?;
     Ok(what)
 }
 
@@ -1026,7 +1145,7 @@ fn is_there(top: &Path) -> bool {
 }
 
 /// Finish what was cut off here. The folder must be locked.
-fn resume(at: &Path) -> Result<()> {
+fn resume(at: &Path, wait: Duration) -> Result<()> {
     let Some(mut note) = Note::read(at) else {
         return Ok(());
     };
@@ -1041,13 +1160,13 @@ fn resume(at: &Path) -> Result<()> {
             note.far = Far::Through;
         }
     }
-    back(at, &mut note).map(|_| ())
+    back(at, &mut note, wait).map(|_| ())
 }
 
 /// Before a move goes into the folder `top`: nothing of an earlier one is
 /// left. The folder must be locked.
 pub(crate) fn settle(at: &Path, top: &Path) -> Result<()> {
-    let r = resume(at);
+    let r = resume(at, GIT_WAIT);
     if let Some(note) = Note::read(at) {
         match r {
             Err(e) if note.far != Far::Through && is_there(top) => {
@@ -1068,6 +1187,9 @@ pub(crate) fn settle(at: &Path, top: &Path) -> Result<()> {
             _ => {}
         }
         fs::remove_file(at.join("note")).map_err(text)?;
+    }
+    for half in HALF {
+        let _ = fs::remove_file(at.join(half));
     }
     for n in names(at).iter().filter(|n| n.starts_with("before")) {
         let dir = at.join(n);
@@ -1131,11 +1253,21 @@ pub(crate) fn mend(shelf: &Path) {
             if fs::metadata(&at).is_ok_and(|m| m.len() > 0) {
                 let _ = moves::hold_at(&at, MOMENT);
             }
-        } else if let Some(note) = Note::read(&at)
+            continue;
+        }
+        if let Some(note) = Note::read(&at)
             && let Ok(_held) = moves::hold(shelf, Path::new(&note.top), MOMENT)
         {
             // What can't be done now is tried again the next time.
-            let _ = resume(&at);
+            let _ = resume(&at, LOOK_WAIT);
+        }
+        for half in HALF.map(|h| at.join(h)) {
+            // Which folder this is for isn't known here. Writing one takes no
+            // time, so an old one is from a program that was killed.
+            let m = fs::metadata(&half).and_then(|m| m.modified());
+            if m.is_ok_and(|t| t.elapsed().is_ok_and(|t| t > Duration::from_secs(600))) {
+                let _ = fs::remove_file(half);
+            }
         }
     }
 }
@@ -1152,10 +1284,24 @@ pub(crate) fn told(shelf: &Path, top: &Path) -> Vec<String> {
             && moves::hold(shelf, top, MOMENT).is_ok()
         {
             all.push(format!(
-                "A move into this folder was cut off, and its files could not all be put back \
-                 yet. As they were, they are in {}.",
+                "A move into this folder was cut off, and its files, or git's side of them, could \
+                 not be put back yet. As they were, the files are in {}.",
                 at.join(&note.before).display()
             ));
+        }
+        for n in names(&at).iter().filter(|n| n.starts_with(GIT_SAYS)) {
+            let file = at.join(n);
+            let t = fs::read_to_string(&file).unwrap_or_default();
+            let mut t = t.splitn(3, '\n').map(String::from);
+            let mut next = || t.next().unwrap_or_default();
+            if Path::new(&next()) != top {
+                continue;
+            }
+            // True until somebody goes on from there.
+            match Git::at(top).id("HEAD^{commit}").unwrap_or_default() == next() {
+                true => all.push(format!("A move into this folder broke off. {}.", next())),
+                false => drop(fs::remove_file(file)),
+            }
         }
         for k in kept(&at) {
             let file = at.join(format!("{k}.txt"));
@@ -1165,7 +1311,7 @@ pub(crate) fn told(shelf: &Path, top: &Path) -> Vec<String> {
                 && Path::new(of) == top
                 && !age.is_ok_and(|t| t.elapsed().is_ok_and(|t| t > TELL))
             {
-                all.push(format!("A move into this folder broke off. {what}."));
+                all.push(format!("{what}."));
             }
         }
     }

@@ -105,7 +105,7 @@ async fn happy_path_collects_messages_items_and_tokens() {
     );
     assert!(msgs.iter().all(|m| m.get("jsonrpc").is_none()));
     let start = &msgs[2]["params"];
-    assert_eq!(start["cwd"], dir.path().to_str().unwrap());
+    assert!(start.get("cwd").is_none());
     assert_eq!(start["developerInstructions"], "You are a worker.");
     assert_eq!(msgs[3]["params"]["input"][0]["text"], "fix the off-by-one");
 

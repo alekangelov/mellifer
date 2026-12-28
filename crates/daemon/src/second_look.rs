@@ -14,14 +14,14 @@ use mellifer_protocol::review::{
     DiffLine, FileState, Hunk, LineKind, ProofLook, Review, ReviewComment, ReviewFile, ReviewOf,
     SecondLookParams, Since,
 };
-use mellifer_runner_claude::{Run as ClaudeRun, RunConfig};
+use mellifer_runner_claude::RunConfig;
 use mellifer_runner_codex as codex;
 use serde_json::Value;
 
 use crate::acts::shown;
 use crate::prove::{Job, What, folder, now, of_id, start};
 use crate::review::Pinned;
-use crate::{Daemon, Error, Result, Stopper, boxes, chats, exec, limits, review};
+use crate::{Daemon, Error, Result, Stopper, boxes, chats, exec, gate, limits, review};
 
 /// How much of the changes is given to it. The rest it is told to read.
 const MAX_DIFF: usize = 150_000;
@@ -481,6 +481,17 @@ async fn run(
     let wholes = wholes(d, p.review, p.since, &at).await;
     let (prompt, given) = prompt(&at.review, p.review, &wholes);
     let secret = &given.secret;
+    if host.is_none() {
+        let who = match p.review {
+            ReviewOf::Session(id) => gate::Who::ChatLook(id),
+            ReviewOf::Goal(id) => gate::Who::GoalLook(id),
+        };
+        let on = |_| !job.stopped.load(std::sync::atomic::Ordering::SeqCst);
+        let ready = gate::ready(d, who, p.agent, std::path::Path::new(&dir), on).await;
+        if !ready.map_err(|e| e.to_string())? {
+            return Err("It was stopped.".into());
+        }
+    }
     let asked = ask(d, p.agent, dir, host.as_ref(), prompt, secret, &job);
     let (answer, cost) = match tokio::time::timeout(LIMIT, asked).await {
         Ok(r) => r,
@@ -575,8 +586,8 @@ async fn ask(
         cfg.sandbox = "read-only".into();
         cfg.codex_bin = bin(&d.inner.cfg.codex_bin);
         cfg.remote = remote;
-        let mut proc = match codex::Run::spawn(&cfg) {
-            Ok(p) => p,
+        let mut proc = match gate::codex(d, &cfg).await {
+            Ok((p, _)) => p,
             Err(e) => return (bad(e.to_string()), 0.0),
         };
         job.set_stopper(Stopper::Codex(proc.stopper()));
@@ -609,8 +620,8 @@ async fn ask(
     cfg.disallowed_tools = forbidden(secret);
     cfg.claude_bin = bin(&d.inner.cfg.claude_bin);
     cfg.remote = remote;
-    let mut proc = match ClaudeRun::spawn(&cfg) {
-        Ok(p) => p,
+    let mut proc = match gate::claude(d, &cfg).await {
+        Ok((p, _)) => p,
         Err(e) => return (bad(e.to_string()), 0.0),
     };
     job.set_stopper(Stopper::Claude(proc.stopper()));

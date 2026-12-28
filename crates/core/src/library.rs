@@ -88,6 +88,18 @@ pub fn fill(text: &str, with: &[(String, String)]) -> String {
 /// The longest standing instructions: they go on a command line.
 pub const MAX_INSTRUCTIONS: usize = 4000;
 
+const MAX_SETUP: usize = 2000;
+const MAX_COPY_FILES: usize = 100;
+
+/// A path like `apps/web/.env`, which leads nowhere else on any system.
+fn is_inside(path: &str) -> bool {
+    let word = |w: &str| !matches!(w, "" | "." | "..");
+    !path
+        .chars()
+        .any(|c| c.is_control() || c == '\\' || c == ':')
+        && path.split('/').all(word)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     /// Told to the agent of every new chat.
@@ -101,6 +113,13 @@ pub struct ProjectSettings {
     pub model: Option<String>,
     #[serde(default)]
     pub commands: Vec<ProjectCommand>,
+    /// Files that git ignores and that a chat's own copy gets, like `.env`.
+    /// `None`: the user wasn't asked yet.
+    #[serde(default)]
+    pub copy_files: Option<Vec<String>>,
+    /// Runs in each new copy before its chat begins, like `npm ci`.
+    #[serde(default)]
+    pub setup: String,
 }
 
 /// Runs in a terminal in the project's folder, wherever that is.
@@ -136,6 +155,13 @@ impl ProjectSettings {
             ..Default::default()
         }
         .check()?;
+        if self.setup.chars().any(char::is_control) || self.setup.len() > MAX_SETUP {
+            return Err("The setup command is one line.".into());
+        }
+        let files = self.copy_files.as_deref().unwrap_or_default();
+        if files.len() > MAX_COPY_FILES || !files.iter().all(|f| is_inside(f)) {
+            return Err("Files for copies are named from the project's folder.".into());
+        }
         for (i, c) in self.commands.iter().enumerate() {
             if c.name.trim().is_empty() || c.command.trim().is_empty() {
                 return Err("A command needs a name and a line to run.".into());

@@ -842,6 +842,7 @@ fn tidy_up(store: &Store, id: &str) {
 /// going on is waited for.
 pub(crate) fn mend(dir: &Path, shelf: &Path) {
     crate::put::mend(shelf);
+    crate::commit::mend(dir);
     let store = shelf.with_file_name("undo");
     let open = crate::shelf::names(&store);
     if open.iter().any(|n| n.ends_with(".going")) {
@@ -891,7 +892,7 @@ pub struct Wish {
 }
 
 /// The files `names` of `tree` as git puts them into the folder, in `to`.
-fn export(g: &mut Git, lines: &[u8], to: &Path) -> Result<()> {
+pub(crate) fn export(g: &mut Git, lines: &[u8], to: &Path) -> Result<()> {
     fs::create_dir_all(to).map_err(io_err)?;
     let index = Temp::new(&g.dir()?, "export");
     g.index = Some(index.0.clone());
@@ -911,7 +912,8 @@ fn export(g: &mut Git, lines: &[u8], to: &Path) -> Result<()> {
     made.map(|_| ())
 }
 
-fn plain(b: &[u8]) -> Vec<u8> {
+/// With the line ends that git stores.
+pub(crate) fn plain(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     for (n, c) in b.iter().enumerate() {
         if *c != b'\r' || b.get(n + 1) != Some(&b'\n') {
@@ -972,6 +974,48 @@ fn ends(
     out.concat()
 }
 
+/// `new`, which was put together from `one` and `two`, with the end that each
+/// line has there: in `one` first. Git would make them all alike.
+pub(crate) fn ends_of(new: &[u8], one: &[u8], two: &[u8]) -> Vec<u8> {
+    const FAR: usize = 1000;
+    let text = |l: &[u8]| {
+        let l = l.strip_suffix(b"\n").unwrap_or(l);
+        l.strip_suffix(b"\r").unwrap_or(l).to_vec()
+    };
+    let from = [one, two].map(|b| b.split_inclusive(|c| *c == b'\n').collect::<Vec<_>>());
+    let mut at = [0, 0];
+    let mut last = None;
+    let mut out = Vec::with_capacity(new.len());
+    for line in new.split_inclusive(|c| *c == b'\n') {
+        let words = text(line);
+        let mut end = None;
+        for (from, at) in from.iter().zip(&mut at) {
+            let near = from.iter().skip(*at).take(FAR);
+            let Some(n) = near.clone().position(|l| text(l) == words) else {
+                continue;
+            };
+            let l = from[*at + n];
+            *at += n + 1;
+            if end.is_none() && l.ends_with(b"\n") {
+                end = Some(l.ends_with(b"\r\n"));
+            }
+        }
+        if !line.ends_with(b"\n") {
+            out.extend_from_slice(line);
+            continue;
+        }
+        last = end.or(last);
+        match last {
+            Some(two) => {
+                out.extend_from_slice(&words);
+                out.extend_from_slice(if two { b"\r\n" } else { b"\n" });
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
 /// `item` with the rights the file has now, except for being a program.
 fn like(item: Item, now: &Item) -> Item {
     match (item, now) {
@@ -991,7 +1035,41 @@ fn like(item: Item, now: &Item) -> Item {
     }
 }
 
-fn plan(g: &mut Git, prefix: &str, store: &Store, id: &str, wish: &Wish) -> Result<Option<Plan>> {
+/// Is the folder, which is `tree` for git, what `want` says? That can have
+/// more: files that git ignores, `before` as they were just read.
+fn is_as_seen(
+    g: &Git,
+    tree: &str,
+    want: &str,
+    before: &std::collections::HashMap<Vec<u8>, Item>,
+) -> Result<bool> {
+    for (n, (is, want)) in differ(g, tree, want)? {
+        if is.there() || !want.is_file() {
+            return Ok(false);
+        }
+        // One that this isn't about can be what it wants.
+        if let Some(item) = before.get(&n) {
+            let same = match item {
+                Item::File { bytes, .. } => plain(bytes) == plain(&blob(g, &want)?),
+                _ => false,
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `known`: what git knows of the folder, if `wish.new` has more.
+fn plan(
+    g: &mut Git,
+    prefix: &str,
+    store: &Store,
+    id: &str,
+    wish: &Wish,
+    known: Option<&str>,
+) -> Result<Option<Plan>> {
     let all = differ(g, &wish.old, &wish.new)?;
     let Some(names) = names(&all, prefix, &wish.edits) else {
         return Ok(None);
@@ -1045,7 +1123,8 @@ fn plan(g: &mut Git, prefix: &str, store: &Store, id: &str, wish: &Wish) -> Resu
             lines.extend(old.line(n));
         }
     }
-    if snap::tree(g, prefix)? != wish.new {
+    let is = snap::tree(g, prefix)?;
+    if is != known.unwrap_or(&wish.new) || !is_as_seen(g, &is, &wish.new, &before)? {
         return Ok(None);
     }
     let out = store.dir.join(format!("{id}.old"));
@@ -1138,18 +1217,66 @@ fn plan(g: &mut Git, prefix: &str, store: &Store, id: &str, wish: &Wish) -> Resu
     }))
 }
 
+/// What a file gets: its name, what is there now, and what git makes of the
+/// new one.
+pub(crate) type Fit<'a> = &'a dyn Fn(&[u8], &[u8], Vec<u8>) -> Vec<u8>;
+
+/// The same for trees that are partly in the folders `also`: whoever compared
+/// them may have put them together from several places. `fit` has the last word
+/// about line ends. `seen` is the folder without the files that git ignores, if
+/// `wish.new` has some.
+pub(crate) fn replace(
+    dir: &Path,
+    store: &Path,
+    id: &str,
+    wish: &Wish,
+    also: &[PathBuf],
+    fit: Fit,
+    seen: Option<&str>,
+) -> Result<Outcome> {
+    undo_from(dir, store, id, wish, (also, fit, seen), &mut |_| Ok(()))
+}
+
+#[cfg(test)]
 fn undo_with(dir: &Path, store: &Path, id: &str, wish: &Wish, between: Between) -> Result<Outcome> {
+    undo_from(dir, store, id, wish, (&[], &|_, _, b| b, None), between)
+}
+
+fn undo_from(
+    dir: &Path,
+    store: &Path,
+    id: &str,
+    wish: &Wish,
+    (also, fit, seen): (&[PathBuf], Fit, Option<&str>),
+    between: Between,
+) -> Result<Outcome> {
     if !id_ok(id) {
         return Err("an undo needs a proper name".into());
     }
     let store = Store::open(store)?;
     recover_in(&store)?;
     let (mut g, prefix) = snap::open(dir, Shelf::beside(&store.dir).root())?;
+    for a in also {
+        if !g.also.contains(a) {
+            g.also.push(a.clone());
+        }
+    }
     if !snap::find(&mut g, &wish.old) || !snap::find(&mut g, &wish.new) {
         return Ok(Outcome::Changed);
     }
-    match plan(&mut g, &prefix, &store, id, wish)? {
-        Some(p) => swap(&store, id, &p, &prefix, between),
+    match plan(&mut g, &prefix, &store, id, wish, seen)? {
+        Some(mut plan) => {
+            for p in &mut plan.pieces {
+                let old = match &p.before {
+                    Item::File { bytes, .. } => &bytes[..],
+                    _ => b"",
+                };
+                if let Item::File { bytes, .. } = &mut p.after {
+                    *bytes = fit(&p.name, old, std::mem::take(bytes));
+                }
+            }
+            swap(&store, id, &plan, &prefix, between)
+        }
         None => Ok(Outcome::Changed),
     }
 }
@@ -1157,7 +1284,7 @@ fn undo_with(dir: &Path, store: &Path, id: &str, wish: &Wish, between: Between) 
 /// Take back `wish` in the folder `dir`. The copies go into `store`; `id` is
 /// new, and brings it all back with [`redo`].
 pub fn undo(dir: &Path, store: &Path, id: &str, wish: &Wish) -> Result<Outcome> {
-    undo_with(dir, store, id, wish, &mut |_| Ok(()))
+    replace(dir, store, id, wish, &[], &|_, _, b| b, None)
 }
 
 fn redo_with(store: &Path, id: &str, new: &str, between: Between) -> Result<Outcome> {
@@ -1182,7 +1309,16 @@ fn redo_with(store: &Path, id: &str, new: &str, between: Between) -> Result<Outc
 /// Bring back what undo `id` took away. That is an undo of its own, `new`,
 /// and can be taken back the same way.
 pub fn redo(store: &Path, id: &str, new: &str) -> Result<Outcome> {
-    redo_with(store, id, new, &mut |_| Ok(()))
+    // First: a copy that was brought by `id` has work again that the folder
+    // lacks. The other way round, a crash in between would hide it.
+    let copy = crate::copy::taken_back(Shelf::beside(store).root(), id);
+    let r = redo_with(store, id, new, &mut |_| Ok(()));
+    if !matches!(r, Ok(Outcome::Done))
+        && let Some(c) = copy
+    {
+        c.not();
+    }
+    r
 }
 
 #[cfg(test)]
@@ -1306,7 +1442,7 @@ mod tests {
         let pieces = ONE.get_or_init(|| {
             let (mut g, prefix) = snap::open(&e.dir, &shelf(&e.dir)).unwrap();
             let store = Store::open(&e.store).unwrap();
-            let p = plan(&mut g, &prefix, &store, "p", &e.wish(edits)).unwrap();
+            let p = plan(&mut g, &prefix, &store, "p", &e.wish(edits), None).unwrap();
             p.unwrap().pieces
         });
         let plan = Plan {

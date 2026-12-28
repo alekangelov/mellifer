@@ -201,8 +201,9 @@ fn off(p: &PhoneView, cx: &mut Context<MainView>) -> Div {
         .child(
             text(
                 "A paired phone can read every chat, send messages, stop answers and start \
-                 chats, so agents work on this computer when it asks them to. It can't change \
-                 settings, boxes or what agents are allowed to do.",
+                 chats, so agents work on this computer when it asks them to. Through Tailscale \
+                 it can also allow a command once, if it was shown whole. It can't change \
+                 settings, boxes or what agents may always do.",
                 13.,
                 MUTE,
             )
@@ -305,7 +306,8 @@ fn pairing(c: &PairCode, left: i64, cx: &mut Context<MainView>) -> Div {
         .child(step(
             "2",
             text(
-                "Choose Add to Home Screen in its browser to keep it as an app.",
+                "Choose Add to Home Screen in its browser. On an iPhone it then opens like an \
+                 app; on Android it is a bookmark, because this page has no certificate.",
                 13.,
                 INK2,
             ),
@@ -353,7 +355,7 @@ fn pairing(c: &PairCode, left: i64, cx: &mut Context<MainView>) -> Div {
 
 /// `what` as a QR code. Black on white in every theme, with the white edge
 /// cameras need, and its squares on whole pixels of the screen.
-fn qr(what: &str, size: f32) -> impl IntoElement {
+pub(super) fn qr(what: &str, size: f32) -> impl IntoElement {
     let dots = squares(what);
     canvas(
         |_, _, _| (),

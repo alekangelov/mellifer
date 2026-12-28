@@ -242,6 +242,7 @@ fn files(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
     let mut d = div().flex().flex_col();
     match v.model.tree.as_deref() {
         None if let Some(b) = on_box(v) => d = d.child(note(format!("Reading the files on {b}…"))),
+        None if let Some(b) = far(v) => d = d.child(note(b)),
         None if v.model.cur_crew().is_some() || v.model.cur_project().is_some() => {
             d = d.child(note("Reading the files…"))
         }
@@ -320,6 +321,17 @@ fn show_diff(v: &mut MainView, path: &str, cx: &mut Context<MainView>) {
     .detach();
 }
 
+/// In the window of a box's own Mellifer, a crew's files are shown as those of
+/// the project with the same folder, and a run's not at all.
+fn far(v: &MainView) -> Option<String> {
+    let home = v.model.fleet.as_deref()?.home.as_ref()?;
+    v.model.cur_crew()?;
+    Some(match v.model.selected.as_deref()?.starts_with("run:") {
+        true => format!("They are in the agent's own copy on {home}. Open a terminal to see them."),
+        false => format!("They are on {home}. Open the crew's folder as a project to see them."),
+    })
+}
+
 /// The box the selected project is on.
 fn on_box(v: &MainView) -> Option<String> {
     v.model.cur_project()?.0.project.box_name.clone()
@@ -332,6 +344,8 @@ fn changed(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
             String::new(),
             d.child(note(if let Some(b) = on_box(v) {
                 format!("Reading the changes on {b}…")
+            } else if let Some(b) = far(v) {
+                b
             } else if v.model.cur_crew().is_some() || v.model.cur_project().is_some() {
                 "Reading the changes…".into()
             } else {
@@ -802,6 +816,14 @@ fn session(v: &MainView, cx: &mut Context<MainView>) -> (String, AnyElement) {
             ("Folder", p.project.path.clone()),
             ("Runs on", view.host.clone()),
         ];
+        let copy = s.and_then(|s| s.copy.as_ref());
+        if let Some(c) = copy.filter(|c| c.is_ready()) {
+            rows[1].1.clone_from(&c.path);
+            rows.push(("Its own copy", c.branch.clone()));
+            if let Some(n) = &c.note {
+                rows.push(("About it", n.clone()));
+            }
+        }
         if let Some(s) = s.filter(|s| s.kind.is_chat()) {
             rows.push(("Agent", crate::projects::agent_label(s.kind).into()));
             rows.push(("State", s.state.as_str().into()));
@@ -1432,11 +1454,13 @@ pub fn floating(
             (true, false) => (INK, INK, Some(mellifer_ui::hover())),
             (true, true) => (RED, RED, Some(c(REDB))),
         };
+        let note = !it.note.is_empty();
         list = list.child(
             div()
                 .id(("up-opt", ix))
                 .flex_none()
-                .h(px(28.))
+                .when(!note, |d| d.h(px(28.)))
+                .when(note, |d| d.py(px(5.)))
                 .px(px(8.))
                 .gap(px(8.))
                 .rounded(rd(6.))
@@ -1454,7 +1478,14 @@ pub fn floating(
                             .children(it.mark.map(|m| m.draw(mark))),
                     )
                 })
-                .child(clip(text(it.label.clone(), 13., label)).flex_1())
+                .child(match note {
+                    false => clip(text(it.label.clone(), 13., label)).flex_1(),
+                    true => div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(clip(text(it.label.clone(), 13., label)))
+                        .child(text(it.note.clone(), 12., MUTE)),
+                })
                 .when(!it.keys.is_empty(), |d| {
                     d.child(text(it.keys.clone(), 12., DIM).flex_none())
                 })

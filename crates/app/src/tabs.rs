@@ -272,10 +272,10 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                 };
                 let pane = if let Some((dest, dir)) = on_box {
                     if plain {
-                        TermPane::ssh(&dest, dir.as_deref(), run, size)
+                        TermPane::ssh(&dest, dir.as_deref(), s.port, run, size)
                     } else {
                         let terms = &mut v.stabs.terms;
-                        terms.open_on_box(&key, &dest, dir.as_deref(), run)
+                        terms.open_on_box(&key, &dest, dir.as_deref(), s.port, run)
                     }
                 } else if v.model.demo {
                     Ok(TermPane::fixed(
@@ -287,8 +287,8 @@ pub fn prepare(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>
                     ))
                 } else {
                     match &s.cwd {
-                        Some(d) if !run.is_empty() => TermPane::run(d, run, size),
-                        Some(d) => TermPane::shell(d, s.repo.as_deref(), size),
+                        Some(d) if !run.is_empty() => TermPane::run(d, s.port, run, size),
+                        Some(d) => TermPane::shell(d, s.repo.as_deref(), s.port, size),
                         None => Err(anyhow::anyhow!("This session has no folder to open.")),
                     }
                 };
@@ -496,12 +496,7 @@ fn notice(
 /// Live, and there is no session to show a tab of.
 fn no_session(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     if v.nothing_yet() {
-        return notice(
-            "Open a folder to start",
-            "Chats with agents and terminals live in it.",
-            vec![v.open_folder_button(cx).into_any_element()],
-        )
-        .into_any_element();
+        return pages::start::body(v, cx).into_any_element();
     }
     if v.model.live.is_none() {
         let why = v.model.offline.clone().unwrap_or_default();

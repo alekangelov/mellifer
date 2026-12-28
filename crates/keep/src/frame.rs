@@ -17,6 +17,10 @@ pub const EXIT: u8 = b'x';
 pub const HERE: u8 = b'h';
 /// Not in the log: the holder is gone without an [`EXIT`].
 pub const GONE: u8 = b'z';
+/// With [`GONE`]: this box never started it, and never will.
+pub const NEVER: &[u8] = b"never here";
+/// With [`GONE`]: it ran to its end, or was not to begin any more.
+pub const OVER: &[u8] = b"over";
 /// Not in the log: an answer to [`PING`].
 pub const PONG: u8 = b'p';
 

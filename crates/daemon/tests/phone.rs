@@ -51,7 +51,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
         let p = dir.join("claude");
         std::fs::write(
             &p,
-            "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/args.log\"\ncat \"$d/one\"\n\
+            "#!/bin/sh\nl=; case \"$*\" in *--input-format*) while read -r l; do case \"$l\" in *'\"type\":\"user\"'*) break;; esac; done;; esac; set -- \"$* $l\"\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/args.log\"\ncat \"$d/one\"\n\
              case \"$*\" in *LONG*) sleep 10;; *SLOW*) sleep 2;; esac\ncat \"$d/two\"\n",
         )
         .unwrap();
@@ -108,6 +108,8 @@ async fn env() -> Env {
         auto_ports: false,
     })
     .unwrap();
+    // The fake one ends after one answer: it must not pass for a ready one.
+    d.keep_ready(0, Duration::ZERO);
     phone::set_addresses(&d, here());
     let port = Some(own_port());
     d.db(|s| {
@@ -229,7 +231,9 @@ impl Browser {
         let until = Instant::now() + Duration::from_secs(1);
         let mut refused = 0;
         while refused < 3 {
-            if let Ok(mut tcp) = self.connect().await {
+            // WSL lets a connection to a closed port hang instead of refusing it.
+            let there = tokio::time::timeout(Duration::from_secs(3), self.connect()).await;
+            if let Ok(Ok(mut tcp)) = there {
                 refused = 0;
                 let ask = self.get_text("/", &self.host, "");
                 let mut said = Vec::new();
@@ -552,15 +556,27 @@ async fn a_neighbour_cannot_spoil_the_code_or_take_all_places() {
             phone::hang_up(&e.d).await;
             phone::look(&e.d).await.unwrap();
         }
-        let mut held = Vec::new();
-        for n in 1..=6 {
-            for _ in 0..12 {
-                held.push(b.at([127, 0, 2, n]).connect().await.unwrap());
+        // The service lets go of a connection that is silent for ten seconds,
+        // so a round that took longer (a busy computer) says nothing.
+        let mut rounds = 0;
+        let (stranger, mine) = loop {
+            let begun = Instant::now();
+            let mut held = Vec::new();
+            for n in 1..=6 {
+                for _ in 0..12 {
+                    held.push(b.at([127, 0, 2, n]).connect().await.unwrap());
+                }
             }
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(b.at([127, 0, 2, 9]).get("/pair").await.status, 0);
-        assert_eq!(phone.get("/").await.status, 200, "restart: {restart}");
+            // Taken in the order they came: those above are all in by now.
+            let stranger = b.at([127, 0, 2, 9]).get("/pair").await.status;
+            let mine = phone.get("/").await.status;
+            if begun.elapsed() < Duration::from_secs(10) {
+                break (stranger, mine);
+            }
+            rounds += 1;
+            assert!(rounds < 20, "too slow to tell");
+        };
+        assert_eq!((stranger, mine), (0, 200), "restart: {restart}");
     }
 }
 
@@ -881,6 +897,28 @@ async fn a_phone_cannot_change_how_agents_run_or_reach_anything_else() {
         (SessionKind::Claude, ChatOptions::default())
     );
     e.settled(new.id).await;
+
+    // "Asks first" for new chats counts here too, and is said.
+    let set = e.d.config().home.join("app-settings.json");
+    std::fs::write(&set, r#"{"new_chat_mode": "ask"}"#).unwrap();
+    assert!(b.get("/new").await.body.contains("Asks you before it"));
+    b.post("/new", &form).await;
+    let new = e.sessions().pop().unwrap();
+    assert_eq!(new.options.mode, ChatMode::Ask);
+    let page = b.get(&format!("/chat/{}", new.id)).await.body;
+    assert!(page.contains("· Asks first</small>"));
+    e.settled(new.id).await;
+    // Where codex can't, that is said, and it isn't let loose.
+    e.d.codex_waits(false);
+    assert!(!b.get("/new").await.body.contains("Plan only"));
+    e.d.codex_waits(true);
+    assert!(b.get("/new").await.body.contains("ask first on Windows"));
+    b.post("/new", &form.replace("terminal", "codex")).await;
+    let new = e.sessions().pop().unwrap();
+    assert_eq!(new.kind, SessionKind::Codex);
+    let page = b.get(&format!("/chat/{}", new.id)).await.body;
+    assert!(page.contains("· Plan only</small>"));
+    std::fs::remove_file(set).unwrap();
     let term = chats::create(
         &e.d,
         e.project,

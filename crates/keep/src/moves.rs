@@ -251,6 +251,11 @@ pub(crate) fn check(g: &Git, id: &str, m: &Moves) -> bool {
 
 /// Put the commit `id` into the repository itself: a branch will name it.
 pub(crate) fn give(g: &Git, id: &str, m: &Moves) -> Result<()> {
+    give_from(g, id, m.dir())
+}
+
+/// The same with a file in `tmp` on the way.
+pub(crate) fn give_from(g: &Git, id: &str, tmp: &Path) -> Result<()> {
     let mut into = g.clone();
     into.own = None;
     into.also.clear();
@@ -261,7 +266,7 @@ pub(crate) fn give(g: &Git, id: &str, m: &Moves) -> Result<()> {
     let mut has: Vec<String> = refs.lines().map(String::from).collect();
     has.extend(into.id("HEAD^{commit}"));
     let has: Vec<&str> = has.iter().map(String::as_str).collect();
-    let t = Temp::new(m.dir(), "pack");
+    let t = Temp::new(tmp, "pack");
     pack(g, id, &has, &File::create(&t.0).map_err(text)?)?;
     take(&into, File::open(&t.0).map_err(text)?, &[])
 }

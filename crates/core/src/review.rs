@@ -13,6 +13,7 @@ mod told;
 mod words;
 
 pub use diff::parse;
+pub use flags::holds_secret;
 pub use place::line_before;
 pub use private::holds_secrets;
 pub use redact::{HIDDEN, redact, secret_lines, secret_without_file};
@@ -86,6 +87,8 @@ pub struct Line {
     pub no_end: bool,
     /// Bytes at its end that aren't in `text`.
     pub cut: u32,
+    /// All of one that is cut, until it was looked through.
+    pub(crate) whole: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -161,6 +164,10 @@ pub fn read_with(raw: &[u8], whole: bool, there: &HashMap<String, bool>) -> Vec<
     moved::mark(&mut files);
     words::mark(&mut files);
     flags::mark(&mut files);
+    let lines = files.iter_mut().flat_map(|f| &mut f.hunks);
+    lines
+        .flat_map(|h| &mut h.lines)
+        .for_each(|l| l.whole = None);
     files.sort_by_cached_key(|f| (place(f), f.path.clone()));
     limit(&mut files);
     files

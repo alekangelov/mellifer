@@ -66,6 +66,12 @@ pub struct FoundChat {
     /// How many more there are in this chat.
     #[serde(default)]
     pub more: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub project_id: Id,
+    #[serde(default)]
+    pub kind: Option<crate::SessionKind>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

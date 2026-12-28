@@ -110,6 +110,12 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// So many turns later for this thread.
+    pub(crate) static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone)]
 pub struct Shelf(PathBuf);
 
@@ -140,7 +146,10 @@ impl Shelf {
 
     fn turn() -> u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        now.unwrap_or_default().as_secs() / TURN
+        let n = now.unwrap_or_default().as_secs() / TURN;
+        #[cfg(test)]
+        let n = n + LATER.with(|l| l.get());
+        n
     }
 
     /// The name of the worktree `g` is in.
@@ -174,9 +183,15 @@ impl Shelf {
     }
 
     /// Run `f` with a git that writes here. It reads nothing else from here,
-    /// so what `f` makes is whole in one place.
+    /// so what `f` makes is whole in one place: the same as long as `g` is
+    /// used, also when the turn changes meanwhile. What `f` needs may have been
+    /// made just before.
     pub(crate) fn write<T>(&self, g: &mut Git, f: impl FnOnce(&mut Git) -> Result<T>) -> Result<T> {
-        let at = self.now(g)?;
+        let mut at = self.now(g)?;
+        match &g.wrote {
+            Some(w) if w.with_extension("") == at.with_extension("") => at.clone_from(w),
+            _ => g.wrote = Some(at.clone()),
+        }
         private(&at)?;
         let also = std::mem::take(&mut g.also);
         g.own = Some(at.clone());

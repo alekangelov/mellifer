@@ -247,6 +247,10 @@ fn assigned(line: &str, bare: bool) -> bool {
                 .or(rest.strip_prefix(':'))
                 .map(str::trim_start);
             let Some(value) = value else { return false };
+            // A longer one is none, and a line can be a whole file.
+            let end = (0..=value.len().min(MOST + 2)).rev();
+            let end = { end }.find(|i| value.is_char_boundary(*i));
+            let value = &value[..end.unwrap_or(0)];
             let value = match value.chars().next() {
                 Some(q @ ('"' | '\'' | '`')) => value[1..].split(q).next(),
                 _ if bare => value.split_whitespace().next(),
@@ -257,9 +261,12 @@ fn assigned(line: &str, bare: bool) -> bool {
     })
 }
 
+/// Bytes of a password or a key that has no form of its own.
+const MOST: usize = 300;
+
 fn random(v: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-.!@#%^&*~".contains(&b);
-    (16..=300).contains(&v.len())
+    (16..=MOST).contains(&v.len())
         && v.bytes().all(ok)
         && v.bytes().any(|b| b.is_ascii_digit())
         && v.bytes().any(|b| b.is_ascii_lowercase())
@@ -309,6 +316,31 @@ fn has_value(line: &str) -> bool {
             .is_some_and(|(_, v)| !v.trim().trim_matches(['"', '\'']).is_empty())
 }
 
+/// Also what isn't shown of a line.
+fn all(l: &Line) -> &str {
+    l.whole.as_deref().unwrap_or(&l.text)
+}
+
+/// A secret that nothing else looks like.
+fn by_its_form(line: &str, next: &str) -> Option<&'static str> {
+    if private(line, next) {
+        return Some("a private key");
+    }
+    line.split(|c| !name_char(c)).find_map(key)
+}
+
+/// Is there one in a text that isn't a file, such as the message of a commit?
+pub fn holds_secret(text: &str) -> bool {
+    let mut lines = text.lines().peekable();
+    while let Some(l) = lines.next() {
+        let next = lines.peek().map_or("", |n| n.trim());
+        if by_its_form(l, next).is_some() || in_address(l) || assigned(l, true) {
+            return true;
+        }
+    }
+    false
+}
+
 fn secrets(f: &File, l: &Look, out: &mut Vec<Flag>) {
     let test = is_test(&f.path);
     let ext = name(&f.path).rsplit_once('.').map_or("", |(_, e)| e);
@@ -317,15 +349,15 @@ fn secrets(f: &File, l: &Look, out: &mut Vec<Flag>) {
             ext,
             "env" | "ini" | "cfg" | "conf" | "properties" | "yml" | "yaml"
         );
+    // A program made it out of the user's code, with what was in that.
+    let bundle = matches!(ext, "js" | "map");
     // What it looks like, and whether its form leaves no doubt.
     let find = |side: &[Seen], i: usize| -> Option<(&'static str, bool)> {
-        let t = &side[i].line.text;
+        let t = all(side[i].line);
         let next = side.get(i + 1).map_or("", |n| n.line.text.trim());
-        if private(t, next) {
-            Some(("a private key", true))
-        } else if let Some(k) = t.split(|c| !name_char(c)).find_map(key) {
-            Some((k, true))
-        } else if test || side[i].test || f.generated {
+        if let Some(sure) = by_its_form(t, next) {
+            Some((sure, true))
+        } else if test || side[i].test || (f.generated && !bundle) {
             None
         } else if in_address(t) {
             Some(("an address with a password in it", false))
@@ -349,7 +381,7 @@ fn secrets(f: &File, l: &Look, out: &mut Vec<Flag>) {
         out.push(flag(FlagKind::Secret, text, s.at()));
     }
     for (i, s) in l.old.iter().enumerate() {
-        let gone = s.news && !l.new.iter().any(|n| n.line.text == s.line.text);
+        let gone = s.news && !l.new.iter().any(|n| all(n.line) == all(s.line));
         if let Some((what, _)) = find(&l.old, i).filter(|_| gone) {
             let text = format!(
                 "Looks like {what}, removed here. If it was ever committed, it is still in git's \

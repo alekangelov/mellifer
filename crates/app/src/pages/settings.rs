@@ -53,6 +53,7 @@ pub enum Sec {
     Policies,
     Notif,
     Boxes,
+    Reach,
     Phone,
     Integ,
     Cli,
@@ -190,7 +191,7 @@ const LAUNCH: [&str; 4] = [
 fn visible(sec: Sec, demo: bool) -> bool {
     match sec {
         // The demo shows the prototype's sections.
-        Sec::Looks | Sec::Terminal | Sec::Layout | Sec::Chats | Sec::Phone => !demo,
+        Sec::Looks | Sec::Terminal | Sec::Layout | Sec::Chats | Sec::Reach | Sec::Phone => !demo,
         Sec::Notif | Sec::Team | Sec::Plugins => demo,
         _ => true,
     }
@@ -199,7 +200,9 @@ fn visible(sec: Sec, demo: bool) -> bool {
 /// [`keywords`] for the live sections, which hold other rows.
 fn keywords_live(sec: Sec) -> &'static str {
     match sec {
-        Sec::General => "settings file json edit text background service log data folder version",
+        Sec::General => {
+            "settings file json edit text background service log data folder version updates go back"
+        }
         Sec::Looks => "looks appearance import export make your own theme",
         Sec::Terminal => "terminal import colours",
         Sec::Layout => "layout",
@@ -209,6 +212,9 @@ fn keywords_live(sec: Sec) -> &'static str {
         }
         Sec::Policies => "policy policies rules sandbox budgets",
         Sec::Boxes => "boxes ssh rent connect where workers run runs at once overflow",
+        Sec::Reach => {
+            "away reach me notifications notify phone telegram bot ntfy push quiet hours message"
+        }
         Sec::Phone => "phone mobile qr code pair tailscale remote",
         Sec::Integ => "integrations github pull requests",
         Sec::Cli => "cli command line terminal crew plugin",
@@ -235,7 +241,7 @@ fn keywords(sec: Sec) -> &'static str {
         Sec::Boxes => {
             "boxes max agents at once pause idle agents warm environment snapshots worker runs"
         }
-        Sec::Phone => "",
+        Sec::Reach | Sec::Phone => "",
         Sec::Integ => "integrations github linear slack sentry",
         Sec::Cli => {
             "cli command line agents can use the cli workers schedule automations computer use crew plugin"
@@ -368,7 +374,7 @@ fn toggle_toast(key: &str, on: bool) -> String {
 
 /// Nav entries in the prototype's order: (section, label, group, icon).
 /// Icons are the prototype's own paths, in assets/icons.
-const NAV: [(Sec, &str, &str, &str); 15] = [
+const NAV: [(Sec, &str, &str, &str); 16] = [
     (Sec::General, "General", "", "settings"),
     (Sec::Looks, "Looks", "", "pencil"),
     (Sec::Terminal, "Terminal", "", "terminal"),
@@ -378,6 +384,7 @@ const NAV: [(Sec, &str, &str, &str); 15] = [
     (Sec::Policies, "Policies", "Agents", "shield"),
     (Sec::Notif, "Notifications", "Agents", "bell"),
     (Sec::Boxes, "Boxes", "Connections", "server"),
+    (Sec::Reach, "When you're away", "Connections", "bell"),
     (Sec::Phone, "Phone", "Connections", "phone"),
     (Sec::Integ, "Integrations", "Connections", "integrations"),
     (Sec::Cli, "CLI & automations", "Connections", "terminal"),
@@ -629,11 +636,25 @@ fn getting_started(v: &MainView) -> Vec<(&'static str, bool)> {
     v.model
         .fleet
         .as_deref()
-        .map(|f| live_start(&f.projects))
+        .map(|f| match !f.history.fresh && at_home(&f.projects) {
+            true => Vec::new(),
+            false => live_start(&f.projects, f.history.fresh),
+        })
         .unwrap_or_default()
 }
 
-fn live_start(projects: &[mellifer_protocol::ProjectView]) -> Vec<(&'static str, bool)> {
+/// Somebody with this many chats needs no list of first steps, whatever is
+/// left on it.
+fn at_home(projects: &[mellifer_protocol::ProjectView]) -> bool {
+    let all = projects.iter().flat_map(|p| &p.sessions);
+    all.filter(|s| s.kind.is_chat()).count() >= 5
+}
+
+/// `fresh`: chats that are here were only brought in.
+fn live_start(
+    projects: &[mellifer_protocol::ProjectView],
+    fresh: bool,
+) -> Vec<(&'static str, bool)> {
     let has = |k: SessionKind| {
         projects
             .iter()
@@ -648,7 +669,7 @@ fn live_start(projects: &[mellifer_protocol::ProjectView]) -> Vec<(&'static str,
     }
     vec![
         ("Open a folder", !projects.is_empty()),
-        ("Send a first message", !used.is_empty()),
+        ("Send a first message", !used.is_empty() && !fresh),
         ("Open a terminal", has(SessionKind::Terminal)),
         ("Try another agent", used.len() > 1),
     ]
@@ -672,7 +693,7 @@ pub(super) fn h3(t: impl Into<SharedString>) -> Div {
 }
 
 /// `.srow`: title, optional description, control on the right.
-pub(super) fn srow(t: impl Into<SharedString>, d: Option<&str>, ctl: impl IntoElement) -> Div {
+pub(crate) fn srow(t: impl Into<SharedString>, d: Option<&str>, ctl: impl IntoElement) -> Div {
     srow_with(t, d.map(|d| text(d.to_string(), 12., MUTE)), ctl)
 }
 
@@ -884,6 +905,7 @@ fn section(v: &MainView, sec: Sec, cx: &mut Context<MainView>) -> Div {
         Sec::Notif => notif(v, cx),
         Sec::Boxes if demo => boxes_demo(v, cx),
         Sec::Boxes => boxes_live(v, cx),
+        Sec::Reach => super::reach::section(v, cx),
         Sec::Phone => super::phone::section(v, cx),
         Sec::Integ => integ(demo, cx),
         Sec::Cli if demo => cli_demo(v, cx),
@@ -1073,8 +1095,7 @@ pub(super) fn load(v: &mut MainView, window: &mut gpui::Window, cx: &mut Context
 
 /// Tell Windows whether to start the app, as the settings say.
 fn autostart_now() -> Result<(), String> {
-    let app = std::env::current_exe().map_err(|e| e.to_string())?;
-    mellifer_sys::start_at_login(&app, prefs::AUTOSTART.on())
+    mellifer_sys::start_at_login(&crate::updates::opener(), prefs::AUTOSTART.on())
         .map_err(|e| format!("Windows didn't take that: {e}"))
 }
 
@@ -1082,6 +1103,16 @@ pub(crate) fn autostart(v: &mut MainView) {
     if let Err(e) = autostart_now() {
         toast::error(v, e);
     }
+}
+
+/// To the card with the updates.
+pub(crate) fn open_general(v: &mut MainView) {
+    v.pages.settings.sec = Sec::General;
+}
+
+/// To the user's phone, or to messages to them.
+pub(crate) fn open_away(v: &mut MainView) {
+    v.pages.settings.sec = Sec::Reach;
 }
 
 /// Use what was picked from a list. A list knows nothing of the window.
@@ -3086,7 +3117,7 @@ fn keys_list(groups: &[(&'static str, Keys)]) -> Div {
 /// Live: do the `ix`th step of [`live_start`].
 fn start_step(v: &mut MainView, ix: usize, window: &mut gpui::Window, cx: &mut Context<MainView>) {
     match ix {
-        0 => v.open_folder(None, None, window, cx),
+        0 => v.go(super::Page::Start, cx),
         1 => v.new_chat(window, cx),
         2 => v.new_terminal_here(window, cx),
         _ => {
@@ -3176,7 +3207,8 @@ mod tests {
         // Live: nothing that isn't there.
         assert!(matches(Sec::Agents, "codex", false));
         assert!(!matches(Sec::Notif, "", false));
-        assert!(NAV.iter().all(|n| !matches(n.0, "quiet", false)));
+        let quiet = NAV.iter().filter(|n| matches(n.0, "quiet", false));
+        assert!(quiet.eq(NAV.iter().filter(|n| n.0 == Sec::Reach)));
         assert!(matches(Sec::Looks, "accent", false));
         assert!(!matches(Sec::General, "accent", false));
         assert!(matches(Sec::Chats, "ctrl+enter", false) || cfg!(target_os = "macos"));
@@ -3201,7 +3233,7 @@ mod tests {
             .unwrap()
         };
         let done = |p: &[mellifer_protocol::ProjectView]| -> Vec<bool> {
-            live_start(p).iter().map(|x| x.1).collect()
+            live_start(p, false).iter().map(|x| x.1).collect()
         };
         assert_eq!(done(&[]), [false; 4]);
         assert_eq!(done(&[project(&[])]), [true, false, false, false]);
@@ -3210,6 +3242,11 @@ mod tests {
             done(&[project(&["claude", "terminal"]), project(&["codex"])]),
             [true; 4]
         );
+        // Brought in isn't written, and somebody who is used to it all isn't
+        // shown first steps.
+        assert!(!live_start(&[project(&["codex"])], true)[1].1);
+        assert!(!at_home(&[project(&["claude"; 4])]));
+        assert!(at_home(&[project(&["claude"; 5])]));
     }
 
     #[test]

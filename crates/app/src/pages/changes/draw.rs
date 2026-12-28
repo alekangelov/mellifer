@@ -22,7 +22,7 @@ use mellifer_ui::{
 use super::acts::{self, Open};
 use super::ink::{self, InkLine};
 use super::rows::{self, Note, Row, Spot};
-use super::{LINE_H, Look, Panel, Sel, frame};
+use super::{LINE_H, Look, Sel, frame};
 use crate::box_files::shown;
 use crate::context::{self, RightClick, item};
 use crate::view::{MainView, tip};
@@ -197,7 +197,7 @@ pub fn file_bar(
     let said = r.comments.iter().filter(|c| c.path == file.path && !c.done);
     let said = said.count();
     let going = l.going.contains(&file.path);
-    let picks = matches!(l.panel, Panel::Commit(_));
+    let picks = l.picks();
     let id = |what: &str| SharedString::from(format!("rf-{what}{pinned}-{f}"));
     let narrow = l.narrow();
     let was = file.was.as_deref().map(shown);
@@ -376,7 +376,7 @@ fn part_row(l: &Look, f: usize, n: usize, h: &Hunk, cx: &mut Context<MainView>) 
     let on = is_cur(l, h);
     let folded = l.show.folds(h);
     let going = l.going.contains(&h.id);
-    let picks = matches!(l.panel, Panel::Commit(_));
+    let picks = l.picks();
     let group = SharedString::from(format!("part-{f}-{n}"));
     let id = |what: &str| SharedString::from(format!("rp-{what}-{f}-{n}"));
     let count = |k| h.lines.iter().filter(|x| x.kind == k).count() as u32;

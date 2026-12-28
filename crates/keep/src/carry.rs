@@ -66,11 +66,13 @@ pub(crate) struct Git {
     pub(crate) also: Vec<PathBuf>,
     /// Where snapshots of this folder go.
     pub(crate) shelf: Option<Shelf>,
+    /// Where on the shelf it wrote last.
+    pub(crate) wrote: Option<PathBuf>,
 }
 
 /// Runs of git here must never start a command that a repository names: an
 /// agent can write there.
-const SAFE: [(&str, &str); 8] = [
+const SAFE: [(&str, &str); 9] = [
     // Empty, not `false`: before 2.36 that is the name of a program, and git
     // starts it twice in each call.
     ("core.fsmonitor", ""),
@@ -79,9 +81,51 @@ const SAFE: [(&str, &str); 8] = [
     ("core.sshCommand", "false"),
     ("gc.auto", "0"),
     ("maintenance.auto", "false"),
+    ("advice.graftFileDeprecated", "false"),
     ("submodule.recurse", "false"),
     ("fetch.recurseSubmodules", "false"),
 ];
+
+/// A virus scanner can have a new object of ours open for a moment, and git
+/// gives up at once.
+fn patient<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let held = |e: &str| {
+        e.contains("Permission denied")
+            && (e.contains("unable to write") || e.contains("unable to create"))
+    };
+    let mut wait = std::time::Duration::from_millis(100);
+    loop {
+        match f() {
+            Err(e) if held(&e) && wait.as_millis() < 1000 => {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_that_a_scanner_holds_is_written_again() {
+    let mut n = 0;
+    let mut fails = |most: u32, why: &str| {
+        n = 0;
+        let r = patient(|| {
+            n += 1;
+            if n > most {
+                Ok(())
+            } else {
+                Err(why.to_string())
+            }
+        });
+        (r.is_ok(), n)
+    };
+    let why = "git update-index: error: unable to write file x/97/5f: Permission denied";
+    assert_eq!(fails(2, why), (true, 3));
+    assert_eq!(fails(99, why), (false, 5));
+    assert_eq!(fails(2, "git add: x: Permission denied"), (false, 1));
+}
 
 impl Git {
     pub(crate) fn at(dir: &Path) -> Git {
@@ -95,6 +139,7 @@ impl Git {
             own: None,
             also: Vec::new(),
             shelf: None,
+            wrote: None,
         }
     }
 
@@ -160,6 +205,12 @@ impl Git {
         Ok((g, prefix.trim_end_matches('/').to_string()))
     }
 
+    /// With a setting that counts more than the repository's.
+    pub(crate) fn with(mut self, key: &str, value: &str) -> Git {
+        self.safe.push((key.into(), value.into()));
+        self
+    }
+
     pub(crate) fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new("git");
         // For an old git; the rest can only be said in the environment, where
@@ -191,6 +242,9 @@ impl Git {
             // Looking must not take the index from an agent that is committing.
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
+            // Refs and a file that show other commits than there are.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", mellifer_sys::NO_HOOKS.0)
             .env("GIT_ALLOW_PROTOCOL", "file");
         if let Some(i) = &self.index {
             c.env("GIT_INDEX_FILE", i);
@@ -222,6 +276,13 @@ impl Git {
 
     /// File names are bytes.
     pub(crate) fn bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        match self.own {
+            Some(_) => patient(|| self.once(args, input)),
+            None => self.once(args, input),
+        }
+    }
+
+    fn once(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut c = self
             .cmd(args)
             .stdin(Stdio::piped())
@@ -299,6 +360,11 @@ impl Git {
         self.run(&["rev-parse", "-q", "--verify", what])
             .ok()
             .filter(|s| !s.is_empty())
+    }
+
+    /// For a worktree that was just made: git needn't be asked.
+    pub(crate) fn set_dirs(&mut self, own: PathBuf, common: PathBuf) {
+        self.dirs = Some((own, common));
     }
 
     pub(crate) fn dir(&self) -> Result<PathBuf> {
@@ -430,8 +496,16 @@ fn stage(g: &Git, m: &Moves, head: &str) -> Result<()> {
     if let Some(synced) = &m.synced {
         let same_base = g.id(&format!("{synced}^")).as_deref() == Some(head);
         let mut known = Vec::new();
+        let root = mellifer_sys::spot::Root::open(&g.top).map_err(io_err)?;
+        // On Windows and Macs `a.txt` is there for `A.txt` too. After a rename
+        // the old name must not come back.
+        let is_file = |name: &[u8]| match root.spot(name, false) {
+            Ok(s) => s.is_some_and(|s| s.is_there().unwrap_or(false)) && !g.path(name).is_dir(),
+            Err(_) => there(&g.path(name)),
+        };
         for ch in g.changes(head, synced)? {
             let ours = match ch.kind {
+                b'A' if !ch.is_inside() => is_file(&ch.name),
                 b'A' => there(&g.path(&ch.name)),
                 b'D' => false,
                 _ => same_base,
@@ -450,7 +524,13 @@ fn stage(g: &Git, m: &Moves, head: &str) -> Result<()> {
     let mut names = Vec::new();
     // A sign-in stays where it is, also when the folder is somebody's home.
     let mine = |n: &&[u8]| !n.ends_with(b"/") && !crate::files::is_login(&g.path(n));
-    for n in words(&g.bytes(&ls, b"")?).filter(mine) {
+    let all = g.bytes(&ls, b"")?;
+    // A file that is a folder now must go before what is in the folder comes:
+    // after that, git says that it is a directory.
+    let mut all: Vec<&[u8]> = words(&all).filter(mine).collect();
+    all.sort_unstable();
+    all.dedup();
+    for n in all {
         names.extend_from_slice(n);
         names.push(0);
     }
@@ -609,6 +689,9 @@ pub fn look(dir: &Path, shelf: &Path) -> Look {
     has.extend(g.id("HEAD^{commit}"));
     let synced = m.as_ref().and_then(|m| m.synced.clone());
     has.extend(synced.clone());
+    // The other end can have that one, if a move was cut off before this end
+    // heard of it.
+    has.extend(m.and_then(|m| m.out.clone()));
     Look {
         free: false,
         repo: true,
@@ -1158,6 +1241,7 @@ fn place(
             g.top.display()
         ));
     }
+    put::wait_for_git(g)?;
     let here = snapshot(g, m)?;
     let marks = staying::marks(g)?;
     let odd = crate::aside::odd(g)?;
@@ -1203,9 +1287,10 @@ fn place(
             let mv = put::Move::ready(g, m, &changes, side, |n| marks.has(n), other)?;
             // The branch before the files: if git can't have it, nothing
             // changed yet.
-            match mv.branch(g)? {
-                true => Some(mv),
-                false => {
+            match mv.branch(g) {
+                Err(e) => return Err(mv.back(e)),
+                Ok(true) => Some(mv),
+                Ok(false) => {
                     mv.drop_it();
                     None
                 }
@@ -1219,9 +1304,9 @@ fn place(
         mv.files(g)?;
         put::set_head(g, &head)?;
         put::step("head")?;
-        g.run(&["read-tree", &tree])?;
+        put::patient(|| g.run(&["read-tree", &tree]))?;
         put::step("index")?;
-        marks.put_back(g, &edited)?;
+        put::patient(|| marks.put_back(g, &edited))?;
         let _ = g.run(&["update-index", "-q", "--refresh"]);
         // What somebody saves from now on is theirs, and the next move into
         // this folder must see that.
@@ -1280,11 +1365,30 @@ fn in_the_way(g: &Git, changes: &[Change]) -> bool {
         // A renamed file can be there under its old spelling.
         let blocks = |n: &[u8]| !gone.contains(&n.to_ascii_lowercase());
         let above = c.name.iter().enumerate().filter(|(_, b)| **b == b'/');
-        (there(&g.path(&c.name)) && blocks(&c.name))
+        // A folder may go when all in it does.
+        let full = |at: &Path| at.is_dir() && !at.is_symlink() && all_gone(at, &c.name, &gone);
+        let at = g.path(&c.name);
+        (there(&at) && blocks(&c.name) && !full(&at))
             || above.map(|(i, _)| &c.name[..i]).any(|dir| {
                 let m = std::fs::symlink_metadata(g.path(dir));
                 m.is_ok_and(|m| !m.is_dir()) && blocks(dir)
             })
+    })
+}
+
+/// Is every file in the folder `at`, which git calls `name`, in `gone`?
+fn all_gone(at: &Path, name: &[u8], gone: &HashSet<Vec<u8>>) -> bool {
+    let Ok(all) = std::fs::read_dir(at) else {
+        return false;
+    };
+    all.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        let file = e.file_name();
+        let name = [name, b"/", file.to_string_lossy().as_bytes()].concat();
+        match e.file_type().is_ok_and(|t| t.is_dir()) {
+            true => all_gone(&e.path(), &name, gone),
+            false => gone.contains(&name.to_ascii_lowercase()),
+        }
     })
 }
 
@@ -2148,6 +2252,8 @@ mod tests {
         t: tempfile::TempDir,
         a: PathBuf,
         g: Git,
+        /// How often a `git status` changed the index.
+        anew: std::cell::Cell<u32>,
     }
 
     fn copy(from: &Path, to: &Path) {
@@ -2196,7 +2302,8 @@ mod tests {
             pack(&b, &shelf(&b), &f, &look(&a, &shelf(&a)).has, true).unwrap();
             copy(&a, &t.path().join("keep/a"));
             copy(&shelf(&a), &t.path().join("keep/shelf"));
-            Way { t, a, g }
+            let anew = Default::default();
+            Way { t, a, g, anew }
         }
 
         /// As it was at first: making another one takes long.
@@ -2518,7 +2625,15 @@ mod tests {
         std::thread::scope(|s| {
             let all = p.map(|f| {
                 let b = &b;
-                s.spawn(move || unpack(b, &shelf(b), "pc", File::open(f).unwrap()))
+                s.spawn(move || {
+                    loop {
+                        match unpack(b, &shelf(b), "pc", File::open(&f).unwrap()) {
+                            // Two others before it can take longer than `WAIT`.
+                            Err(e) if e.contains("another move of this folder") => {}
+                            r => return r,
+                        }
+                    }
+                })
             });
             for r in all {
                 assert_eq!(r.join().unwrap().unwrap().aside, None);
@@ -2587,5 +2702,318 @@ mod tests {
         assert_eq!(go().unwrap().aside, None);
         assert_eq!(text(b.join("a.txt")), "one\n");
         assert_eq!(there().count(), 2, "it and what is known of it");
+    }
+
+    impl Way {
+        /// Git writes the index anew, with the same in it.
+        fn status(&self) {
+            let f = self.a.join("same.txt");
+            let was = std::fs::read(self.a.join(".git/index")).unwrap();
+            if let Ok(f) = File::options().write(true).open(f) {
+                let long_ago = std::time::SystemTime::now() - Duration::from_secs(99);
+                f.set_modified(long_ago).unwrap();
+            }
+            // Not `Git`: that takes no locks to look.
+            let out = Command::new("git")
+                .arg("status")
+                .current_dir(&self.a)
+                .output();
+            assert!(out.unwrap().status.success());
+            let now = std::fs::read(self.a.join(".git/index")).unwrap();
+            self.anew.set(self.anew.get() + u32::from(now != was));
+        }
+
+        fn told(&self) -> String {
+            told(&self.a, &shelf(&self.a)).join("\n")
+        }
+    }
+
+    #[test]
+    fn somebody_who_looks_with_git_does_not_keep_it_from_going_back() {
+        let w = Way::new();
+        let all = w.steps();
+        w.again();
+        let git = w.git();
+        // The first step after the files, and the last one.
+        for n in [all - 4, all - 2] {
+            for k in 0.. {
+                w.again();
+                between(at(n, || false), || w.unpack()).unwrap_err();
+                w.status();
+                let done = steps_to(k, || recover(&shelf(&w.a)));
+                w.status();
+                recover(&shelf(&w.a));
+                let what = format!("step {n}, then {k}");
+                w.whole("", &what);
+                assert!(!w.moved(), "{what}");
+                assert_eq!(w.git(), git, "{what}");
+                assert_eq!(w.told(), "");
+                if done {
+                    break;
+                }
+            }
+        }
+        assert!(w.anew.get() > 9, "{}", w.anew.get());
+    }
+
+    #[test]
+    fn what_was_staged_after_a_kill_stays_and_the_branch_goes_back() {
+        let w = Way::new();
+        let all = w.steps();
+        for n in all - 4..all - 1 {
+            w.again();
+            let head = w.g.id("HEAD");
+            between(at(n, || false), || w.unpack()).unwrap_err();
+            // The files are back, and it was killed once more.
+            let end = |what: &str| what != "files back";
+            between(end, || recover(&shelf(&w.a)));
+            write(w.a.join("mine.txt"), "mine\n").unwrap();
+            w.g.run(&["add", "mine.txt"]).unwrap();
+            recover(&shelf(&w.a));
+            let what = format!("step {n}");
+            w.whole("", &what);
+            assert_eq!(w.g.id("HEAD"), head, "{what}");
+            assert!(w.g.run(&["ls-files"]).unwrap().contains("mine.txt"));
+            // For as long as nobody goes on from there.
+            for _ in 0..2 {
+                assert!(w.told().contains("what is staged"), "{what}: {}", w.told());
+            }
+            w.g.run(&["reset", "-q"]).unwrap();
+            w.g.run(&["commit", "-qm", "on", "--allow-empty"]).unwrap();
+            assert_eq!(w.told(), "", "{what}");
+        }
+    }
+
+    #[test]
+    fn a_branch_that_can_not_go_back_is_told_until_it_can() {
+        let w = Way::new();
+        let all = w.steps();
+        w.again();
+        let git = w.git();
+        between(at(all - 2, || false), || w.unpack()).unwrap_err();
+        let lock = w.a.join(".git/refs/heads/main.lock");
+        write(&lock, "").unwrap();
+        for _ in 0..2 {
+            let t = w.told();
+            assert!(t.contains("could not be put back yet"), "{t}");
+        }
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(w.told(), "");
+        w.whole("", "");
+        assert_eq!(w.git(), git);
+    }
+
+    #[test]
+    fn another_git_is_waited_for() {
+        let w = Way::new();
+        let git = w.git();
+        let lock = w.a.join(".git/index.lock");
+        write(&lock, "").unwrap();
+        let e = w.unpack().unwrap_err();
+        assert!(
+            e.contains("another git is at work") && !e.contains("Unable"),
+            "{e}"
+        );
+        w.whole("", "held");
+        // It comes in the middle and stays.
+        std::fs::remove_file(&lock).unwrap();
+        let l = lock.clone();
+        let come = move |what: &str| {
+            if what == "head" {
+                write(&l, "").unwrap();
+            }
+            true
+        };
+        let e = between(come, || w.unpack()).unwrap_err();
+        assert!(
+            e.contains("another git is at work") && !e.contains("Unable"),
+            "{e}"
+        );
+        std::fs::remove_file(&lock).unwrap();
+        w.whole("", "in the middle");
+        assert!(!w.moved());
+        assert_eq!(w.git(), git);
+        // One that ends is only waited for.
+        write(&lock, "").unwrap();
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::remove_file(lock).unwrap();
+        });
+        assert_eq!(w.unpack().unwrap().aside, None);
+        end.join().unwrap();
+        assert!(w.moved());
+    }
+
+    /// Killed while it had the index: that isn't another git.
+    #[test]
+    fn a_lock_of_ours_that_was_left_is_in_nobodys_way() {
+        let w = Way::new();
+        let git = w.git();
+        let lock = w.a.join(".git/index.lock");
+        // No program has this number, on any system.
+        let left = "mellifer 4194999 mellifer-gone";
+        let all = w.steps();
+        w.again();
+        between(at(all - 2, || false), || w.unpack()).unwrap_err();
+        write(&lock, left).unwrap();
+        assert_eq!(w.told(), "");
+        w.whole("", "");
+        assert_eq!(w.git(), git);
+        write(&lock, left).unwrap();
+        assert_eq!(w.unpack().unwrap().aside, None);
+        assert!(w.moved() && !lock.exists());
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_goes_back_after_a_kill() {
+        // Both ways at once.
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let g = repo(&a);
+        std::fs::create_dir(a.join("gone")).unwrap();
+        write(a.join("gone/in"), "in\n").unwrap();
+        send(&a, &b, "pc");
+        std::fs::remove_file(b.join("a.txt")).unwrap();
+        std::fs::create_dir(b.join("a.txt")).unwrap();
+        write(b.join("a.txt/in"), "in\n").unwrap();
+        std::fs::remove_dir_all(b.join("gone")).unwrap();
+        write(b.join("gone"), "gone\n").unwrap();
+        let f = t.path().join("p");
+        pack(&b, &shelf(&b), &f, &look(&a, &shelf(&a)).has, true).unwrap();
+        let before = status(&g);
+        let go = || unpack(&a, &shelf(&a), "box", File::open(&f).unwrap());
+        for n in 0.. {
+            let r = between(at(n, || false), go);
+            recover(&shelf(&a));
+            if r.is_ok() {
+                assert!(n > 9);
+                break;
+            }
+            if a.join("gone").is_file() {
+                // It was through but for the tidying.
+                continue;
+            }
+            assert_eq!(text(a.join("a.txt")), "one\n", "step {n}");
+            assert_eq!(text(a.join("gone/in")), "in\n", "step {n}");
+            assert_eq!(status(&g), before);
+        }
+        assert_eq!(text(a.join("a.txt/in")), "in\n");
+        assert_eq!(text(a.join("gone")), "gone\n");
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_and_back() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        repo(&a);
+        assert_eq!(send(&a, &b, "pc").aside, None);
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            std::fs::remove_file(from.join("a.txt")).unwrap();
+            std::fs::create_dir(from.join("a.txt")).unwrap();
+            write(from.join("a.txt/in"), "in\n").unwrap();
+            assert_eq!(send(from, to, "x").aside, None);
+            assert_eq!(text(to.join("a.txt/in")), "in\n");
+            std::fs::remove_dir_all(to.join("a.txt")).unwrap();
+            write(to.join("a.txt"), "again\n").unwrap();
+            assert_eq!(send(to, from, "x").aside, None);
+            assert_eq!(text(from.join("a.txt")), "again\n");
+        }
+    }
+
+    #[test]
+    fn a_new_spelling_that_was_committed_is_the_only_one() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let g = repo(&a);
+        for f in ["Readme.md", "Docs/x.md"] {
+            std::fs::create_dir_all(a.join(f).parent().unwrap()).unwrap();
+            // Only what came uncommitted is looked for by its old name.
+            write(a.join(f), "text\n").unwrap();
+        }
+        assert_eq!(send(&a, &b, "pc").aside, None);
+        let h = Git::at(&b);
+        for (old, new) in [("Readme.md", "README.md"), ("Docs", "docs")] {
+            std::fs::rename(b.join(old), b.join("other")).unwrap();
+            std::fs::rename(b.join("other"), b.join(new)).unwrap();
+        }
+        h.run(&["add", "-A"]).unwrap();
+        h.run(&["commit", "-qm", "names"]).unwrap();
+        assert_eq!(send(&b, &a, "box").aside, None);
+        let all = g.run(&["ls-files"]).unwrap();
+        assert_eq!(all, ".gitignore\nREADME.md\na.txt\ndocs/x.md\ngone.txt");
+        assert_eq!(status(&g), "");
+        let names = crate::shelf::names(&a);
+        for n in ["README.md", "docs"] {
+            assert!(names.iter().any(|x| x == n), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_written_as_a_move_ended_is_named() {
+        let w = Way::new();
+        let a = w.a.clone();
+        let write_on = move |what: &str| {
+            if what == "saved" {
+                let n = crate::shelf::names(&a);
+                let work = n.iter().find(|n| n.contains("mellifer")).unwrap();
+                let old = |n| a.join(work).join(format!("o{n}"));
+                let old = (0..9)
+                    .map(old)
+                    .find(|o| there(o) && text(o.clone()) == "s\n");
+                write(old.unwrap(), "written on\n").unwrap();
+            }
+            true
+        };
+        assert_eq!(between(write_on, || w.unpack()).unwrap().aside, None);
+        w.whole("", "");
+        let t = w.told();
+        assert!(
+            t.contains("sub/s.txt.later") && !t.contains("broke off"),
+            "{t}"
+        );
+        let dir = t.rsplit_once(", in ").unwrap().1.trim_end_matches('.');
+        assert_eq!(text(Path::new(dir).join("sub/s.txt.later")), "written on\n");
+    }
+
+    #[test]
+    fn the_first_end_knows_what_it_sent_when_nobody_said_it_arrived() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        repo(&a);
+        write(a.join("a.txt"), "two\n").unwrap();
+        let f = t.path().join("p");
+        let go = || {
+            let l = look(&b, &shelf(&b));
+            pack(&a, &shelf(&a), &f, &l.has, l.large).unwrap();
+            unpack(&b, &shelf(&b), "pc", File::open(&f).unwrap()).unwrap()
+        };
+        go();
+        // The service was killed here. The next one looks for the folder so.
+        let there = look(&b, &shelf(&b)).synced.unwrap();
+        assert!(look(&a, &shelf(&a)).has.contains(&there));
+        write(a.join("a.txt"), "three\n").unwrap();
+        assert_eq!(go().aside, None);
+        assert_eq!(text(b.join("a.txt")), "three\n");
+    }
+
+    #[test]
+    fn a_note_that_was_never_finished_goes() {
+        let w = Way::new();
+        let at = shelf(&w.a).join("carry");
+        let key = Shelf::key(&Git::open(&w.a).unwrap().0).unwrap();
+        let half = at.join(key).join("note.new");
+        write(&half, "half").unwrap();
+        recover(&shelf(&w.a));
+        assert!(half.exists(), "somebody may be writing it");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let f = File::options().write(true).open(&half).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+        recover(&shelf(&w.a));
+        assert!(!half.exists());
+        write(&half, "half").unwrap();
+        // Refused at the last moment: nothing writes a new one over it.
+        put::settle(half.parent().unwrap(), &w.a).unwrap();
+        assert!(!half.exists());
     }
 }

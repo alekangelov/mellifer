@@ -6,16 +6,26 @@
 
 mod acts;
 mod agents;
+mod allowed;
+mod copies;
 mod ends;
+mod history;
+mod kept;
 mod library;
 mod phone;
+mod reach;
+mod restored;
 mod review;
+mod ship;
+mod shrink;
+mod starts;
 
 use std::path::{Path, PathBuf};
 
 use mellifer_core::{
     Agent, Author, BoxCheck, BoxHost, CheckIn, Crew, Goal, GoalStatus, Id, Project, Run, RunKind,
     RunMode, RunStatus, Session, SessionKind, SessionState,
+    remote::BoxProc,
     session::{ChatMode, ChatOptions},
 };
 pub use phone::{Phone, PhoneAccess};
@@ -23,8 +33,13 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use acts::{Trees, UndoNote};
 pub use agents::AgentSeen;
+pub use history::{Import, Shelved};
+pub use kept::{Kept, drop_kept, is_kept, kept, tidy_kept};
 pub use library::Hit;
+pub use reach::{Link, Waits};
 pub use review::{Remark, Reviewed};
+pub use shrink::{Room, copy};
+pub use starts::AllowedStart;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,9 +54,53 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error(
+        "your chats were last used with a newer Mellifer (database {found}, this one reads up to \
+         {reads}). Install the newer version again to open them; nothing was changed"
+    )]
+    Newer { found: usize, reads: usize },
+    #[error("could not copy the database before changing it: {0}. Nothing was changed")]
+    Copy(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn version_of(conn: &Connection) -> Result<usize> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(v.max(0) as usize)
+}
+
+/// An older Mellifer can't read what a newer one makes of the database, so
+/// before that a copy goes to `mellifer.db.v<kind>`. `mellifer-update` puts it
+/// back when a new version doesn't work, and when the user goes back.
+///
+/// It has a name of its own and never replaces an earlier one, which may hold
+/// what is nowhere else.
+fn copy_before(conn: &Connection, path: &Path, kind: usize) -> Result<PathBuf> {
+    let name = |end: &str| {
+        let mut n = path.as_os_str().to_owned();
+        n.push(format!(".v{kind}{end}"));
+        PathBuf::from(n)
+    };
+    let mut all = std::iter::once(name("")).chain((2..).map(|n| name(&format!("-{n}"))));
+    let copy = all.find(|p| std::fs::symlink_metadata(p).is_err());
+    let (part, copy) = (name(".part"), copy.expect("there is no end of names"));
+    let bad = |e: &dyn std::fmt::Display| Error::Copy(e.to_string());
+    let _ = std::fs::remove_file(&part);
+    conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            bad(&e)
+        })?;
+    // Under its name only when it is whole and on the disk.
+    std::fs::File::options()
+        .write(true)
+        .open(&part)
+        .and_then(|f| f.sync_all())
+        .and_then(|()| std::fs::rename(&part, &copy))
+        .map_err(|e| bad(&e))?;
+    Ok(copy)
+}
 
 /// Unix seconds now.
 pub fn now() -> i64 {
@@ -237,7 +296,61 @@ const MIGRATIONS: &[&str] = &[
     // 21: the user's own agents, what is known about all of them, and
     // terminals that run something else than the shell
     agents::TABLES,
+    // 22: the few events and runs that are looked for among all of them
+    LOOKED_FOR,
+    // 23: chats that work in a copy of their project
+    copies::TABLES,
+    // 24: messages to the user while they are away
+    reach::TABLES,
+    // 25: commands that need no question any more
+    allowed::TABLES,
+    // 26: chats from the agents' own files, and chats being deleted
+    history::TABLES,
+    // 27: the pull request each chat follows
+    ship::TABLES,
+    // 28: how much of a chat is in the agent's own file as well
+    history::KNOWN,
+    // 29: to see that the agent's own file is another one than before
+    history::MARK,
+    // 30: the port of each copy
+    copies::PORTS,
+    // 31: which files the user allowed to start programs
+    starts::TABLES,
+    // 32: who said yes
+    starts::BY,
+    // 33: the agent of a run on this computer, for a service after a crash
+    "ALTER TABLE runs ADD COLUMN agent_proc TEXT;",
+    // 34: stops that a box doesn't know of yet
+    stops::TABLES,
+    // 35: the same as 33 for the answer that a chat's agent is writing
+    "ALTER TABLE sessions ADD COLUMN agent_proc TEXT;",
+    // 36: when the agent with `remote_pid` began, as its box says it
+    "ALTER TABLE runs ADD COLUMN remote_since TEXT;",
 ];
+
+/// A query uses such an index only if it repeats what stands after `WHERE`,
+/// word for word. Lines hold up to megabytes, and the store is locked while
+/// they are read.
+const LOOKED_FOR: &str = r#"
+    CREATE INDEX session_events_init ON session_events(session_id, at, seq)
+        WHERE substr(json, 1, 200) LIKE '%"subtype":"init"%';
+    CREATE INDEX session_events_total ON session_events(session_id, seq)
+        WHERE json LIKE '%"total_cost_usd"%';
+    CREATE INDEX runs_spent ON runs(COALESCE(started_at, created_at), cost_usd);
+    CREATE INDEX runs_box ON runs(id, box_name) WHERE box_name IS NOT NULL;
+"#;
+
+const TOTAL: &str = r#"SELECT json_extract(json, '$.total_cost_usd') FROM session_events
+    WHERE session_id=?1 AND json LIKE '%"total_cost_usd"%'
+    AND CASE WHEN json_valid(json) THEN json_extract(json, '$.type')='result'
+        AND json_extract(json, '$.session_id')=?2 ELSE 0 END
+    ORDER BY seq DESC LIMIT 1"#;
+
+/// Without `INDEXED BY` a small database reads the chats instead.
+const LAST_INIT: &str = r#"SELECT e.json FROM sessions s
+    JOIN session_events e INDEXED BY session_events_init ON s.id=e.session_id
+    WHERE s.project_id=?1 AND substr(e.json, 1, 200) LIKE '%"subtype":"init"%'
+    AND e.json LIKE '%"slash_commands"%' ORDER BY e.at DESC, e.seq DESC LIMIT 1"#;
 
 const SPENT: &str = "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM runs \
       WHERE COALESCE(started_at, created_at) >= ?1) + \
@@ -246,7 +359,18 @@ const SPENT: &str = "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM runs \
 const SESSIONS: &str = "SELECT id, project_id, kind, title, state, agent_session, error, \
              (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events WHERE session_id=sessions.id \
               AND cost_usd != 0), \
-             created_at, updated_at, model, effort, mode, run FROM sessions ORDER BY id";
+             created_at, updated_at, model, effort, mode, run, copy, \
+             (SELECT port FROM copy_ports \
+              WHERE copy=json_extract(sessions.copy, '$.id')) FROM sessions \
+             WHERE shelf=0 ORDER BY id";
+
+const SESSION: &str = "SELECT id, project_id, kind, title, state, agent_session, error, \
+             (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events WHERE session_id=sessions.id \
+              AND cost_usd != 0), \
+             created_at, updated_at, model, effort, mode, run, copy, \
+             (SELECT port FROM copy_ports \
+              WHERE copy=json_extract(sessions.copy, '$.id')) FROM sessions \
+             WHERE id=?1 AND shelf!=2";
 
 /// 10: how each answer in a chat ended, and which end the user has seen. What
 /// was there before counts as seen.
@@ -270,6 +394,8 @@ const ENDS: &str = r#"
 "#;
 
 /// Where a rented box is in its setup (`boxes.provision_state`).
+pub mod stops;
+
 pub mod provision {
     /// Hetzner is creating and booting the server.
     pub const RENTING: &str = "renting";
@@ -472,9 +598,36 @@ impl Store {
                 source,
             })?;
         }
+        shrink::recover(path)?;
         let conn = Connection::open(path)?;
+        shrink::prepare(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let found = version_of(&conn)?;
+        if found == 0 || found >= MIGRATIONS.len() {
+            return Self::init(conn);
+        }
+        let copy = copy_before(&conn, path, found)?;
+        Self::init(conn).inspect_err(|_| {
+            // Nothing was changed, so whoever tries again and again doesn't
+            // fill the disk.
+            if Self::kind_of(path).is_ok_and(|now| now == found) {
+                let _ = std::fs::remove_file(&copy);
+            }
+        })
+    }
+
+    /// Which kind of database is at `path`, without changing it. 0: none.
+    pub fn kind_of(path: &Path) -> Result<usize> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        version_of(&Connection::open(path)?)
+    }
+
+    /// The [`Self::kind_of`] a database has once this version opened it.
+    pub fn newest_kind() -> usize {
+        MIGRATIONS.len()
     }
 
     pub fn open_in_memory() -> Result<Store> {
@@ -486,8 +639,14 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // The same few questions are asked every second.
         conn.set_prepared_statement_cache_capacity(64);
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let version = version_of(&conn)?;
+        if version > MIGRATIONS.len() {
+            return Err(Error::Newer {
+                found: version,
+                reads: MIGRATIONS.len(),
+            });
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
@@ -832,13 +991,16 @@ impl Store {
 
     /// Runs with one of `statuses` (all if empty), oldest first.
     pub fn runs_with_status(&self, statuses: &[RunStatus]) -> Result<Vec<Run>> {
-        let mut st = self.conn.prepare_cached("SELECT * FROM runs ORDER BY id")?;
-        let rows = st.query_map([], run_row)?;
-        let all: Vec<Run> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(all
-            .into_iter()
-            .filter(|r| statuses.is_empty() || statuses.contains(&r.status))
-            .collect())
+        let some = match statuses.len() {
+            0 => String::new(),
+            n => format!("WHERE status IN ({})", vec!["?"; n].join(",")),
+        };
+        let mut st = self
+            .conn
+            .prepare_cached(&format!("SELECT * FROM runs {some} ORDER BY id"))?;
+        let names = statuses.iter().map(|s| s.as_str());
+        let rows = st.query_map(rusqlite::params_from_iter(names), run_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The most recent `limit` runs, newest first.
@@ -947,24 +1109,74 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The agent's pid on its box while it runs, so a restarted daemon can
-    /// still stop it.
-    pub fn set_remote_pid(&self, id: Id, pid: Option<u32>) -> Result<()> {
+    /// The agent on its box while it runs, so a restarted daemon can still
+    /// stop it.
+    pub fn set_remote_proc(&self, id: Id, p: Option<&BoxProc>) -> Result<()> {
         self.conn.execute(
-            "UPDATE runs SET remote_pid=?2 WHERE id=?1",
-            params![id, pid],
+            "UPDATE runs SET remote_pid=?2, remote_since=?3 WHERE id=?1",
+            params![id, p.map(|p| p.pid), p.map(|p| &p.since)],
         )?;
         Ok(())
     }
 
     /// Runs that may still be alive on a box with nobody reading them:
-    /// `(run id, box, pid)` for runs no longer `running` that still have a pid.
-    pub fn remote_orphans(&self) -> Result<Vec<(Id, String, u32)>> {
+    /// run id, box and agent of runs no longer `running` that still have one.
+    pub fn remote_orphans(&self) -> Result<Vec<(Id, String, BoxProc)>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, box_name, remote_pid FROM runs
+            "SELECT id, box_name, remote_pid, COALESCE(remote_since, '') FROM runs
              WHERE remote_pid IS NOT NULL AND box_name IS NOT NULL AND status != 'running'",
         )?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map([], |r| {
+            let p = BoxProc {
+                pid: r.get(2)?,
+                pgid: None,
+                since: r.get(3)?,
+            };
+            Ok((r.get(0)?, r.get(1)?, p))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The agent of a run on this computer while it works, as the daemon notes
+    /// it. What is still there after a start was left by one that crashed.
+    pub fn set_run_agent(&self, id: Id, agent: Option<&str>) -> Result<()> {
+        let sql = "UPDATE runs SET agent_proc=?2 WHERE id=?1";
+        self.conn.execute(sql, params![id, agent])?;
+        Ok(())
+    }
+
+    pub fn run_agent(&self, id: Id) -> Result<Option<String>> {
+        let sql = "SELECT agent_proc FROM runs WHERE id=?1";
+        Ok(self.conn.query_row(sql, [id], |r| r.get(0))?)
+    }
+
+    /// Every run with such a note.
+    pub fn runs_with_agent(&self) -> Result<Vec<Run>> {
+        let sql = "SELECT * FROM runs WHERE agent_proc IS NOT NULL ORDER BY id";
+        let mut st = self.conn.prepare_cached(sql)?;
+        let rows = st.query_map([], run_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// As [`Store::set_run_agent`], while the agent of chat `id` answers.
+    pub fn set_session_agent(&self, id: Id, agent: Option<&str>) -> Result<()> {
+        let sql = "UPDATE sessions SET agent_proc=?2 WHERE id=?1";
+        self.conn.execute(sql, params![id, agent])?;
+        Ok(())
+    }
+
+    /// `None` also for a chat that is deleted.
+    pub fn session_agent(&self, id: Id) -> Result<Option<String>> {
+        let sql = "SELECT agent_proc FROM sessions WHERE id=?1";
+        let r = self.conn.query_row(sql, [id], |r| r.get(0)).optional()?;
+        Ok(r.flatten())
+    }
+
+    /// Every chat with such a note.
+    pub fn sessions_with_agent(&self) -> Result<Vec<Id>> {
+        let sql = "SELECT id FROM sessions WHERE agent_proc IS NOT NULL ORDER BY id";
+        let mut st = self.conn.prepare_cached(sql)?;
+        let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -975,11 +1187,13 @@ impl Store {
         self.conn.execute(
             "INSERT INTO chat_ends (session_id, seq, at, how, text) SELECT id, \
              (SELECT COALESCE(MAX(seq), 0) FROM chat_ends WHERE session_id=sessions.id), \
-             ?1, 'failed', ?2 FROM sessions WHERE state='working' AND held IS NULL",
+             ?1, 'failed', ?2 FROM sessions WHERE state='working' \
+             AND (held IS NULL OR agent_proc IS NOT NULL)",
             params![now(), WHY],
         )?;
         self.conn.execute(
-            "UPDATE sessions SET state='failed', error=?1 WHERE state='working' AND held IS NULL",
+            "UPDATE sessions SET state='failed', error=?1 WHERE state='working' \
+             AND (held IS NULL OR agent_proc IS NOT NULL)",
             [WHY],
         )?;
         Ok(self.conn.execute(
@@ -1007,9 +1221,9 @@ impl Store {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT id, name, path, box_name FROM projects ORDER BY id")?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, name, path, box_name FROM projects WHERE gone=0 ORDER BY id",
+        )?;
         let rows = st.query_map([], |r| {
             Ok(Project {
                 id: r.get(0)?,
@@ -1028,17 +1242,6 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("project {id}")))
     }
 
-    /// Forget a project and its sessions. The folder itself is not touched.
-    pub fn remove_project(&self, id: Id) -> Result<()> {
-        self.project(id)?;
-        for s in self.sessions()?.iter().filter(|s| s.project_id == id) {
-            self.remove_session(s.id)?;
-        }
-        self.conn
-            .execute("DELETE FROM projects WHERE id=?1", [id])?;
-        Ok(())
-    }
-
     pub fn add_session(&self, project_id: Id, kind: SessionKind, title: &str) -> Result<Session> {
         self.project(project_id)?;
         self.conn.execute(
@@ -1049,10 +1252,14 @@ impl Store {
         self.session(self.conn.last_insert_rowid())
     }
 
-    /// Every session, oldest first.
+    /// Every session in the sidebar, oldest first.
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut st = self.conn.prepare_cached(SESSIONS)?;
-        let rows = st.query_map([], |r| {
+        self.sessions_by(SESSIONS, [])
+    }
+
+    fn sessions_by(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Session>> {
+        let mut st = self.conn.prepare_cached(sql)?;
+        let rows = st.query_map(p, |r| {
             Ok(Session {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
@@ -1070,15 +1277,16 @@ impl Store {
                 run: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
                 created_at: r.get(8)?,
                 updated_at: r.get(9)?,
+                copy: copies::read(r.get(14)?),
+                port: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn session(&self, id: Id) -> Result<Session> {
-        self.sessions()?
-            .into_iter()
-            .find(|s| s.id == id)
+        self.sessions_by(SESSION, [id])?
+            .pop()
             .ok_or_else(|| Error::NotFound(format!("session {id}")))
     }
 
@@ -1154,8 +1362,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_session(&self, id: Id) -> Result<()> {
+    fn delete_session(&self, id: Id) -> Result<()> {
         self.forget_review(id)?;
+        self.forget_pr(id)?;
         self.conn
             .execute("DELETE FROM chat_ends WHERE session_id=?1", [id])?;
         self.conn
@@ -1217,13 +1426,9 @@ impl Store {
     pub fn agent_session_total(&self, id: Id, agent_session: &str) -> Result<f64> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT json_extract(json, '$.total_cost_usd') FROM session_events \
-                 WHERE session_id=?1 AND json_extract(json, '$.type')='result' \
-                 AND json_extract(json, '$.session_id')=?2 ORDER BY seq DESC LIMIT 1",
-                params![id, agent_session],
-                |r| r.get::<_, Option<f64>>(0),
-            )
+            .query_row(TOTAL, params![id, agent_session], |r| {
+                r.get::<_, Option<f64>>(0)
+            })
             .optional()?
             .flatten()
             .unwrap_or(0.0))
@@ -1251,13 +1456,7 @@ impl Store {
     pub fn last_init(&self, project: Id) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT e.json FROM session_events e JOIN sessions s ON s.id=e.session_id \
-                 WHERE s.project_id=?1 AND e.json LIKE '%\"slash_commands\"%' \
-                 AND e.json LIKE '%\"init\"%' ORDER BY e.at DESC, e.seq DESC LIMIT 1",
-                [project],
-                |r| r.get(0),
-            )
+            .query_row(LAST_INIT, [project], |r| r.get(0))
             .optional()?)
     }
 
@@ -1600,6 +1799,90 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_is_made_before_the_database_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.db");
+        let copies = || {
+            let all = std::fs::read_dir(dir.path()).unwrap().flatten();
+            let mut n: Vec<String> = all
+                .map(|e| e.file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("m.db.v"))
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(Store::kind_of(&p).unwrap(), 0);
+        assert!(!p.exists());
+        drop(Store::open(&p).unwrap());
+        assert!(copies().is_empty(), "nothing to lose yet");
+        // As the version before left it.
+        let old = MIGRATIONS.len() - 1;
+        std::fs::remove_file(&p).unwrap();
+        let conn = Connection::open(&p).unwrap();
+        for m in &MIGRATIONS[..old] {
+            conn.execute_batch(m).unwrap();
+        }
+        conn.pragma_update(None, "user_version", old as i64)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projects (name, path, created_at) VALUES ('web', '/w', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(Store::kind_of(&p).unwrap(), old);
+        assert_eq!(Store::open(&p).unwrap().projects().unwrap().len(), 1);
+        assert_eq!(copies(), [format!("m.db.v{old}")]);
+        let copy = dir.path().join(format!("m.db.v{old}"));
+        assert_eq!(Store::kind_of(&copy).unwrap(), old);
+        let n: i64 = Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(Store::open(&p).unwrap());
+        assert_eq!(copies().len(), 1, "only when something changes");
+        // The same again, as after going back: beside the one that is there.
+        std::fs::write(&copy, "something else").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let conn = Connection::open(&p).unwrap();
+        for m in &MIGRATIONS[..old] {
+            conn.execute_batch(m).unwrap();
+        }
+        conn.pragma_update(None, "user_version", old as i64)
+            .unwrap();
+        // What the next change makes is there: it fails.
+        let table = "CREATE TABLE x (y); PRAGMA user_version=1";
+        conn.execute_batch(table).unwrap();
+        drop(conn);
+        assert!(Store::open(&p).is_err());
+        assert_eq!(copies().len(), 1, "nothing changed, so no copy stays");
+        let conn = Connection::open(&p).unwrap();
+        conn.pragma_update(None, "user_version", old as i64)
+            .unwrap();
+        drop(conn);
+        drop(Store::open(&p).unwrap());
+        assert_eq!(copies().len(), 2);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"something else");
+    }
+
+    #[test]
+    fn a_newer_database_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.db");
+        let s = Store::open(&p).unwrap();
+        let newer = MIGRATIONS.len() + 1;
+        s.conn
+            .pragma_update(None, "user_version", newer as i64)
+            .unwrap();
+        drop(s);
+        let e = Store::open(&p).err().unwrap();
+        assert!(matches!(e, Error::Newer { found, .. } if found == newer));
+        assert!(e.to_string().contains("newer Mellifer"));
+        assert_eq!(Store::kind_of(&p).unwrap(), newer);
+    }
+
+    #[test]
     fn old_chat_costs_become_what_each_answer_cost() {
         let s = Store::open_in_memory().unwrap();
         let p = s.add_project("web", "/src/web", None).unwrap();
@@ -1639,6 +1922,33 @@ mod tests {
     }
 
     #[test]
+    fn the_last_total_and_init_are_found_among_other_lines() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.add_project("web", "/src/web", None).unwrap();
+        let c = s
+            .add_session(p.id, SessionKind::Claude, "New chat")
+            .unwrap();
+        let add = |json: &str, cost| s.append_session_event(c.id, json, cost).unwrap();
+        let init = r#"{"type":"system","subtype":"init","slash_commands":["a"]}"#;
+        add(init, 0.0);
+        // Keys come in any order.
+        add(
+            r#"{"total_cost_usd":0.5,"session_id":"s1","type":"result"}"#,
+            0.5,
+        );
+        add(
+            r#"{"type":"result","session_id":"s2","total_cost_usd":9.0}"#,
+            9.0,
+        );
+        // What claude prints that is no JSON is kept too.
+        add(r#"warning: "total_cost_usd" is odd"#, 0.0);
+        assert_eq!(s.agent_session_total(c.id, "s1").unwrap(), 0.5);
+        assert_eq!(s.agent_session_total(c.id, "s2").unwrap(), 9.0);
+        assert_eq!(s.agent_session_total(c.id, "s3").unwrap(), 0.0);
+        assert_eq!(s.last_init(p.id).unwrap().as_deref(), Some(init));
+    }
+
+    #[test]
     fn projects_hold_sessions_and_are_not_doubled() {
         let s = Store::open_in_memory().unwrap();
         let p = s.add_project("web", "/src/web", None).unwrap();
@@ -1656,6 +1966,12 @@ mod tests {
         for (sql, index) in [
             (SPENT, "COVERING INDEX session_events_cost "),
             (SESSIONS, "COVERING INDEX session_events_chat_cost "),
+            (SESSIONS, "INDEX sessions_listed"),
+            (SPENT, "COVERING INDEX runs_spent "),
+            (TOTAL, "INDEX session_events_total "),
+            (LAST_INIT, "INDEX session_events_init "),
+            // Only what came since the last end.
+            (ends::ADD, "(session_id=? AND seq>?)"),
         ] {
             let mut st = s
                 .conn
@@ -1775,7 +2091,12 @@ mod tests {
         let r = s.insert_run(&worker(&crew, None, "a")).unwrap();
         assert_eq!(s.run_box(r.id).unwrap(), None);
         s.set_run_box(r.id, Some("hz2")).unwrap();
-        s.set_remote_pid(r.id, Some(4242)).unwrap();
+        let there = BoxProc {
+            pid: 4242,
+            pgid: None,
+            since: "b.7".into(),
+        };
+        s.set_remote_proc(r.id, Some(&there)).unwrap();
         assert_eq!(s.run_box(r.id).unwrap().as_deref(), Some("hz2"));
         assert_eq!(
             s.run_boxes().unwrap().get(&r.id).map(String::as_str),
@@ -1783,9 +2104,9 @@ mod tests {
         );
         assert_eq!(
             s.remote_orphans().unwrap(),
-            vec![(r.id, "hz2".to_string(), 4242)]
+            vec![(r.id, "hz2".to_string(), there)]
         );
-        s.set_remote_pid(r.id, None).unwrap();
+        s.set_remote_proc(r.id, None).unwrap();
         assert!(s.remote_orphans().unwrap().is_empty());
 
         s.remove_box("hz1").unwrap();

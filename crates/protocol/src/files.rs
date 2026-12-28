@@ -20,6 +20,12 @@ pub fn from_box(attachment: &str) -> Option<(&str, &str)> {
     Some(rest.split_at(cut))
 }
 
+/// As the `project_id` of the calls here: the folder that chat `id` works in,
+/// which can be its own copy of the project.
+pub fn of_chat(id: Id) -> Id {
+    -id
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FileReadParams {
     pub project_id: Id,

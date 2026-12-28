@@ -4,10 +4,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use mellifer_daemon::homes::there;
 use mellifer_daemon::{Config, Daemon, launchd};
 
 #[derive(Parser)]
-#[command(name = "melliferd", version, about = "Mellifer background daemon")]
+#[command(name = "melliferd", version = mellifer_protocol::VERSION, about = "Mellifer background daemon")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -27,6 +28,9 @@ enum Cmd {
     UninstallLaunchd,
     /// Print the launchd plist without installing it.
     Plist,
+    /// Which kind of database is there; 0 without one. For updates.
+    #[command(hide = true)]
+    Schema,
 }
 
 const DETACHED_ENV: &str = "MELLIFERD_DETACHED";
@@ -102,6 +106,27 @@ fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The data folder for this service alone. One that is just ending gets the
+/// time to.
+fn lock(cfg: &Config) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let answers = || {
+        let mut c = mellifer_protocol::Client::connect(&cfg.socket).ok()?;
+        c.wait_at_most(Duration::from_secs(2)).ok()?;
+        c.call::<_, mellifer_protocol::PingResult>("ping", serde_json::json!({}))
+            .ok()
+    };
+    loop {
+        if let Some(f) = mellifer_protocol::lock_service(&cfg.home)? {
+            return Ok(f);
+        }
+        if answers().is_some() || std::time::Instant::now() > end {
+            return Err(format!("melliferd is already running for {}", cfg.home.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     mellifer_sys::allow_ctrl_c();
@@ -110,8 +135,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Leave the terminal's session so closing it can't hang us up.
         let _ = nix::unistd::setsid();
     }
+    let cfg = Config::from_env();
+    if let Some(h) = mellifer_protocol::homes::HomeFile::read(&cfg.home) {
+        let (dir, at) = (cfg.home.display(), h.box_name);
+        return Err(format!("{dir} is for the Mellifer that runs on {at}").into());
+    }
+    // Before the database is opened: a newer one changes it, and the one that
+    // has it now may not be able to answer.
+    let _lock = lock(&cfg)?;
     // Ignore SIGHUP; stop cleanly (runs get SIGINT) on SIGINT/SIGTERM.
-    let d = Daemon::new(Config::from_env())?;
+    let d = Daemon::new(cfg)?;
     let d2 = d.clone();
     #[cfg(windows)]
     tokio::spawn(async move {
@@ -142,14 +175,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::select! {
                 _ = hup.recv() => {}
-                _ = int.recv() => { d2.request_shutdown(); }
-                _ = term.recv() => { d2.request_shutdown(); }
+                _ = int.recv() => { d2.end_by_signal(); }
+                _ = term.recv() => { d2.end_by_signal(); }
             }
         }
     });
     eprintln!(
         "melliferd {} listening on {}",
-        env!("CARGO_PKG_VERSION"),
+        mellifer_protocol::VERSION,
         d.config().socket.display()
     );
     d.serve(Duration::from_secs(20)).await?;
@@ -160,8 +193,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     // Started in place of ssh, with arguments of its own.
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("box-link") {
-        std::process::exit(mellifer_keep::link::main(&args.collect::<Vec<_>>()));
+    let first = args.next();
+    let rest = || args.collect::<Vec<_>>();
+    match first.as_deref() {
+        Some("box-link") => std::process::exit(mellifer_keep::link::main(&rest())),
+        Some("box-here") => std::process::exit(there::helper_main(&rest())),
+        // What the user's own computer runs on a box over ssh.
+        Some("pipe") => std::process::exit(there::pipe()),
+        Some("always-on") => {
+            std::process::exit(there::manage(&rest()));
+        }
+        _ => {}
     }
     #[cfg(windows)]
     mellifer_sys::interrupt_helper_main();
@@ -176,6 +218,9 @@ fn main() {
             .build()
             .map_err(Into::into)
             .and_then(|rt| rt.block_on(run())),
+        Cmd::Schema => mellifer_store::Store::kind_of(&Config::from_env().db)
+            .map(|n| println!("{n}"))
+            .map_err(Into::into),
         Cmd::InstallLaunchd => install(),
         Cmd::UninstallLaunchd => uninstall(),
         Cmd::Plist => {

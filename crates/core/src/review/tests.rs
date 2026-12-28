@@ -223,6 +223,65 @@ fn a_huge_line_is_cut_and_says_how_much() {
 }
 
 #[test]
+fn secrets_far_into_a_line_are_found() {
+    let key = "ghp_k3J9sQ2mX7vB4nT8wR1zL6pY5cH0dF";
+    let fill = "var a=1;".repeat(MAX_LINE);
+    let said = |path: &str, line: &str| -> Vec<String> {
+        let f = flags(path, &[&format!("+{line}")]);
+        f.into_iter().map(|f| f.1).collect()
+    };
+    let token = ["Looks like a GitHub token."];
+    let bundle = format!("{fill}x=\"{key}\";{fill}");
+    for p in ["src/a.js", "dist/a.min.js", "node_modules/a.js"] {
+        assert_eq!(said(p, &bundle), token, "{p}");
+    }
+    // Where the line is cut.
+    let half = format!("{}\"{key}\"", " ".repeat(MAX_LINE - 12));
+    assert_eq!(said("a.js", &half), token);
+    // All of it in one line.
+    let rows = "{\"id\":1,\"name\":\"box\"},".repeat(MAX_LINE / 10);
+    let json = format!("[{rows}{{\"password\":\"q8Zk2Lw9Xv4Rt7Bn1Mc6\"}},{rows}]");
+    let word = ["Looks like a password or a key."];
+    assert_eq!(said("data.json", &json), word);
+    let baked = format!("{fill}api_key:\"q8Zk2Lw9Xv4Rt7Bn1Mc6\"{fill}");
+    assert_eq!(said("a.min.js", &baked), word);
+    let url = format!("{rows}postgres://app:x9Kq27Lmz4@db.shop.io/main {rows}");
+    assert_eq!(said("a.sql", &url).len(), 1);
+    assert!(said("a.min.js", &fill).is_empty());
+    // Nothing of it is kept.
+    let l = &one("a.js", &[&format!("+{bundle}")]).hunks[0].lines[0];
+    assert!(!format!("{l:?}").contains(key));
+    // One that is made to take long doesn't.
+    let at = std::time::Instant::now();
+    said("a.yml", &"password=".repeat(200_000));
+    said("a.js", &"token:\"".repeat(200_000));
+    said("a.js", &"://a:b".repeat(200_000));
+    assert!(at.elapsed().as_secs() < 20, "{:?}", at.elapsed());
+}
+
+#[test]
+fn secrets_in_a_text() {
+    let has = [
+        "Use the new key\n\nsk_live_4eC39HqLyjWDarjtT1zdp7dc",
+        "maps: AIzaSyD9kQ2mX7vB4nT8wR1zL6pY5cH0dFg3aW8",
+        "password = \"q8Zk2Lw9Xv4Rt7Bn1Mc6\"",
+        "Password: q8Zk2Lw9Xv4Rt7Bn1Mc6",
+        "see postgres://app:x9Kq27Lmz4@db.shop.io/main",
+    ];
+    for t in has {
+        assert!(holds_secret(t), "{t}");
+    }
+    for t in [
+        "Ask for the password again when the token is old",
+        "Rename api_key to `apiKey` (#123)\n\nFixes https://github.com/acme/shop/issues/4",
+        "Revert \"x\"\n\nThis reverts commit 3f786850e387550fdab836ed7e6dc881de23001b.",
+        "password: \"hunter2\" in the docs",
+    ] {
+        assert!(!holds_secret(t), "{t}");
+    }
+}
+
+#[test]
 fn moved_lines() {
     let block = ["    let total = compute_total(items);", "    save(total);"];
     let f = one(

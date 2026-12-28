@@ -44,11 +44,13 @@ mod draw;
 mod frame;
 mod ink;
 mod rows;
+mod ship;
 
 pub use acts::{Do, open, open_answer, open_at, open_beside, open_goal, press};
 pub use draw::quiet;
 use ink::{Colours, Ink};
 use rows::{Row, Show, Spot};
+pub use ship::{open_ship, strip as pr_strip};
 
 /// The tab of a chat with its changes.
 pub const TAB_CHANGES: usize = 6;
@@ -71,6 +73,8 @@ pub struct State {
     goal: Option<Id>,
     /// Go to this file once its changes are here.
     want: Option<String>,
+    /// Pull requests, by chat.
+    ships: HashMap<Id, ship::Ship>,
     demo: demo::Service,
 }
 
@@ -157,6 +161,8 @@ enum Panel {
     Ask(mellifer_core::Agent),
     /// With the message.
     Commit(Entity<InputState>),
+    /// What goes out, on to a pull request.
+    Ship(Box<ship::Form>),
 }
 
 /// Something that takes a while and was asked for: the check of the tests, or
@@ -225,7 +231,12 @@ impl Look {
 
     /// Commits are made of the review as git sees it.
     fn ignores_space(&self) -> bool {
-        crate::prefs::DIFF_SPACE.on() && !matches!(self.panel, Panel::Commit(_))
+        crate::prefs::DIFF_SPACE.on() && !self.picks()
+    }
+
+    /// What goes into a commit is being picked.
+    fn picks(&self) -> bool {
+        matches!(self.panel, Panel::Commit(_) | Panel::Ship(_))
     }
 
     /// The row of the part the keys are about.
@@ -438,6 +449,7 @@ pub fn of_key(v: &MainView, key: &str) -> Option<ReviewOf> {
 /// Before a frame: the reviews on screen are kept up to date, the others are
 /// left alone.
 pub fn settle(v: &mut MainView, cx: &mut Context<MainView>) {
+    ship::settle(v, cx);
     let mut on: Vec<ReviewOf> = Vec::new();
     if v.page == Page::Changes {
         on.extend(page_of(v));
@@ -720,18 +732,9 @@ fn src(v: &MainView, of: ReviewOf) -> Option<FilesSrc> {
         ReviewOf::Session(_) => {
             let p = chat(v, of)?.project;
             let all = &v.model.fleet.as_deref()?.projects;
-            let p = &all.iter().find(|x| x.project.id == p)?.project;
-            Some(match &p.box_name {
-                Some(name) => FilesSrc::Box {
-                    project: p.id,
-                    name: name.clone(),
-                    dir: p.path.clone(),
-                },
-                None => FilesSrc::Dir {
-                    repo: p.path.clone().into(),
-                    dir: p.path.clone().into(),
-                },
-            })
+            let p = all.iter().find(|x| x.project.id == p)?;
+            let s = p.sessions.iter().find(|s| of == ReviewOf::Session(s.id));
+            Some(crate::copies::files_of(&p.project, s))
         }
         ReviewOf::Goal(id) => {
             let (crew, g) = goal(v, id)?;

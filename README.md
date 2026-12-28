@@ -1,9 +1,28 @@
 # Mellifer
 
-Mellifer runs crews of coding agents on your Mac, organised by goals and check-ins.
+Mellifer runs crews of coding agents on your own computer (Windows or macOS; Linux without the app), organised by goals and check-ins.
 It drives your own installed `claude` and `codex` binaries; you sign in to them yourself.
 
 Status: early development. See `START_HERE.md` and `docs/`.
+
+## Install (coming)
+
+**There is no release yet**, so for now you build it yourself, see below. Once there is one, it is on the
+[releases page](https://github.com/alekangelov/mellifer/releases):
+
+- **Windows 10 and 11**: `Mellifer-Setup.exe`. No administrator needed. Without a paid certificate Windows says
+  "Windows protected your PC": "More info", then "Run anyway".
+- **macOS 13 and later**: `Mellifer-aarch64.dmg` (Apple chips) or `Mellifer-x86_64.dmg` (Intel). Drag it to
+  Applications. Until it is signed by Apple's rules, macOS refuses at first: System Settings, Privacy & Security,
+  "Open Anyway".
+- **Linux** (the service and the command, no app yet): the `.deb`, then
+  `systemctl --user enable --now melliferd`; or unpack the `.tar.gz` and run `./mellifer-setup`.
+
+You also need `claude` or `codex`, installed and signed in.
+
+It looks for a new version once a day and installs it when you click; chats go on after it. Settings, General,
+Updates turns that off, and goes back one version. In a terminal: `mellifer update`, `mellifer update --back`.
+How it works, and how releases are made: `docs/RELEASE.md`.
 
 ## Build
 
@@ -46,6 +65,8 @@ Mellifer loses, and the command to check them: `docs/SPEED.md`.
 The sidebar is boxes, the projects on them, and the chats and terminals in each project. A
 project is any folder: `+` on this computer opens the folder dialog, `+` on a box takes a path
 there. A chat is your own `claude` or `codex` working right in that folder; no crew needed.
+A box can also keep Mellifer running while your computer is off: `mellifer home set-up <box>`, see
+`docs/BOXES.md`.
 Closing the window keeps the app open (in the notification area on Windows, right-click it to
 quit).
 

@@ -43,7 +43,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\necho '{init}'\n\
+                "#!/bin/sh\nl=; case \"$*\" in *--input-format*) while read -r l; do case \"$l\" in *'\"type\":\"user\"'*) break;; esac; done;; esac; set -- \"$* $l\"\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\necho '{init}'\n\
                  case \"$*\" in *SLOW*) sleep 2;; esac\n\
                  case \"$*\" in *FAIL*) echo '{bad}'; exit 1;; esac\n\
                  case \"$*\" in *LIMIT*) echo \"{q}\"; exit 1;; esac\n\
@@ -85,6 +85,8 @@ fn env() -> Env {
         auto_ports: false,
     })
     .unwrap();
+    // The fake one ends after one answer: it must not pass for a ready one.
+    d.keep_ready(0, Duration::ZERO);
     Env { d, tmp, folder }
 }
 

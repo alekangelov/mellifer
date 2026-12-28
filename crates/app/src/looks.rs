@@ -204,10 +204,9 @@ pub fn chat_options(kind: SessionKind) -> ChatOptions {
     ChatOptions {
         model: some(model),
         effort: some(effort),
-        mode: if prefs::MODE.is("plan") && plans {
-            ChatMode::Plan
-        } else {
-            ChatMode::Edit
+        mode: match ChatMode::parse(&prefs::MODE.text()).unwrap_or_default() {
+            ChatMode::Plan if !plans => ChatMode::Edit,
+            m => m,
         },
     }
 }

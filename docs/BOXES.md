@@ -12,7 +12,7 @@ encrypted, key-authenticated and on every machine.
 | Reach a box | `ssh` with the user's own config and agent, `BatchMode=yes`, one ControlMaster socket per box under `~/.mellifer/ssh/` | Mellifer never reads private keys; the user's `~/.ssh/config` and agent do the auth |
 | Move code | git over ssh. The Mac pushes the goal's base to a bare repo on the box (`~/.mellifer/repos/<crew>.git`), the worker runs in a worktree there, the Mac fetches the worker branch back | git is already the transport for every other step; merge, proof and PR stay on the Mac unchanged |
 | Run an agent | `ssh box -- sh -c 'cd <wt> && echo $$ && exec claude -p …'` streaming stream-json (or `codex app-server` JSON-RPC) over the ssh channel | The runners already parse stdout; only the launcher changes |
-| Stop a run | `ssh box -- kill -INT <pid>` (the pid the wrapper echoed), never SIGTERM | Same rule as local runs |
+| Stop a run | `kill -INT <pid>` over ssh, never SIGTERM, and only if the program with that number began when the wrapper said (`BoxProc`) | Same rule as local runs |
 | Ports | `ssh -O forward -L <local>:localhost:<remote>` on the ControlMaster | One command per port, no tunnel daemon |
 | Terminal | the app's Terminal tab runs `melliferd box-link term …` in the worker's worktree. The shell runs under a holder on the box, so it survives a lost connection and an app restart. Where the helper doesn't run (a Mac box), it is `ssh -t box` | Same terminal widget |
 | Sign-in on the box | the user runs `claude` / `codex` on the box once and signs in there | Hard rule: Mellifer never touches credentials |
@@ -49,7 +49,16 @@ your ssh config.
   itself and asks for the bytes after the last one it has. What was typed meanwhile is sent then.
 - A chat's answer goes on while the daemon is off. The next daemon reads it from the start and skips
   the events it has stored. Crew runs use the link too, but are stopped with the daemon as before.
-- Stopping while offline is tried again until the box answers.
+- A login that says nothing for 60 s counts as a lost connection: its ssh is ended and the next one is
+  tried. Putting the helper on the box is a call of its own, with 5 minutes.
+- Stop frees a chat here in any case: after 1 s without a connection, after 6 s with one. Its own ssh
+  ends. The box is told when it can be reached, by a later service too (`daemon/src/late.rs`), and
+  before the chat's next message goes there: two agents never write one session.
+- A message for a box that can't be reached waits here and goes out by itself, for up to a day over a
+  restart of the service. It can't run twice: the box takes each name once, and leaves a mark in
+  `~/.mellifer/over/` when a command is over or was stopped before it came. After a day the chat says
+  "not sent" and offers to send it. If the box had it, the chat says that a part may be done.
+  A refused key or an unknown host key is said at once. Crews and schedules don't wait like this.
 - Kept only until the box restarts, or ends the user's processes at logout (`KillUserProcesses=yes`
   without linger). A box that isn't Linux on x86_64 or arm64 gets plain ssh.
 - The helpers are built with `scripts/box-helper.sh <target folder>` and must be in `box/` next to
@@ -73,7 +82,10 @@ your ssh config.
   `snapshots/carry/<folder>/` for 30 days. The chat names both.
 - A move that was killed is put back at the next look at the folder, when the service starts and when a chat
   there is opened (on a box: at most every 10 minutes). What can't be put back is said in Changes and, once,
-  in the chat.
+  in the chat. If git's side stays (a branch, HEAD, what is staged), Changes says so until the next commit.
+- If the service stops during a move, the chat says at the next start that it was cut off. Moving it again
+  finds the folder that the first try made.
+- Another git that holds a lock is waited for, 5 seconds at most. Then nothing is moved.
 - A new folder is made as `.mellifer-new-…` next to its place and gets its name when all is there.
 - One move of a folder at a time, on each side: a lock that the system lets go of when a process ends. Another
   one waits up to 60 seconds. Two chats of one folder end up in the same new folder; a chat of another project
@@ -93,7 +105,10 @@ your ssh config.
   `opencode.json` and the like, and scripts that these name. It looks at the files, at what is staged and at
   the last commit. The chat stays on the box and names the files. If the folder is here already, the work
   is put on a branch in it. Moving the chat here once more allows exactly these files, once.
-- What that doesn't see: a script that the settings name in another way than by its full file name; files that
+- The yes to files here, before an agent starts, can be given by any program that runs as you, so also by an agent
+  without a sandbox. Mellifer can't prevent that. It notes who says that they answered, and a yes that isn't the
+  app's is shown in the chat.
+- What the move doesn't see: a script that the settings name in another way than by its full file name; files that
   are only in older commits; what an agent runs because it decides to, such as the project's tests. A move
   from one box to another isn't stopped.
 - Needs a git repository with a commit, and not a shallow one. New files over 500 MB are refused.
@@ -108,6 +123,46 @@ your ssh config.
 - A file dropped on a chat or a terminal goes to `~/.mellifer/uploads/`, which is emptied after 30 days.
   Images and short text stay inside the message.
 - An upload or download goes on where it was after a cut.
+
+## Always on (`daemon/src/homes.rs` and `homes/`, `app/src/home.rs`)
+
+**The decision (2026-12-27).** Work given to a box has to go on while the user's computer is off.
+
+1. The box runs a whole `melliferd` of its own, not a helper: schedules, goals, chats, the gate and
+   messages to the phone are the same code there as here.
+2. It has its own database, in `~/.mellifer/home` on the box. Nothing is synced between two
+   databases, so nothing can disagree. The price: a project belongs to one of the two.
+3. It is a systemd user service (`mellifer-home.service`) that also runs with nobody signed in. Without
+   systemd it is a plain process that starts again when this computer connects, and Mellifer says so.
+4. No port is opened there. This computer's service keeps one ssh per home, which runs
+   `melliferd pipe`: requests go in as lines, answers come out. The box never calls us.
+5. The home gets a window of its own ("on hz1"): the same app, talking to a socket in
+   `~/.mellifer/homes/<box>` that hands its calls to that ssh. `mellifer --on <box> …` does the same.
+6. That socket trusts the box with nothing here: only answers count, text loses its control
+   characters, every project, run and question is marked as being on the box whatever it says.
+7. Files the user sends or brings, and ports, stay the work of this computer's service. The phone
+   page, renting, connecting boxes and moving chats are refused there.
+8. The program travels over the user's ssh, under the name of its checksum. The switch is a link; who is
+   at work is stopped with Ctrl-C and goes on after it. A newer database is never opened by an older one.
+9. No sign-in and no key travels. The user signs in to claude and codex on the box. A Telegram key is on the
+   box only if they type it in that home's own window, because two services can't share one bot.
+
+What to know:
+
+- Set up: Boxes › the box › "Keep Mellifer on there", or `mellifer home set-up <box>`. Doing it again brings the
+  newer version; the page offers "Update" when the box runs another build than the one we bring.
+- The user's own window has one line per home: what needs them, what is at work, the next schedule, and what
+  ended since they last looked. The rest is in the home's window.
+- Schedules there go by the time zone this computer had at the set-up, not by the server's clock.
+- Everybody is taken for away there: nobody sits at a box, so its messages to the phone go out at once.
+- A question waits there as it does here, with nothing allowed meanwhile. The phone says that there is one.
+- When the box is turned off, who is at work is stopped and noted, and goes on after the start.
+- "Stop using…" ends the service and takes away the unit, the programs and the right to run without a sign-in,
+  if we asked for it. The database, chats and folders stay on the box. If the box can't be reached, it can only
+  be forgotten here, and it goes on there.
+- A box that is a home can't be removed or released before that.
+- The box part comes from `scripts/box-service.sh`: static, about 14 MB for each kind of processor, made in the
+  release by a Linux of that kind. A build without it says that it brings no service. A Mac can't be a home.
 
 ## Scheduling
 
@@ -131,6 +186,9 @@ mellifer box prices                            # types, locations, monthly price
 mellifer box rent <name> --type cx33 --location fsn1 [--key ~/.ssh/id_ed25519.pub] [--yes]
 mellifer box release <name> [--yes]            # deletes the Hetzner server
 mellifer crew set <crew> --boxes a,b --run overflow
+mellifer home set-up <box>                     # Mellifer goes on there with this computer off
+mellifer home list | remove <box> [--anyway]
+mellifer --on <box> goal "..." --crew shop    # any command, for the Mellifer there
 ```
 
 Renting and releasing cost the user money: the CLI asks for confirmation and
@@ -149,15 +207,20 @@ having shown the price.
 - A web port of a project has a name: `http://shop.localhost:1355/` is the project's newest
   one, `http://5173-shop.localhost:1355/` a certain one. `daemon/src/proxy.rs` serves them on
   127.0.0.1 and ::1, on 1355 or the next free port. Databases and debuggers have no name.
+- A server in a chat's own copy has a name too, with the copy's: `shop-fix-login.localhost`.
 - The dev server sees `Host: localhost:<its port>`, so its host check passes, and
   `X-Forwarded-Host` with the name. Streams and websockets pass through.
 - A server on `::1` alone, or on another loopback address, is reached there.
 - Only the box user's own ports from 1024 to 32767, on loopback or all addresses, at most
   20 per box. Same port locally if it's free, else the next free one.
+- A link to `localhost:<port>` in a chat that works on a box leads to the box's port. If it has no
+  forward, the click makes one, also after it was closed by hand. In any other chat it is this
+  computer's own port.
 - Closing one by hand keeps it closed until the port closes on the box too. Forwards made
   with `box forward` are never closed automatically.
 - A WSL distro on the same PC already shares `localhost`, so its ports are only forwarded
-  if they don't answer here.
+  if nobody has them here. That is found out without connecting, once for each server.
+- An sshd is never forwarded by itself.
 
 ## Windows
 

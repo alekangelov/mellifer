@@ -109,7 +109,8 @@ pub static LAUNCH: Def = def(
     Choice(
         &[
             ("session", "Chats"),
-            ("project", "Project board"),
+            ("board", "Board"),
+            ("project", "Project view"),
             ("goal", "Goals"),
             ("tasks", "Tasks"),
             ("review", "Review"),
@@ -137,6 +138,28 @@ pub static AUTOSTART: Def = def(
     "Opens Mellifer when you sign in.",
     "autostart boot login startup",
     Bool(false),
+);
+pub static LOOK: Def = def(
+    "look_for_updates",
+    General,
+    "Look for new versions",
+    "Once a day, and gets one that is there. It sends nothing about you.",
+    "update upgrade version release download automatic",
+    Bool(true),
+);
+pub static INSTALL: Def = def(
+    "install_updates",
+    General,
+    "Install new versions",
+    "Mellifer closes and opens again for it. Chats go on.",
+    "update upgrade version automatic restart",
+    Choice(
+        &[
+            ("click", "When I click"),
+            ("quiet", "When I’m away and nobody is at work"),
+        ],
+        0,
+    ),
 );
 
 pub static BACKGROUND: Def = def(
@@ -377,8 +400,9 @@ pub static RAIL: Def = def(
     Layout,
     "Buttons at the edge",
     "Their pages stay in the search and on the keyboard.",
-    "rail icons hide pages tasks review ship boxes team usage access audit",
+    "rail icons hide pages board tasks review ship boxes team usage access audit",
     Hidden(&[
+        ("board", "Board"),
         ("search", "Search"),
         ("clock", "Schedules"),
         ("inbox", "Tasks"),
@@ -465,9 +489,17 @@ pub static MODE: Def = def(
     "new_chat_mode",
     Chats,
     "What it may do",
-    "Plan only reads and answers. Neither goes around what the agent asks you to allow.",
-    "permission mode plan edit new chat",
-    Choice(&[("edit", "Work in the folder"), ("plan", "Plan")], 0),
+    "Can edit: works in the folder, and the agent decides what it asks you. Asks first: before \
+     each change and command. Plan only: reads and answers. An agent that can't ask first only plans then. The phone's new chats follow this too.",
+    "permission mode plan edit ask first allow new chat",
+    Choice(
+        &[
+            ("edit", "Can edit"),
+            ("ask", "Asks first"),
+            ("plan", "Plan only"),
+        ],
+        0,
+    ),
 );
 pub static TOOLS: Def = def(
     "tool_calls",
@@ -533,6 +565,8 @@ pub static ALL: &[&Def] = &[
     &CLOSE,
     &AUTOSTART,
     &NOTIFY,
+    &LOOK,
+    &INSTALL,
     &BACKGROUND,
     &ACCENT,
     &UI_FONT,

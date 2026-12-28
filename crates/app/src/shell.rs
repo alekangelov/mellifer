@@ -67,6 +67,7 @@ pub fn title_bar(row: Option<AnyElement>, window: &Window) -> Div {
                 .justify_center()
                 .child(img("logo.svg").size(px(18.))),
         )
+        .children(crate::home::badge())
         .child(row.unwrap_or_else(|| drag_area().into_any_element()));
     bar.child(control(
         "win-min",
@@ -100,9 +101,7 @@ fn close(view: &gpui::WeakEntity<MainView>, window: &mut Window, cx: &mut App) {
     }
     let may = view.update(cx, |v, cx| crate::editor::may_quit(v, window, cx));
     if may.unwrap_or(true) {
-        #[cfg(windows)]
-        tray::remove();
-        cx.quit();
+        quit(cx);
     }
 }
 
@@ -135,6 +134,23 @@ fn hwnd(window: &Window) -> Option<isize> {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
     }
+}
+
+/// Is the window put away, and not just behind another?
+pub fn is_away(window: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(h) = hwnd(window) {
+        return !mellifer_sys::is_shown(h);
+    }
+    let _ = window;
+    false
+}
+
+/// End the app. Whoever calls has asked `editor::may_quit`.
+pub fn quit(cx: &mut App) {
+    #[cfg(windows)]
+    tray::remove();
+    cx.quit();
 }
 
 /// Does the user work in this window right now?
@@ -324,7 +340,8 @@ mod tray {
                     .await;
                 // Starting Mellifer again shows this window.
                 let mut open = mellifer_sys::started_again();
-                let mut quit = false;
+                // The installer and the uninstaller ask for it.
+                let mut quit = mellifer_sys::quit_asked();
                 while let Ok(e) = TrayIconEvent::receiver().try_recv() {
                     open |= matches!(
                         e,

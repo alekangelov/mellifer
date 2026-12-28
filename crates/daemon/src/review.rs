@@ -86,7 +86,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn hash(parts: &[&str]) -> String {
+pub(crate) fn hash(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p);
@@ -144,7 +144,7 @@ fn place(d: &Daemon, of: ReviewOf, since: Since) -> std::result::Result<Place, N
     };
     let (session, project) = d.db(|s| {
         let x = s.session(id)?;
-        let p = s.project(x.project_id)?;
+        let p = s.workplace(id)?;
         Ok((x, p))
     })?;
     if !session.kind.is_chat() {
@@ -429,7 +429,7 @@ fn told(d: &Daemon, of: ReviewOf) -> Result<Arc<Mutex<Told>>> {
     let now = &mut *now;
     match of {
         ReviewOf::Session(id) => {
-            let root = d.db(|s| Ok(s.project(s.session(id)?.project_id)?.path))?;
+            let root = d.db(|s| Ok(s.workplace(id)?.path))?;
             let c = now.parts.entry(0).or_insert_with(|| Chat::new(&root));
             for e in d.db(|s| s.session_events(id, c.seq, u32::MAX))? {
                 let v = serde_json::from_str(&e.json).unwrap_or_default();
@@ -568,7 +568,7 @@ fn wrote(d: &Daemon, id: Id, root: &str) -> Result<Arc<Mutex<Wrote>>> {
 /// in one around it or in one inside, also when they have ended since.
 fn others(d: &Daemon, id: Id, files: &[read::File], from: i64) -> Result<Others> {
     let (root, others) = d.db(|s| {
-        let mine = s.project(s.session(id)?.project_id)?;
+        let mine = s.workplace(id)?;
         let near: HashMap<Id, String> = s
             .projects()?
             .into_iter()
@@ -579,7 +579,11 @@ fn others(d: &Daemon, id: Id, files: &[read::File], from: i64) -> Result<Others>
             .sessions()?
             .into_iter()
             .filter(|x| x.id != id && x.kind.is_chat())
-            .filter_map(|x| Some((x.id, near.get(&x.project_id)?.clone())))
+            .filter_map(|x| {
+                let at = near.get(&x.project_id)?;
+                let own = x.copy.filter(|c| c.is_ready()).map(|c| c.path);
+                Some((x.id, own.unwrap_or_else(|| at.clone())))
+            })
             .collect();
         Ok((plain(&mine.path), others))
     })?;
@@ -1187,9 +1191,14 @@ impl Texts {
 }
 
 async fn read_text(d: &Daemon, p: &Place, tree: &str, path: &str) -> Option<Option<String>> {
+    let raw = read_raw(d, p, tree, path).await?;
+    Some(raw.map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+async fn read_raw(d: &Daemon, p: &Place, tree: &str, path: &str) -> Option<Option<Vec<u8>>> {
     let (dir, new, name) = (p.dir.clone(), tree.to_string(), path.to_string());
     let shelf = crate::snapshots::shelf(d);
-    let raw = match &p.host {
+    Some(match &p.host {
         None => tokio::task::spawn_blocking(move || look::text(&dir, &shelf, &new, &name))
             .await
             .ok()?
@@ -1203,8 +1212,7 @@ async fn read_text(d: &Daemon, p: &Place, tree: &str, path: &str) -> Option<Opti
             });
             r.await.ok()?
         }
-    };
-    Some(raw.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    })
 }
 
 fn changed(d: &Daemon) {

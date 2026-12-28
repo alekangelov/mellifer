@@ -1,0 +1,15 @@
+[Unit]
+Description=Mellifer background service
+Documentation=https://github.com/alekangelov/mellifer
+
+[Service]
+# It finds claude, codex, git and gh on the PATH of a sign-in shell.
+ExecStart=/bin/sh -lc 'exec "$0" run' /usr/lib/mellifer/melliferd
+Restart=on-failure
+RestartSec=2
+# It stops its agents itself, and gives them time to end.
+KillMode=mixed
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

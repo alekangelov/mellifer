@@ -18,6 +18,10 @@ all = { level = "warn", priority = -1 }
 [profile.dev]
 debug = "line-tables-only"
 
+# The files of a project are summed before each start of an agent.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # The helper for boxes: small, since it is sent over ssh.
 [profile.box]
 inherits = "release"
@@ -26,3 +30,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# `melliferd` for boxes that stay on. A panic ends one task, not the service.
+[profile.box-service]
+inherits = "box"
+panic = "unwind"

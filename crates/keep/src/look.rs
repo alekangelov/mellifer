@@ -5,7 +5,7 @@
 //! it is being read, and whoever acts on the review can name what it was.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ pub const MAX_DIFF: usize = 24 << 20;
 pub const MAX_TEXT: usize = 8 << 20;
 
 /// Where an agent keeps its sign-in. Nobody reads that, git's copy neither.
-const LOGINS: [&str; 2] = [
+pub(crate) const LOGINS: [&str; 2] = [
     ":(exclude,glob,icase)**/.claude/.credentials.json",
     ":(exclude,glob,icase)**/.codex/auth.json",
 ];
@@ -147,7 +147,7 @@ pub fn look(
 }
 
 /// The id of a tree somebody named. Anything else could be an option.
-fn tree(g: &mut Git, id: &str) -> Result<String> {
+pub(crate) fn tree(g: &mut Git, id: &str) -> Result<String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("that is no name of a tree".into());
     }
@@ -266,12 +266,31 @@ const COMPARE: [&str; 16] = [
 ];
 
 /// What git prints, up to `max` bytes, and whether that is all.
-fn read(g: &Git, args: &[&str], max: usize) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn read(g: &Git, args: &[&str], max: usize) -> Result<(Vec<u8>, bool)> {
+    read_asked(g, args, b"", max)
+}
+
+/// The same, with something for git to read.
+pub(crate) fn read_asked(
+    g: &Git,
+    args: &[&str],
+    input: &[u8],
+    max: usize,
+) -> Result<(Vec<u8>, bool)> {
     let mut c = g.cmd(args);
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    c.stdin(match input {
+        [] => Stdio::null(),
+        _ => Stdio::piped(),
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut c = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    if let Some(mut i) = c.stdin.take() {
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = i.write_all(&input);
+        });
+    }
     let (Some(out), Some(mut err)) = (c.stdout.take(), c.stderr.take()) else {
         return Err("could not run git".into());
     };

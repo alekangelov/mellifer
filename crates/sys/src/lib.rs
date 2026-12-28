@@ -7,12 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod autostart;
+pub mod listen;
+pub mod memory;
+pub mod product;
 pub mod program;
 pub mod spot;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as os;
+#[cfg(all(windows, feature = "setup"))]
+pub mod setup;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -31,6 +36,9 @@ pub use uds_windows::{UnixListener, UnixStream};
 /// Native Windows has neither claude's sandbox nor `sandbox-exec`: there they
 /// run with the user's own access (codex has its own Windows sandbox).
 pub const LOCAL_SANDBOX: bool = !cfg!(windows);
+
+/// This computer runs Windows.
+pub const WINDOWS: bool = cfg!(windows);
 
 /// Whether `a.txt` and `A.txt` are one file, as a rule.
 pub const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -128,6 +136,12 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// How long nobody has touched this computer's keyboard or mouse. `None` when
+/// that can't be told.
+pub fn idle() -> Option<std::time::Duration> {
+    os::idle()
+}
+
 /// SIGINT to `pid`, never SIGTERM. On Windows the same thing is Ctrl-C on the
 /// console [`isolate`] gave it. A process that is already gone is fine.
 pub fn interrupt(pid: u32) -> io::Result<()> {
@@ -155,6 +169,30 @@ pub fn end_stuck(pid: u32, name: &str) -> io::Result<bool> {
         // Gone, or someone else's: nothing of ours is left.
         _ => Ok(true),
     }
+}
+
+/// Whether `pid` still runs, and is a `name`: numbers are given out again.
+pub fn runs(pid: u32, name: &str) -> bool {
+    program_name(pid).is_some_and(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// When `pid` was started, as text for comparing only: a number that was given
+/// out again, or one from before a restart of the computer, has another. `None`
+/// is certain: there is no such process. An error: it can't be told.
+pub fn born(pid: u32) -> io::Result<Option<String>> {
+    os::born(pid)
+}
+
+/// The name of the program that runs as `pid`, for [`runs`].
+pub fn program_name(pid: u32) -> Option<String> {
+    let p = os::program_of(pid)?;
+    Some(p.file_stem()?.to_string_lossy().into_owned())
+}
+
+/// Swap two folders in one step, so that there is never a moment without one.
+#[cfg(target_os = "macos")]
+pub fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    os::swap(a, b)
 }
 
 /// The user's `ssh`. On Windows that is the system's OpenSSH when it's there,
@@ -189,8 +227,9 @@ pub mod net;
 
 #[cfg(windows)]
 pub use os::{
-    INTERRUPT_ARG, KeepAwake, allow_ctrl_c, die_with_us, first_instance, hide_window, in_front,
-    interrupt_helper_main, no_inherited_stdio, set_interrupt_helper, show_window, started_again,
+    INTERRUPT_ARG, KeepAwake, allow_ctrl_c, app_listens, ask_to_quit, die_with_us, first_instance,
+    hide_window, in_front, interrupt_helper_main, is_shown, leave_ctrl_c, no_inherited_stdio,
+    quit_asked, set_interrupt_helper, show_window, started_again,
 };
 
 /// See the Windows version. Elsewhere the callers' own clean-up covers it.

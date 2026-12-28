@@ -23,6 +23,10 @@ const KEEP: usize = 2;
 const TAIL: u64 = 256 << 10;
 /// Logs nobody came back for.
 const FORGET: Duration = Duration::from_secs(14 * 24 * 3600);
+/// Next to `held`: a mark for each command that is over, or is never to begin.
+/// Without one, and without its folder, a command was never here. That is how
+/// the other side may send one again. `link::end_script` writes them too.
+const OVER: &str = "../over";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -452,9 +456,15 @@ fn run(r: &Run) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return say(&out, frame::GONE, e.to_string().as_bytes()),
-        Ok(()) if r.cmd.is_empty() => {
+        // Looked for after the folder is there: whoever marks it looks for
+        // the folder after that, so one of the two sees the other.
+        Ok(()) if r.cmd.is_empty() || is_over(&root, &r.id) => {
             let _ = fs::remove_dir(&dir);
-            return say(&out, frame::GONE, &[]);
+            let why = match is_over(&root, &r.id) {
+                true => frame::OVER,
+                false => frame::NEVER,
+            };
+            return say(&out, frame::GONE, why);
         }
         Ok(()) => {
             forget_old(&root);
@@ -575,9 +585,26 @@ fn ended(dir: &Path) -> bool {
         && b[..5] == [frame::EXIT, 4, 0, 0, 0]
 }
 
+fn is_over(root: &Path, id: &str) -> bool {
+    root.join(OVER).join(id).exists()
+}
+
+/// Before anything of it goes.
+fn mark_over(dir: &Path) -> io::Result<()> {
+    let (Some(root), Some(id)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let over = root.join(OVER);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&over)?;
+    File::create(over.join(id)).map(drop)
+}
+
 /// Only what has ended: a running one keeps its log.
 fn forget(dir: &Path) {
-    if ended(dir) {
+    if ended(dir) && mark_over(dir).is_ok() {
         let _ = fs::remove_dir_all(dir);
     }
 }
@@ -598,6 +625,17 @@ fn forget_old(root: &Path) {
         let newest = pieces(p).ok()?.last()?.1.metadata().ok()?.modified().ok()?;
         Some(SystemTime::now().duration_since(newest).ok()? > FORGET)
     };
+    for e in fs::read_dir(root.join(OVER))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let at = e.metadata().and_then(|m| m.modified()).ok();
+        let age = at.and_then(|t| SystemTime::now().duration_since(t).ok());
+        if age.is_some_and(|a| a > FORGET) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
         let p = e.path();
         if old(&p) == Some(true) && (ended(&p) || !answers(&p)) {

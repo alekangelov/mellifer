@@ -306,6 +306,12 @@ pub fn project_of<'a>(
     ok.then(|| name.to_string())
 }
 
+/// Whether `command` lets people sign in over ssh.
+pub fn is_ssh(command: &str) -> bool {
+    let program = command.split(' ').next().unwrap_or_default();
+    matches!(program, "sshd" | "sshd-session" | "dropbear")
+}
+
 /// Whether a browser could open it. Databases, queues and debuggers can't.
 /// Known by port and program: asking the server would leave a request in its
 /// log, or start its first build.

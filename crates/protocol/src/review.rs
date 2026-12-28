@@ -419,6 +419,13 @@ pub enum Committed {
         /// Changes that git was told to ignore. "Everything" is without them.
         #[serde(default)]
         left: Vec<String>,
+        /// Files that weren't picked, or more of one than was: a hook of the
+        /// project put them into the commit.
+        #[serde(default)]
+        more: Vec<String>,
+        /// Something the user has to look at, which the chat says too.
+        #[serde(default)]
+        note: String,
     },
     Changed,
     Busy,

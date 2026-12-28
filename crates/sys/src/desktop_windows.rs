@@ -12,7 +12,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+use windows::Win32::UI::Shell::{
+    ITaskbarList3, SetCurrentProcessExplicitAppUserModelID, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
 use windows::core::{HSTRING, IInspectable, PCWSTR};
 
@@ -20,7 +22,7 @@ pub const NOTIFIES: bool = true;
 
 /// Windows lists our notifications, and the user's choices about them, under
 /// this name.
-const APP_ID: &str = "Mellifer.Desktop";
+const APP_ID: &str = crate::product::WINDOWS_ID;
 const GROUP: &str = "mellifer";
 
 /// The notifications whose clicks we still want to hear of: a dropped one has
@@ -57,6 +59,13 @@ fn set(name: &str, value: &str) -> io::Result<()> {
 pub fn register_notifications(name: &str, picture: &Path) -> io::Result<()> {
     set("DisplayName", name)?;
     set("IconUri", &picture.to_string_lossy())
+}
+
+/// Say which app this process is, before it has a window. The taskbar then
+/// pins the start menu's entry, which outlives a version, and not this file.
+pub fn name_process() {
+    // SAFETY: a plain call with a NUL-terminated string.
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) };
 }
 
 /// Windows takes at most 64 characters.

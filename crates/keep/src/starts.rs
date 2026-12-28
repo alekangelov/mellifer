@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// Folders with an agent's settings, hooks, skills, commands and servers, from
 /// the agents' own documentation (December 2026). Many read each other's.
-const DIRS: &[&str] = &[
+pub const DIRS: &[&str] = &[
     ".claude",
     ".claude-plugin",
     ".codex",
@@ -38,9 +38,9 @@ const DIRS: &[&str] = &[
     ".grok",
     ".antigravity",
 ];
-const FILES: &[&str] = &[".mcp.json", "mcp.json", "opencode.json", "opencode.jsonc"];
+pub const FILES: &[&str] = &[".mcp.json", "mcp.json", "opencode.json", "opencode.jsonc"];
 /// Copilot's, in `.github`.
-const GITHUB: &[&str] = &[
+pub const GITHUB: &[&str] = &[
     "copilot",
     "hooks",
     "extensions",

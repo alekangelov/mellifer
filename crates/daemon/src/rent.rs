@@ -455,6 +455,11 @@ pub async fn release(d: &Daemon, p: BoxReleaseParams) -> Result<bool> {
             }
         };
     };
+    if crate::homes::is_home(d, &name) {
+        return Err(Error::Invalid(format!(
+            "Mellifer is always on there. Stop using {name} for that first."
+        )));
+    }
     let Some(id) = d.db(|s| s.box_rental(&name))?.hetzner_id else {
         return Err(Error::Invalid(format!(
             "box {name} wasn't rented by Mellifer; remove it with: mellifer box rm {name}"

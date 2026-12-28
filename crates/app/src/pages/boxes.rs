@@ -77,6 +77,10 @@ pub struct State {
     confirm_rm: Option<String>,
     /// Live: the box whose details are open.
     detail: Option<String>,
+    /// Live: the home the user may stop using, before they said so.
+    pub(crate) home_ending: Option<String>,
+    /// Live: and the one that was asked to end.
+    pub(crate) home_asked: Option<String>,
     /// Live: input refused before sending, as (reply tag, why). Kept here
     /// because `Model::replies` is replaced on every status poll.
     refused: Option<(String, String)>,
@@ -108,6 +112,8 @@ impl Default for State {
             fwd_open: None,
             confirm_rm: None,
             detail: None,
+            home_ending: None,
+            home_asked: None,
             refused: None,
             scroll: ScrollHandle::new(),
         }
@@ -247,7 +253,7 @@ const DEFAULT_PUBKEY: &str = "~/.ssh/id_ed25519.pub";
 const T_PRICES: &str = "box.prices";
 const T_RENT: &str = "box.rent";
 
-pub(super) fn tag(kind: &str, name: &str) -> String {
+pub(crate) fn tag(kind: &str, name: &str) -> String {
     format!("{kind}:{name}")
 }
 
@@ -329,7 +335,7 @@ fn expand_home(p: &str) -> String {
 }
 
 /// Send a box command; its answer shows up under `tag`.
-pub(super) fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
+pub(crate) fn rpc(v: &mut MainView, tag: &str, method: &str, params: Value) {
     if v.pages.boxes.refused.as_ref().is_some_and(|r| r.0 == tag) {
         v.pages.boxes.refused = None;
     }
@@ -351,7 +357,7 @@ pub(super) fn forget(v: &mut MainView, tag: &str) {
 }
 
 /// Why the last action under `tag` failed, or was refused before sending.
-fn failure(v: &MainView, tag: &str) -> Option<String> {
+pub(crate) fn failure(v: &MainView, tag: &str) -> Option<String> {
     if let Some((t, e)) = &v.pages.boxes.refused
         && t == tag
     {
@@ -363,7 +369,7 @@ fn failure(v: &MainView, tag: &str) -> Option<String> {
     }
 }
 
-fn pending(v: &MainView, tag: &str) -> bool {
+pub(crate) fn pending(v: &MainView, tag: &str) -> bool {
     matches!(reply(v, tag), Some(Reply::Pending))
 }
 
@@ -510,7 +516,7 @@ fn place_crew(v: &mut MainView, crew: &str, to: &CrewBoxes) {
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago".
-fn ago(at: i64, now: i64) -> String {
+pub(crate) fn ago(at: i64, now: i64) -> String {
     match (now - at).max(0) {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{} min ago", s / 60),
@@ -546,6 +552,12 @@ fn forward(v: &mut MainView, name: &str, window: &mut Window, cx: &mut Context<M
 }
 
 fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> AnyElement {
+    if let Some(home) = crate::home::here() {
+        return page()
+            .child(top("Boxes", None, div()))
+            .child(rank("boxes-rank").child(para(crate::home::no_boxes(home), MUTE)))
+            .into_any_element();
+    }
     let st = &v.pages.boxes;
     let here = mellifer_sys::THIS_MACHINE;
     let b = live_box(s);
@@ -775,6 +787,7 @@ fn render_live(v: &MainView, s: &StatusResult, cx: &mut Context<MainView>) -> An
             }),
         ),
     ]));
+    body = body.children(crate::home::panel(v, &fleet, cx));
     body = body.child(live_table(v, s, &fleet, cx));
     body = body.child(text(
         format!("Mellifer reaches your boxes with your own ssh. What a box serves opens on {here} only, never to your network. You sign in to Claude and Codex on a box yourself; Mellifer never sees those sign-ins."),
@@ -831,7 +844,7 @@ pub(super) fn on_escape(d: Div, cx: &mut Context<MainView>) -> Div {
     }))
 }
 
-pub(super) fn err_text(e: impl Into<SharedString>) -> Div {
+pub(crate) fn err_text(e: impl Into<SharedString>) -> Div {
     text(e, 13., RED).line_height(ts(19.))
 }
 
@@ -1827,6 +1840,10 @@ fn box_detail(
         d = d.child(err_text(e));
     }
 
+    if !b.destination.is_empty() && fleet.homes.iter().all(|h| h.box_name != b.name) {
+        d = d.child(line("Always on").child(crate::home::offer(v, &b.name, cx)));
+    }
+
     let mut runs = line("Agents now");
     let live = runs_on(s, fleet, &b.name);
     if live.is_empty() {
@@ -2115,7 +2132,7 @@ fn render_demo(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
 }
 
 /// `.panel h4`: 15px semibold.
-pub(super) fn h4(t: impl Into<SharedString>) -> Div {
+pub(crate) fn h4(t: impl Into<SharedString>) -> Div {
     text(t, 15., INK).font_weight(FontWeight::SEMIBOLD)
 }
 

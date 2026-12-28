@@ -133,6 +133,7 @@ pub struct MainView {
     pub(crate) form: Option<crate::forms::Form>,
     /// Unread chats and coming back (away.rs).
     pub(crate) away: crate::away::State,
+    pub(crate) updates: crate::updates::State,
 }
 
 impl MainView {
@@ -294,6 +295,7 @@ impl MainView {
             transfers: Default::default(),
             form: None,
             away: Default::default(),
+            updates: Default::default(),
         };
         v.start_panes();
         v
@@ -355,9 +357,12 @@ impl MainView {
 
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Overlay::None;
-        self.form = None;
+        let form = self.form.take();
         self.pages.menu = None;
         self.focus_page(window, cx);
+        if let Some(crate::forms::Form::Copy(o)) = form {
+            crate::copies::closed(self, *o, window, cx);
+        }
         cx.notify();
     }
 
@@ -851,7 +856,12 @@ impl MainView {
         if self.back_to_project(&key, cx) {
             return;
         }
+        let chat = key.starts_with("chat:");
+        let id = crate::projects::session_id(&key).filter(|_| chat);
         self.select(key, cx);
+        if let Some(id) = id {
+            pages::earlier::check(self, id, cx);
+        }
     }
 
     /// Open the next session that needs you, after the current one.
@@ -1047,7 +1057,12 @@ impl MainView {
             }
             What::Rail => self.render_rail(cx).into_any_element(),
             What::Sidebar => self.render_sidebar(cx).into_any_element(),
-            What::Page => self.render_page(cx),
+            What::Page => {
+                if self.page == Page::Goal {
+                    self.settle_goals(window);
+                }
+                self.render_page(cx)
+            }
             What::Inspector => self.render_inspector(cx).into_any_element(),
             What::Status => wide(self.render_status(cx)),
             What::Strip(pane) => self.tab_strip(pane, cx).into_any_element(),
@@ -1189,7 +1204,7 @@ impl MainView {
                 continue;
             }
             // Nothing behind them in the demo.
-            if self.model.demo && matches!(page, Page::Search | Page::Schedules) {
+            if self.model.demo && matches!(page, Page::Board | Page::Search | Page::Schedules) {
                 continue;
             }
             if prefs::RAIL.hides(name) {
@@ -1299,6 +1314,7 @@ pub(crate) fn agent_logo(a: Agent, size: f32) -> Div {
 fn rail_name(icon: &str) -> &'static str {
     match icon {
         "sessions" => "Sessions",
+        "board" => "Board",
         "search" => "Search in all chats",
         "clock" => "Schedules",
         "inbox" => "Tasks",
@@ -1791,15 +1807,8 @@ impl MainView {
                     .when(m.trouble.is_some() && !lost, |d| {
                         d.child(div().px(px(8.)).pt(px(10.)).flex().child(retry(cx)))
                     })
-                    .when(m.trouble.is_none() && self.nothing_yet(), |d| {
-                        d.child(
-                            div()
-                                .px(px(8.))
-                                .pt(px(10.))
-                                .flex()
-                                .child(self.open_folder_button(cx)),
-                        )
-                    }),
+                    .children(crate::home::sidebar_rows(self, cx))
+                    .children(pages::start::sidebar_row(self, cx)),
             )
     }
 }
@@ -2218,7 +2227,10 @@ impl MainView {
                         this.add_paths(files.paths().to_vec(), window, cx);
                     }),
                 )
-                .child(crate::launcher::render(self, p, s, cx))
+                .map(|d| match p {
+                    Some(p) => d.child(crate::launcher::render(self, p, s, cx)),
+                    None => d.child(pages::start::body(self, cx)),
+                })
                 .child(self.drop_zone());
         }
         let pane = self.pane_id();
@@ -2264,12 +2276,16 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (pane, tall) = (self.pane_id(), self.box_tall.clone());
+        let room = self.asks.room.clone();
         let main = cx.weak_entity();
         let measure = gpui::canvas(
             move |bounds, window, _| {
                 let now = bounds.size.height;
                 let was = tall.borrow_mut().insert(pane, now);
-                if was.is_none_or(|was| (was - now).abs() > px(0.5)) {
+                // What of the pane can be seen: a question has to fit in it.
+                let seen = window.content_mask().bounds;
+                let had = room.borrow_mut().insert(pane, seen);
+                if was.is_none_or(|was| (was - now).abs() > px(0.5)) || had != Some(seen) {
                     // The feed goes on under the box and ends above it.
                     let main = main.clone();
                     window.on_next_frame(move |_, cx| {
@@ -2598,15 +2614,24 @@ impl MainView {
 
         let waiting = self.composer_waiting(cx);
         let limit = self.composer_limit(cx);
+        let left = self.composer_left(cx);
+        let mode = self.composer_mode_reason();
+        let offer = self.composer_offer(cx);
         let question = self.question_card(cx);
+        let pr = pages::changes::pr_strip(self, cx);
         let choices = self.composer_choices(cx);
         div()
             .relative()
             .px(px(24.))
             .pb(px(16.))
             .flex_none()
-            .children(question.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(pr.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            // Its own ground: what it asks has to be read.
+            .children(question.map(|d| d.child(fx::cover())))
             .children(limit.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(left.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(mode.map(|d| d.bg(self.box_ground()).child(fx::cover())))
+            .children(offer.map(|d| d.bg(self.box_ground()).child(fx::cover())))
             .children(waiting.map(|d| d.bg(self.box_ground()).child(fx::cover())))
             .child(
                 div()
@@ -2648,6 +2673,7 @@ impl MainView {
                             .children(self.composer_files(cx))
                             .child(self.composer_text(cx))
                             .when_some(self.composer_err.clone(), |d, e| d.child(text(e, 13., RED)))
+                            .children(pages::earlier::new_chat_from_here(self, s, cx))
                             .child(
                                 div()
                                     .h(px(28.))
@@ -2855,6 +2881,12 @@ impl MainView {
             )
     }
 
+    /// Settings, where the updates are.
+    pub(crate) fn open_updates(&mut self) {
+        crate::pages::settings::open_general(self);
+        self.page = Page::Settings;
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.model.status;
         let live = !self.model.demo;
@@ -2891,9 +2923,12 @@ impl MainView {
                 .child(dot(Dot::Working))
                 .child(format!("{} working", s.working));
             part(1, d, |v, cx| {
-                if !v.crewless() {
-                    v.go(Page::Project, cx)
-                }
+                let to = if v.model.demo {
+                    Page::Project
+                } else {
+                    Page::Board
+                };
+                v.go(to, cx)
             })
         });
         let need = (s.need > 0).then(|| {
@@ -2949,6 +2984,7 @@ impl MainView {
             .children(ports.filter(|_| shows("ports")))
             .when(shows("today") && prefs::COST.on(), |d| d.children(today))
             .child(div().flex_1())
+            .children(crate::updates::pill(self, cx))
             .when(shows("service"), |d| d.child(right))
     }
 }

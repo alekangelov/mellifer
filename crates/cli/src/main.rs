@@ -1,7 +1,9 @@
 //! `mellifer`: give crews goals and see how they're doing. Talks only to
 //! melliferd, starting it if it isn't running.
 
+mod home;
 mod inbox;
+mod update;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -14,17 +16,20 @@ use mellifer_protocol::{
     BoxReleaseParams, BoxRentParams, BoxUnforwardParams, BoxView, ChatListParams, ChatSendParams,
     Client, ClientError, CrewAddParams, CrewInfo, CrewUpdateParams, EventView, ForwardView,
     GoalBudgetParams, GoalCreateParams, PingResult, RunEventsParams, RunParams, StatusInfo,
-    TargetParams, method,
+    TargetParams, agents, method,
 };
 use serde_json::Value;
 
 #[derive(Parser)]
 #[command(
     name = "mellifer",
-    version,
-    about = "Crews of coding agents on your Mac"
+    version = mellifer_protocol::VERSION,
+    about = "Crews of coding agents on your own machine"
 )]
 struct Cli {
+    /// Give the command to the Mellifer that is always on on this box.
+    #[arg(long, global = true, value_name = "BOX")]
+    on: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -81,6 +86,13 @@ enum Cmd {
     },
     /// Set a goal's budget in USD.
     Budget { goal: String, usd: f64 },
+    /// Read what a project's files would start with an agent, and allow it
+    /// or not. Goals and chats that wait for it go on.
+    Allow {
+        /// Take back what you allowed in this folder's repository.
+        #[arg(long, value_name = "FOLDER")]
+        forget: Option<PathBuf>,
+    },
     /// Stop one run with SIGINT (it can be resumed).
     Stop { run: i64 },
     /// Show what a run did.
@@ -103,9 +115,24 @@ enum Cmd {
     /// Machines crews can run workers on, over your own ssh.
     #[command(subcommand, name = "box")]
     Box(BoxCmd),
+    /// Let Mellifer go on on a box while this computer is off.
+    #[command(subcommand)]
+    Home(home::HomeCmd),
     /// Start, stop or check the daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
+    /// Get the newest version of Mellifer. Who is at work goes on after it.
+    Update {
+        /// Only say whether there is one.
+        #[arg(long)]
+        check: bool,
+        /// Go back to the version before.
+        #[arg(long, conflicts_with = "check")]
+        back: bool,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -351,6 +378,19 @@ fn confirm(question: &str, yes: bool) -> Res<bool> {
     Ok(is_yes(&line))
 }
 
+/// Without characters that hide or turn a part of the line.
+fn readable(t: &str) -> String {
+    let odd = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}')
+    };
+    t.chars()
+        .map(|c| if odd(c) { '\u{fffd}' } else { c })
+        .collect()
+}
+
 fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
@@ -406,6 +446,7 @@ fn melliferd_path() -> PathBuf {
 fn start_daemon() -> Res<()> {
     mellifer_sys::no_inherited_stdio();
     let status = Command::new(melliferd_path())
+        .env("MELLIFER_HOME", home::own())
         .args(["run", "--detach"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -421,7 +462,7 @@ fn start_daemon() -> Res<()> {
     }
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(10) {
-        if let Ok(mut c) = Client::connect_default()
+        if let Ok(mut c) = home::connect()
             && c.call::<_, PingResult>(method::PING, ()).is_ok()
         {
             return Ok(());
@@ -433,11 +474,11 @@ fn start_daemon() -> Res<()> {
 
 /// Connect, starting the daemon if nobody answers.
 fn client() -> Res<Client> {
-    match Client::connect_default() {
+    match home::connect() {
         Ok(c) => Ok(c),
         Err(ClientError::Connect { .. }) => {
             start_daemon()?;
-            Ok(Client::connect_default()?)
+            Ok(home::connect()?)
         }
         Err(e) => Err(e.into()),
     }
@@ -666,7 +707,11 @@ fn codex_event_line(method: &str, p: &Value) -> Option<String> {
 }
 
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Err(e) = home::on(cli.on.clone())
+        .and_then(|()| update::settle())
+        .and_then(|()| run(cli))
+    {
         eprintln!("mellifer: {e}");
         std::process::exit(1);
     }
@@ -744,6 +789,7 @@ fn run(cli: Cli) -> Res<()> {
             let mut c = client()?;
             let crew = match crew {
                 Some(c) => c,
+                None if home::is_on() => return Err("say which crew there: --crew".into()),
                 None => crew_for_cwd(&mut c)?,
             };
             // Accept the chat form ("... done when: X budget: $N") in one string.
@@ -795,6 +841,49 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Pause { goal, crew } => target(method::PAUSE, goal, crew, "Paused")?,
         Cmd::Resume { goal, crew } => target(method::RESUME, goal, crew, "Resumed")?,
+        Cmd::Allow { forget: Some(dir) } => {
+            let path = std::path::absolute(dir)?.to_string_lossy().into_owned();
+            let had: bool = client()?.call(agents::FORGET_STARTS, agents::FolderParams { path })?;
+            println!(
+                "{}",
+                match had {
+                    true => "Taken back. You are asked before the next agent starts there.",
+                    false => "You haven't allowed any files there.",
+                }
+            );
+        }
+        Cmd::Allow { forget: None } => {
+            let st: StatusInfo = client()?.call(method::STATUS, ())?;
+            let all = st.questions.into_iter();
+            let all: Vec<_> = all.filter(|q| q.id.starts_with(agents::START)).collect();
+            if all.is_empty() {
+                println!("Nothing waits for this.");
+            }
+            for q in all {
+                let lines = |t: &str| t.lines().for_each(|l| println!("  {}", readable(l)));
+                println!("{}:", readable(&q.chat));
+                lines(&q.detail);
+                if let Some(c) = &q.command {
+                    println!("Starts:");
+                    lines(c);
+                }
+                if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err("this has to be read: run it in a terminal".into());
+                }
+                let yes = confirm("Allow these files?", false)?;
+                let choice = if yes { "allow" } else { "no" };
+                let p = agents::AnswerParams {
+                    id: q.session,
+                    goal: q.goal,
+                    question: q.id,
+                    choice: choice.into(),
+                    reason: String::new(),
+                    by: agents::BY_CLI.into(),
+                };
+                let _: bool = client()?.call(agents::ANSWER, p)?;
+                println!("{}", if yes { "Allowed." } else { "Not started." });
+            }
+        }
         Cmd::Budget { goal, usd: amount } => {
             let g: Goal = client()?.call(
                 method::GOAL_BUDGET,
@@ -892,8 +981,12 @@ fn run(cli: Cli) -> Res<()> {
             boxes,
             run_mode,
         }) => {
-            let repo = mellifer_sys::canonicalize(&repo)
-                .map_err(|e| format!("{}: {e}", repo.display()))?;
+            let repo = match home::is_on() {
+                // A folder on the box, which only it can look at.
+                true => repo,
+                false => mellifer_sys::canonicalize(&repo)
+                    .map_err(|e| format!("{}: {e}", repo.display()))?,
+            };
             let info: CrewInfo = client()?.call(
                 method::CREW_ADD,
                 CrewAddParams {
@@ -1187,21 +1280,23 @@ fn run(cli: Cli) -> Res<()> {
             )?;
             println!("Released {name}; Hetzner server {id} is deleted.");
         }
-        Cmd::Daemon(DaemonCmd::Start) => match Client::connect_default() {
+        Cmd::Home(cmd) => home::run(cmd)?,
+        Cmd::Update { check, back, yes } => update::run(check, back, yes)?,
+        Cmd::Daemon(DaemonCmd::Start) => match home::connect() {
             Ok(_) => println!("melliferd is already running."),
             Err(_) => {
                 start_daemon()?;
                 println!("melliferd started.");
             }
         },
-        Cmd::Daemon(DaemonCmd::Stop) => match Client::connect_default() {
+        Cmd::Daemon(DaemonCmd::Stop) => match home::connect() {
             Ok(mut c) => {
                 let _: bool = c.call(method::SHUTDOWN, ())?;
                 println!("melliferd is stopping (live runs get SIGINT and can be resumed).");
             }
             Err(_) => println!("melliferd isn't running."),
         },
-        Cmd::Daemon(DaemonCmd::Status) => match Client::connect_default() {
+        Cmd::Daemon(DaemonCmd::Status) => match home::connect() {
             Ok(mut c) => {
                 let p: PingResult = c.call(method::PING, ())?;
                 println!("melliferd {} running (pid {}).", p.version, p.pid);

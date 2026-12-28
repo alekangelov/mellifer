@@ -265,7 +265,9 @@ fn hunk(head: &[u8], lines: &mut Lines, path: &str) -> Option<Hunk> {
         name.see(sign, raw);
         let body = raw.strip_suffix(b"\r");
         line.cr = body.is_some();
-        (line.text, line.cut) = shown(body.unwrap_or(raw));
+        let body = body.unwrap_or(raw);
+        (line.text, line.cut) = shown(body);
+        line.whole = (line.cut > 0).then(|| text(body));
         h.lines.push(line);
     }
 }

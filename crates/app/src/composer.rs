@@ -103,6 +103,8 @@ pub struct State {
     offers: HashMap<(Id, &'static str), Fetched<AgentOptions>>,
     paths: HashMap<Id, Fetched<Vec<String>>>,
     made: u64,
+    /// Where the chat works (copies.rs).
+    pub copies: crate::copies::State,
 }
 
 impl State {
@@ -207,10 +209,11 @@ fn best<'a, T>(all: &'a [T], query: &str, text: impl Fn(&T) -> &str) -> Vec<&'a 
 }
 
 /// Commands the message box itself answers in a chat.
-const OWN: [(&str, &str); 6] = [
+const OWN: [(&str, &str); 7] = [
     ("/new", "Start a new chat in this project"),
     ("/plan", "Read and answer only, change nothing"),
     ("/edit", "Let the agent change files again"),
+    ("/ask", "Be asked before each change and command"),
     ("/model", "Pick the model, or type its name"),
     ("/effort", "low, medium, high…"),
     ("/prompts", "Your saved prompts"),
@@ -350,7 +353,7 @@ impl MainView {
                 project: p.project.id,
                 chat: Some(s.id),
                 kind: s.kind,
-                options: s.options.clone(),
+                options: self.fitted(s.kind, s.options.clone()),
                 working: s.state == SessionState::Working,
             },
             None => Target {
@@ -364,7 +367,29 @@ impl MainView {
     }
 
     pub(crate) fn fresh_options(&self, kind: SessionKind) -> ChatOptions {
-        self.options_here(kind, self.usual_options(kind))
+        self.fitted(kind, self.options_here(kind, self.usual_options(kind)))
+    }
+
+    /// As the service will do it: "asks first" becomes "plan only" where the
+    /// agent can't ask, never "can edit".
+    fn fitted(&self, kind: SessionKind, mut o: ChatOptions) -> ChatOptions {
+        o.mode = self.can(kind).fit(o.mode);
+        o
+    }
+
+    /// Why the mode the user set isn't the one that counts here.
+    pub(crate) fn mode_reason(&self) -> Option<&'static str> {
+        let (_, s) = self.model.cur_project()?;
+        let (kind, mode) = match s {
+            Some(s) => (s.kind, s.options.mode),
+            None if self.comp.both => return None,
+            None => {
+                let kind = self.next_agent();
+                let set = self.options_here(kind, self.usual_options(kind));
+                (kind, set.mode)
+            }
+        };
+        (self.can(kind).fit(mode) != mode).then_some(mellifer_core::agents::CANT_ASK)
     }
 
     /// Without what the project on screen says.
@@ -521,9 +546,12 @@ impl MainView {
 
     pub(crate) fn set_mode(&mut self, mode: ChatMode, cx: &mut Context<Self>) {
         if let Some(mut t) = self.chat_target() {
-            if mode == ChatMode::Plan && !self.plans(t.kind) {
-                let name = agent_label(t.kind);
-                crate::toast::push(self, format!("{name} has no plan mode"));
+            if !self.modes(t.kind).contains(&mode) {
+                let why = match mode {
+                    ChatMode::Ask => mellifer_core::agents::CANT_ASK.to_string(),
+                    _ => format!("{} has no plan mode", agent_label(t.kind)),
+                };
+                crate::toast::push(self, why);
                 cx.notify();
                 return;
             }
@@ -532,11 +560,21 @@ impl MainView {
         }
     }
 
+    /// The next one of the agent's modes.
     pub(crate) fn toggle_mode(&mut self, cx: &mut Context<Self>) {
-        let plan = self
-            .chat_target()
-            .is_some_and(|t| t.options.mode == ChatMode::Plan);
-        self.set_mode(if plan { ChatMode::Edit } else { ChatMode::Plan }, cx);
+        let Some(t) = self.chat_target() else { return };
+        let all = self.modes(t.kind);
+        let at = all.iter().position(|m| *m == t.options.mode).unwrap_or(0);
+        self.set_mode(all[(at + 1) % all.len()], cx);
+    }
+
+    /// What `kind` can be told to do. "Asks first" only where it can ask.
+    pub(crate) fn modes(&self, kind: SessionKind) -> Vec<ChatMode> {
+        let can = self.can(kind);
+        let mut out = vec![ChatMode::Edit];
+        out.extend(can.asks_first().then_some(ChatMode::Ask));
+        out.extend(self.plans(kind).then_some(ChatMode::Plan));
+        out
     }
 
     /// `kind` can be told to only plan. One that was never asked may.
@@ -991,9 +1029,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let root = match self.model.cur_project() {
-            Some((p, _)) => {
+            Some((p, s)) => {
                 let here = p.project.box_name.is_none();
-                here.then(|| PathBuf::from(&p.project.path))
+                let copy = s.and_then(|s| s.copy.as_ref()).filter(|c| c.is_ready());
+                here.then(|| PathBuf::from(copy.map_or(&p.project.path, |c| &c.path)))
             }
             None => self.model.cur_crew().map(|c| c.crew.repo.clone()),
         };
@@ -1126,6 +1165,7 @@ impl MainView {
             ("/prompts", "") => self.go(crate::pages::Page::Prompts, cx),
             ("/plan", "") => self.set_mode(ChatMode::Plan, cx),
             ("/edit", "") => self.set_mode(ChatMode::Edit, cx),
+            ("/ask", "") => self.set_mode(ChatMode::Ask, cx),
             ("/model", "") => self.toggle_picker(window, cx),
             // More words than a name is a message.
             ("/model" | "/effort", a) if !a.contains(char::is_whitespace) => {
@@ -1171,6 +1211,54 @@ mod tests {
         assert_eq!(trigger("@abc", 2).unwrap().query, "a");
         assert_eq!(at_end("é\u{3000}@x"), Some(('@', 5, "x".into())));
         assert_eq!(trigger("é", 1), None);
+    }
+
+    /// The app goes by what the service says of the place the project is in.
+    #[gpui::test]
+    fn asking_first_where_it_cant_plans_and_says_why(cx: &mut gpui::TestAppContext) {
+        use crate::model::{Fleet, Model};
+        let codex = mellifer_core::agents::built_in()[1].clone();
+        let here = |waits: bool| {
+            let mut a: mellifer_core::AgentHere = serde_json::from_value(json!(codex)).unwrap();
+            a.agent.can.on_this_computer(codex.id, waits);
+            vec![a]
+        };
+        crate::agents::set("ask-cant", here(true));
+        crate::agents::set("ask-can", here(false));
+        cx.update(crate::components);
+        for (place, does) in [("ask-cant", ChatMode::Plan), ("ask-can", ChatMode::Ask)] {
+            let project = json!({"id": 1, "name": "web", "path": "/web", "box_name": place,
+                "sessions": [{"id": 1, "project_id": 1, "kind": "codex", "title": "x",
+                    "options": {"mode": "ask"}, "state": "idle",
+                    "created_at": 0, "updated_at": 0}]});
+            let fleet = Fleet {
+                projects: vec![serde_json::from_value(project).unwrap()],
+                ..Default::default()
+            };
+            let model = Model {
+                fleet: Some(std::sync::Arc::new(fleet)),
+                selected: Some("chat:1".into()),
+                session: Some(Default::default()),
+                ..Default::default()
+            };
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                MainView::new(crate::live::Backend::showing(model), window, cx)
+            });
+            view.update(cx, |v, _| {
+                let kind = SessionKind::Codex;
+                let can = does == ChatMode::Ask;
+                assert_eq!(v.chat_target().unwrap().options.mode, does);
+                assert_eq!(v.modes(kind).contains(&ChatMode::Ask), can);
+                assert_eq!(v.mode_reason().is_none(), can);
+                let set = ChatOptions {
+                    mode: ChatMode::Ask,
+                    ..Default::default()
+                };
+                assert_eq!(v.fitted(kind, set).mode, does);
+                // Never more than was set.
+                assert_eq!(v.fitted(kind, ChatOptions::default()).mode, ChatMode::Edit);
+            });
+        }
     }
 
     #[test]

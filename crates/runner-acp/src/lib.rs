@@ -14,7 +14,7 @@
 //! that happens in the agent's own program.
 
 pub mod about;
-mod clean;
+pub mod clean;
 mod tools;
 pub mod wire;
 
@@ -27,7 +27,7 @@ use std::time::Duration;
 pub use about::{About, Pick, Setting};
 use mellifer_core::Agent;
 pub use mellifer_core::remote::Remote;
-use mellifer_core::remote::{LINK_EVENT, parse_pid_line};
+use mellifer_core::remote::{BoxProc, LINK_EVENT, parse_pid_line};
 use mellifer_core::session::{ChatMode, Media};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -79,6 +79,10 @@ pub struct RunConfig {
     /// Where it works (a path on the box when `remote` is set).
     pub cwd: PathBuf,
     pub remote: Option<Remote>,
+    /// `PORT` for it and what it starts here. On a box: [`Remote::port`].
+    pub port: Option<u16>,
+    /// More of the environment, for one that runs here.
+    pub env: Vec<(String, String)>,
     /// `None`: only ask what it can do.
     pub prompt: Option<String>,
     pub media: Vec<Media>,
@@ -115,6 +119,8 @@ impl RunConfig {
             command,
             cwd: cwd.into(),
             remote: None,
+            port: None,
+            env: Vec::new(),
             prompt: None,
             media: Vec::new(),
             resume: None,
@@ -159,11 +165,10 @@ enum Say {
     Answer(String, Option<String>),
 }
 
-/// What is known of the program on a box: the pid its wrapper printed.
+/// What is known of the program on a box: what its wrapper printed.
 #[derive(Debug, Default)]
 struct There {
-    pid: Option<u32>,
-    pgid: Option<u32>,
+    proc: Option<BoxProc>,
 }
 
 type RemoteHandle = Option<(Remote, Arc<Mutex<There>>)>;
@@ -177,6 +182,11 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// The process on this computer.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn stop(&self) {
         if self.tx.send(Say::Stop).is_err() {
             // Nobody reads the run any more: signal it directly.
@@ -196,11 +206,10 @@ impl Handle {
     pub fn stop_group(&self) {
         if let Some((r, st)) = &self.remote {
             let st = st.lock().unwrap_or_else(|p| p.into_inner());
-            let args = match (st.pgid, st.pid) {
-                (Some(g), _) => Some(r.stop_group_args(g)),
-                (None, Some(p)) => Some(r.stop_args(p)),
-                (None, None) => None,
-            };
+            let args = st.proc.as_ref().map(|p| match p.pgid {
+                Some(_) => r.stop_group_args(p),
+                None => r.stop_args(p),
+            });
             if let Some(a) = args {
                 mellifer_keep::link::until_connected(r.ssh_bin.clone(), a);
             }
@@ -352,6 +361,12 @@ impl Run {
             .kill_on_drop(remote.as_ref().is_some_and(|r| r.link.is_some()));
         // On its own: a Ctrl-C in the user's terminal must not hit it.
         mellifer_sys::isolate(cmd.as_std_mut());
+        if let Some(p) = cfg.port {
+            cmd.env("PORT", p.to_string());
+        }
+        if cfg.remote.is_none() {
+            cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
+        }
         let mut child = cmd.spawn().map_err(|source| match source.kind() {
             std::io::ErrorKind::NotFound if remote.is_none() && dir.is_dir() => {
                 Error::NotInstalled {
@@ -593,7 +608,7 @@ impl Run {
             self.due = Some(Instant::now() + Duration::from_millis(1500));
             return;
         }
-        if self.cfg.mode == ChatMode::Edit && self.about.is_unasked() {
+        if self.cfg.mode != ChatMode::Plan && self.about.is_unasked() {
             self.events.push_back(Event::Note(format!(
                 "{name} is set to a mode in which it doesn't ask before it acts, and has no other."
             )));
@@ -1070,7 +1085,7 @@ impl Run {
         }
         let end = self.refused(e);
         if let Waits::Set(what, to) = waits
-            && self.cfg.mode == ChatMode::Edit
+            && self.cfg.mode != ChatMode::Plan
             && what == "mode"
         {
             // It stays in the one the user gave it.
@@ -1127,10 +1142,10 @@ impl Run {
     fn on_line(&mut self, line: String) {
         if let Some((r, st)) = &self.remote {
             let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
-            if st.pid.is_none()
-                && let Some((pid, pgid)) = parse_pid_line(&line)
+            if st.proc.is_none()
+                && let Some(p) = parse_pid_line(&line)
             {
-                (st.pid, st.pgid) = (Some(pid), pgid);
+                st.proc = Some(p);
                 return;
             }
             if r.link.is_some()

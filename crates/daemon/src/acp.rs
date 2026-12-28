@@ -11,14 +11,14 @@ use mellifer_core::asks::{ANSWERED, ASKED, Means, NOTE, Question, Rule, rule};
 use mellifer_core::remote::{Remote, printable, shell_quote};
 use mellifer_core::session::Media;
 use mellifer_core::{AgentInfo, BoxHost, Id, Project, Session, turn_cost};
-use mellifer_runner_acp::{Ask, End, Event, Handle, OnSend, Run, RunConfig};
+use mellifer_runner_acp::{Ask, End, Event, Handle, OnSend, RunConfig};
 use serde_json::{Value, json};
 
-use crate::chats::{Held, keep, link_event, live, set_stopper, track, write_on};
+use crate::chats::{Held, begins, keep, link_event, live, set_stopper, track, write_on};
 use crate::{Daemon, Error, Result, Stopper, agents, boxes};
 
 /// The tracker's word for a chat that waits for the user.
-const YOU: &str = "your answer";
+pub(crate) const YOU: &str = "your answer";
 
 pub(crate) struct Turn<'a> {
     pub agent: AgentInfo,
@@ -39,6 +39,8 @@ pub(crate) enum Ended {
     Well,
     /// The agent's session isn't there any more. Nothing was sent.
     Gone,
+    /// Stopped before the agent got the message.
+    NotBegun,
 }
 
 fn bad(e: impl ToString) -> Error {
@@ -51,6 +53,7 @@ pub(crate) async fn turn(d: &Daemon, mut t: Turn<'_>) -> Result<Ended> {
     let host = on.map(|n| d.db(|s| s.box_named(n))).transpose()?;
     let cwd = PathBuf::from(&t.project.path);
     let mut cfg = RunConfig::new(t.agent.id, t.agent.command.clone(), cwd);
+    cfg.port = t.session.port;
     cfg.name = t.agent.name.clone();
     cfg.prompt = Some(std::mem::take(&mut t.text));
     cfg.media = std::mem::take(&mut t.media);
@@ -76,7 +79,10 @@ pub(crate) async fn turn(d: &Daemon, mut t: Turn<'_>) -> Result<Ended> {
     };
     let asked = ids(ASKED, "id");
 
-    let mut run = Run::spawn(&cfg).map_err(bad)?;
+    if !begins(d, id, cfg.remote.as_ref()) {
+        return Ok(Ended::NotBegun);
+    }
+    let mut run = crate::gate::acp(d, &cfg).await?;
     let handle = run.handle();
     set_stopper(d, id, Stopper::Acp(handle.clone()));
     while let Some(ev) = run.next().await.map_err(bad)? {
@@ -140,7 +146,7 @@ pub(crate) async fn turn(d: &Daemon, mut t: Turn<'_>) -> Result<Ended> {
 }
 
 /// Before the box gets a line: a later daemon sends the same ones.
-fn note_sent(d: &Daemon, id: Id, line: &str) {
+pub(crate) fn note_sent(d: &Daemon, id: Id, line: &str) {
     // As `stop` does: nobody else may change it in between.
     let _chats = live(d);
     let r = d.db(|s| {
@@ -155,7 +161,13 @@ fn note_sent(d: &Daemon, id: Id, line: &str) {
     }
 }
 
-fn answered(q: &str, choice: Option<&str>, name: &str, means: Means, by: &str) -> String {
+pub(crate) fn answered(
+    q: &str,
+    choice: Option<&str>,
+    name: &str,
+    means: Means,
+    by: &str,
+) -> String {
     json!({"type": ANSWERED, "question": q, "choice": choice, "name": name, "means": means,
         "by": by})
     .to_string()
@@ -180,6 +192,8 @@ async fn question(
     };
     q.outside = !ask.paths.is_empty() && !safe;
     q.session = id;
+    q.folder = mellifer_runner_acp::clean::exact(&t.project.path, 4000);
+    q.machine = t.project.box_name.clone().unwrap_or_default();
     let inside = ask.plain && safe && !ask.paths.is_empty();
     let rule = rule(t.session.options.mode, q.kind, inside, &q.choices);
     if let Rule::Yes(c) = &rule {
@@ -221,8 +235,7 @@ fn take(d: &Daemon, id: Id, q: &str, choice: Option<&str>) -> Result<Option<(Que
     let Some(Stopper::Acp(h)) = l.stopper.clone() else {
         return Ok(None);
     };
-    let of = |c: &str| l.questions[at].choices.iter().any(|x| x.id == c);
-    if choice.is_some_and(|c| !of(c)) {
+    if choice.is_some_and(|c| !l.questions[at].takes(c)) {
         return Err(Error::Invalid("the agent didn't offer this answer".into()));
     }
     let q = l.questions.remove(at);
@@ -232,8 +245,21 @@ fn take(d: &Daemon, id: Id, q: &str, choice: Option<&str>) -> Result<Option<(Que
     Ok(Some((q, h)))
 }
 
-/// The user's answer.
+/// The user's answer to a question of any agent, without a reason.
 pub(crate) fn answer(d: &Daemon, id: Id, question: &str, choice: &str) -> Result<bool> {
+    let p = mellifer_protocol::agents::AnswerParams {
+        id,
+        goal: None,
+        question: question.into(),
+        choice: choice.into(),
+        reason: String::new(),
+        by: String::new(),
+    };
+    crate::asks::answer(d, &p)
+}
+
+/// The same for an agent of the protocol; `asks::answer` sorts them out.
+pub(crate) fn answer_agent(d: &Daemon, id: Id, question: &str, choice: &str) -> Result<bool> {
     let Some((q, handle)) = take(d, id, question, Some(choice))? else {
         return Err(Error::Invalid(
             "the agent doesn't wait for this answer any more".into(),
@@ -262,6 +288,8 @@ fn settle(d: &Daemon, id: Id, question: &str) -> Result<()> {
 pub(crate) fn questions(d: &Daemon) -> Vec<Question> {
     let chats = live(d);
     let mut all: Vec<_> = chats.values().flat_map(|l| l.questions.clone()).collect();
+    drop(chats);
+    all.extend(crate::gate::questions(d));
     all.sort_by_key(|q| (q.at, q.session));
     all
 }
@@ -286,7 +314,7 @@ fn below(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `path` is a file of the project once every link in it is followed.
-fn is_inside(root: &Path, path: &str) -> bool {
+pub(crate) fn is_inside(root: &Path, path: &str) -> bool {
     let path = path.strip_prefix("file://").unwrap_or(path);
     let Ok(real) = mellifer_sys::canonicalize(root) else {
         return false;
@@ -305,7 +333,7 @@ fn is_inside(root: &Path, path: &str) -> bool {
 }
 
 /// The same on a box, all of them at once. `false` when it can't be told.
-async fn are_inside(d: &Daemon, host: &BoxHost, root: &str, paths: &[String]) -> bool {
+pub(crate) async fn are_inside(d: &Daemon, host: &BoxHost, root: &str, paths: &[String]) -> bool {
     let mut script = format!(
         "cd -- {} && printf 'root %s\\n' \"$(pwd -P)\"",
         shell_quote(root)

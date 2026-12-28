@@ -21,6 +21,14 @@ fn row(r: &Row<'_>) -> rusqlite::Result<ChatEnd> {
 
 const FIELDS: &str = "e.id, e.session_id, e.at, e.how, e.text, e.files, e.cost_usd, e.box_name";
 
+/// The number of the last event and the costs, without reading the chat.
+pub(crate) const ADD: &str = "\
+    INSERT INTO chat_ends (session_id, seq, at, how, text, files, cost_usd, box_name) \
+    SELECT ?1, (SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id=?1), \
+    ?2, ?3, ?4, ?5, (SELECT COALESCE(SUM(cost_usd), 0) FROM session_events \
+    WHERE session_id=?1 AND cost_usd != 0 AND seq > \
+    (SELECT COALESCE(MAX(seq), 0) FROM chat_ends WHERE session_id=?1)), ?6";
+
 impl Store {
     /// The last event that belongs to an answer which has ended.
     pub fn last_end_seq(&self, session: Id) -> Result<i64> {
@@ -35,10 +43,7 @@ impl Store {
     /// `id`, `at` and `cost_usd` of `e` are not looked at.
     pub fn add_chat_end(&self, e: &ChatEnd) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO chat_ends (session_id, seq, at, how, text, files, cost_usd, box_name) \
-             SELECT ?1, COALESCE(MAX(seq), 0), ?2, ?3, ?4, ?5, COALESCE(SUM(cost_usd) FILTER \
-             (WHERE seq > (SELECT COALESCE(MAX(seq), 0) FROM chat_ends WHERE session_id=?1)), 0), \
-             ?6 FROM session_events WHERE session_id=?1",
+            ADD,
             params![
                 e.session_id,
                 now(),

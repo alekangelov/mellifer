@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::asks::Question;
+use crate::asks::START_NOTE;
 use crate::ends::{ChatEnd, How};
 use crate::{
     BudgetState, Goal, GoalStatus, Id, Project, Run, RunKind, RunStatus, Session, budget_state, usd,
@@ -88,6 +89,11 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum NextStep {
     Resume {
+        goal_id: Id,
+    },
+    /// Read what the project's files would start, and say yes or no. Nothing
+    /// that says yes by itself.
+    AllowStart {
         goal_id: Id,
     },
     /// Raise the goal's budget. `usd` is a suggestion with room to continue.
@@ -282,8 +288,12 @@ fn most_important(g: &Goal, runs: &[&Run]) -> Option<Found> {
             ))
         }
         GoalStatus::Paused => {
+            let next = match g.note.as_deref() == Some(START_NOTE) {
+                true => NextStep::AllowStart { goal_id: g.id },
+                false => resume,
+            };
             let why = note.unwrap_or_else(|| "paused".into());
-            Some((Kind::GoalPaused, why, at, resume))
+            Some((Kind::GoalPaused, why, at, next))
         }
         GoalStatus::Planning | GoalStatus::Running => stopped(runs)
             .map(|(why, since)| (Kind::RunStopped, why, since, resume))
@@ -426,7 +436,7 @@ pub fn clean_line(s: &str) -> String {
 }
 
 /// Zero-width and text-direction characters that can disguise a line.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
@@ -434,7 +444,7 @@ fn is_invisible(c: char) -> bool {
 
 /// Remove ANSI escape sequences whole, so their parameters don't stay behind
 /// as text.
-fn strip_escapes(s: &str) -> String {
+pub(crate) fn strip_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s.chars().peekable();
     while let Some(c) = rest.next() {
@@ -581,6 +591,14 @@ mod tests {
         for (spent, budget) in [(0.0, 0.0), (0.4, 0.3), (2.0, 2.0), (99.5, 10.0)] {
             assert!(raised_budget(spent, budget) > spent);
         }
+    }
+
+    /// Yes and no belong to the files that are shown with the goal.
+    #[test]
+    fn a_goal_that_waits_for_its_files_is_not_resumed() {
+        let i = only(noted(3, GoalStatus::Paused, START_NOTE), &[]);
+        assert_eq!(i.kind, Kind::GoalPaused);
+        assert_eq!(i.next, NextStep::AllowStart { goal_id: 3 });
     }
 
     #[test]

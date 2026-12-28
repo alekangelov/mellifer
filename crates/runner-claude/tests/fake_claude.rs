@@ -162,6 +162,26 @@ while :; do sleep 0.05; done"#,
     assert!((r.total_cost_usd - 0.05).abs() < 1e-9);
 }
 
+/// As 2.1.354 does with a server it started: it says `keep_alive` for ever.
+#[tokio::test]
+async fn one_that_left_a_server_running_ends_after_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_claude(
+        dir.path(),
+        r#"trap 'exit 130' INT
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo '{"type":"system","subtype":"task_started","task_id":"t","task_type":"local_bash","description":"d"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","total_cost_usd":0.5}'
+while :; do echo '{"type":"keep_alive"}'; sleep 0.2; done"#,
+    );
+    let mut cfg = RunConfig::new(dir.path(), "start it");
+    cfg.claude_bin = bin;
+    let run = tokio::time::timeout(Duration::from_secs(20), run_task(&cfg, |_| {}));
+    let out = run.await.expect("it never ended").unwrap();
+    assert!(out.succeeded(), "{out:?}");
+    assert_eq!(out.cost_usd(), 0.5);
+}
+
 #[tokio::test]
 async fn missing_binary_is_said() {
     let mut cfg = RunConfig::new(".", "x");

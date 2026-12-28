@@ -10,6 +10,7 @@ use std::time::Duration;
 use mellifer_sys::UnixStream;
 
 pub mod files;
+pub mod homes;
 
 pub use mellifer_core::activity::{Activity, Doing, Helper};
 pub use mellifer_core::connect::{Step, Trouble};
@@ -27,9 +28,19 @@ pub mod library;
 
 pub mod phone;
 
+pub mod copies;
+pub mod reach;
+
 pub mod review;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub mod ship;
+
+pub mod service;
+pub mod start;
+
+pub use service::{BEGAN, FOLDER, GO_ON, KeptDb, RESTORED, lock_service, service_holds};
+
+pub const VERSION: &str = mellifer_sys::product::VERSION;
 
 // ---- paths ----
 
@@ -38,9 +49,28 @@ pub fn home_dir() -> PathBuf {
     if let Some(h) = std::env::var_os("MELLIFER_HOME") {
         return PathBuf::from(h);
     }
+    if let Some(h) = test_home() {
+        return h.clone();
+    }
     mellifer_sys::user_home()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".mellifer")
+        .join(mellifer_sys::product::data_folder())
+}
+
+/// A folder of its own for a test that was given none: tests once overwrote the
+/// open tabs of the person at this computer. Cargo runs tests, and nothing
+/// else, as `name-0123456789abcdef` from a folder `deps` or `out`.
+fn test_home() -> Option<&'static PathBuf> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let find = || {
+        let exe = std::env::current_exe().ok()?;
+        let of = exe.parent()?.file_name()?;
+        let (_, hash) = exe.file_stem()?.to_str()?.rsplit_once('-')?;
+        let hash = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        let test = hash && (of == "deps" || of == "out");
+        test.then(|| std::env::temp_dir().join(format!("mellifer-test-{}", std::process::id())))
+    };
+    HOME.get_or_init(find).as_ref()
 }
 
 pub fn socket_path() -> PathBuf {
@@ -176,7 +206,15 @@ pub mod method {
     /// A new one-time code.
     pub const PHONE_PAIR: &str = "phone.pair";
     pub const PHONE_REMOVE: &str = "phone.remove";
+    /// Stop the service. With `go_on`, who is at work goes on when it starts
+    /// again: that is for an update.
     pub const SHUTDOWN: &str = "daemon.shutdown";
+    /// What a stop of the service would cut off.
+    pub const BUSY: &str = "daemon.busy";
+    /// Databases that updating and going back put aside, as `KeptDb`s.
+    pub const KEPT: &str = "daemon.kept";
+    /// Delete one of them, by its name. The others.
+    pub const KEPT_DROP: &str = "daemon.kept_drop";
     pub const BOX_ADD: &str = "box.add";
     pub const BOX_LIST: &str = "box.list";
     pub const BOX_REMOVE: &str = "box.remove";
@@ -198,6 +236,31 @@ pub mod method {
     pub const BOX_PRICES: &str = "box.prices";
     pub const BOX_RENT: &str = "box.rent";
     pub const BOX_RELEASE: &str = "box.release";
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ShutdownParams {
+    #[serde(default)]
+    pub go_on: bool,
+}
+
+/// What `daemon.busy` returns. What runs on boxes goes on there and doesn't
+/// count.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Busy {
+    /// Chats that answer on this computer.
+    pub chats: u32,
+    /// Tasks of crews at work, wherever they run.
+    pub tasks: u32,
+    /// Merges, moves, copies to and from boxes, checks, rents.
+    pub other: u32,
+}
+
+impl Busy {
+    pub fn quiet(&self) -> bool {
+        *self == Busy::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -343,6 +406,12 @@ pub struct SessionCreateParams {
     pub attachments: Vec<String>,
     #[serde(default)]
     pub options: ChatOptions,
+    /// The chat gets its own copy of the project to work in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<copies::NewCopy>,
+    /// A terminal opens where this chat works, which can be its own copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<Id>,
 }
 
 /// What the user sends: text, and files on this computer that go with it.
@@ -462,6 +531,10 @@ pub struct SessionFeed {
     /// The connection to the box is gone; the agent works on there.
     #[serde(default)]
     pub away: bool,
+    /// Still here: the box hasn't been reached with this message yet. It goes
+    /// out by itself.
+    #[serde(default)]
+    pub unsent: bool,
     /// On its way to this box, or to "this computer".
     #[serde(default)]
     pub moving: Option<String>,
@@ -471,6 +544,10 @@ pub struct SessionFeed {
     /// What the agent does while it answers.
     #[serde(default)]
     pub activity: Activity,
+    /// What the agent left running after an answer, as commands. It goes on
+    /// until `session.stop`.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 /// What a chat or run is doing, in [`StatusInfo`].
@@ -481,6 +558,9 @@ pub struct Now {
     /// The connection to its box is gone; it works on there.
     #[serde(default)]
     pub away: bool,
+    /// See [`SessionFeed::unsent`].
+    #[serde(default)]
+    pub unsent: bool,
     /// On its way to this box, or to "this computer".
     #[serde(default)]
     pub moving: Option<String>,
@@ -866,7 +946,7 @@ pub struct BoxNameParams {
 pub struct BoxForwardParams {
     pub name: String,
     pub remote_port: u16,
-    /// Defaults to `remote_port`.
+    /// Defaults to `remote_port`. 0: where it already is, else a free one.
     #[serde(default)]
     pub local_port: Option<u16>,
 }
@@ -907,6 +987,9 @@ pub struct StatusInfo {
     /// Prompts, project settings, pairs of chats, schedules.
     #[serde(default)]
     pub library: library::Library,
+    /// Chats from outside Mellifer that are being brought in.
+    #[serde(default)]
+    pub history: start::History,
     /// Chats at work or waiting for a limit, and what they do.
     #[serde(default)]
     pub chats_now: std::collections::BTreeMap<Id, Now>,
@@ -916,6 +999,9 @@ pub struct StatusInfo {
     /// What agents ask before they act, oldest first. They wait.
     #[serde(default)]
     pub questions: Vec<agents::Question>,
+    /// Boxes on which Mellifer goes on by itself.
+    #[serde(default)]
+    pub homes: Vec<homes::HomeView>,
 }
 
 impl StatusInfo {
@@ -1033,6 +1119,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_test_never_gets_the_real_home() {
+        let real = mellifer_sys::user_home().unwrap();
+        let real = real.join(mellifer_sys::product::data_folder());
+        assert_ne!(home_dir(), real);
+        assert!(!socket_path().starts_with(real));
+    }
+
+    #[test]
     fn wire_shapes() {
         let r: Request =
             serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"status"}"#).unwrap();
@@ -1143,9 +1237,11 @@ mod tests {
             projects: Vec::new(),
             unread: Vec::new(),
             library: Default::default(),
+            history: Default::default(),
             chats_now: Default::default(),
             runs_now: Default::default(),
             questions: vec![],
+            homes: Vec::new(),
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["hostname"], "mac");

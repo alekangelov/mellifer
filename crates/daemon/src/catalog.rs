@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 use mellifer_core::{Agent, Id, Project, SessionKind};
 use mellifer_keep::files::{MAX_NAMES, walk};
 use mellifer_protocol::{AgentOptions, CommandInfo, ModelInfo};
-use mellifer_runner_codex as codex;
 
-use crate::{Daemon, Error, Result, boxes};
+use crate::{Daemon, Error, Result, boxes, gate};
 
 /// Asking codex starts a process, so its answer is kept for a while.
 const KEEP: Duration = Duration::from_secs(600);
@@ -129,16 +128,15 @@ async fn codex_options(d: &Daemon, project: &Project) -> Result<AgentOptions> {
         return Ok(o);
     }
     let cwd = Path::new(&project.path);
-    let c = match &project.box_name {
-        None => codex::catalog(&d.inner.cfg.codex_bin, cwd, None).await,
+    let (c, whole) = match &project.box_name {
+        None => gate::codex_catalog(d, &d.inner.cfg.codex_bin, cwd, None).await,
         Some(name) => {
             let host = d.db(|s| s.box_named(name))?;
             boxes::checked(&host)?;
             let r = boxes::remote_for(d, &host, &project.path);
-            codex::catalog(&boxes::box_bin(Agent::Codex), cwd, Some(&r)).await
+            gate::codex_catalog(d, &boxes::box_bin(Agent::Codex), cwd, Some(&r)).await
         }
-    }
-    .map_err(|e| Error::Invalid(e.to_string()))?;
+    }?;
     let default = c.models.iter().find(|m| m.is_default);
     let mut models = vec![ModelInfo {
         id: String::new(),
@@ -163,6 +161,9 @@ async fn codex_options(d: &Daemon, project: &Project) -> Result<AgentOptions> {
             })
             .collect(),
     };
+    if !whole {
+        return Ok(o);
+    }
     d.inner
         .catalog
         .lock()

@@ -112,6 +112,8 @@ pub enum ChatMode {
     /// Work in the folder.
     #[default]
     Edit,
+    /// The same, but the user is asked before each change and each command.
+    Ask,
     /// Read and answer, change nothing.
     Plan,
 }
@@ -120,14 +122,45 @@ impl ChatMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Edit => "edit",
+            Self::Ask => "ask",
             Self::Plan => "plan",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Edit, Self::Plan]
+        [Self::Edit, Self::Ask, Self::Plan]
             .into_iter()
             .find(|m| m.as_str() == s)
+    }
+
+    /// Its name on every screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Edit => "Can edit",
+            Self::Ask => "Asks first",
+            Self::Plan => "Plan only",
+        }
+    }
+
+    /// What it means with `kind`, in a line.
+    pub fn about(self, kind: SessionKind) -> &'static str {
+        match (self, kind) {
+            (Self::Edit, SessionKind::Claude) => {
+                "Works in the folder. Claude decides by itself what is harmless, and asks you \
+                 about the rest or refuses it."
+            }
+            (Self::Edit, SessionKind::Codex) => {
+                "Works in the folder. Codex asks when it wants to leave it or needs the internet."
+            }
+            (Self::Edit, _) => {
+                "Changes files of the project without a question. For the rest the agent has to ask."
+            }
+            (Self::Ask, _) => {
+                "Asks you before it changes a file or runs a command. Only looking around, and \
+                 what you always allowed, goes without."
+            }
+            (Self::Plan, _) => "Reads and answers, changes nothing.",
+        }
     }
 }
 
@@ -203,6 +236,43 @@ pub struct Session {
     pub run: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// It works in a copy of the project, not in its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<ChatCopy>,
+    /// The port of its copy, `PORT` for all that runs there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// A chat's own copy of its project: a git worktree on a branch of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatCopy {
+    /// Its name in the list of copies. Empty until it is made, with the first
+    /// message.
+    pub id: String,
+    /// The folder the chat works in: that of the project, in the copy. On the
+    /// box, if the project is there.
+    pub path: String,
+    /// The branch it was made with. An agent can switch to another one.
+    pub branch: String,
+    /// It begins with the uncommitted changes of the folder.
+    pub changes: bool,
+    /// What the user should know about it: what isn't in it, or how the setup
+    /// command failed.
+    pub note: Option<String>,
+}
+
+impl ChatCopy {
+    pub fn is_ready(&self) -> bool {
+        !self.path.is_empty()
+    }
+
+    /// The name of a terminal that is open in it.
+    pub fn named(&self, terminal: &str) -> String {
+        let end = self.branch.rsplit('/').next().unwrap_or_default();
+        format!("{terminal} · {end}")
+    }
 }
 
 /// A session's name from its first message: the first line, cut at a word.

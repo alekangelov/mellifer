@@ -46,7 +46,22 @@ pub fn at(place: &str) -> Arc<Vec<AgentHere>> {
         };
         Arc::new(two.map(here).collect())
     });
-    lists().get(place).unwrap_or(&FIRST).clone()
+    // The service runs on this computer too, and will say the same.
+    static HERE: LazyLock<Arc<Vec<AgentHere>>> = LazyLock::new(|| {
+        let mut all = FIRST.to_vec();
+        for a in &mut all {
+            let id = a.agent.id;
+            a.agent.can.on_this_computer(id, mellifer_sys::WINDOWS);
+        }
+        Arc::new(all)
+    });
+    if let Some(l) = lists().get(place) {
+        return l.clone();
+    }
+    match place.is_empty() {
+        true => HERE.clone(),
+        false => FIRST.clone(),
+    }
 }
 
 pub fn find(a: Agent, place: &str) -> Option<AgentHere> {

@@ -90,6 +90,11 @@ legend{font-size:13px;font-weight:600;color:#9a9a9a;padding:12px 8px 6px}
 .note a{color:var(--accent)}
 .below{order:9;display:grid;gap:12px}
 .busy{display:flex;align-items:center;gap:10px;font-size:14px;color:#9a9a9a}
+.asks{border:1px solid var(--accent);border-radius:16px;background:#0d0d0d;padding:14px;display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+.asks p{font-size:14px;line-height:20px;color:#9a9a9a;white-space:pre-wrap}
+.asks pre{background:#000;border:1px solid #1a1a1a;border-radius:12px;padding:12px;white-space:pre-wrap;line-height:1.5}
+.asks form{display:flex;gap:8px}
+.big.no{background:#282828;color:#f2f2f2}
 .box{display:flex;align-items:flex-end;gap:6px;border:1px solid #282828;border-radius:22px;background:#0d0d0d;padding:5px}
 .box textarea{flex:1;min-width:0;min-height:44px;max-height:40vh;padding:10px 4px 10px 12px;resize:none;field-sizing:content}
 .go,.halt{width:44px;height:44px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center}

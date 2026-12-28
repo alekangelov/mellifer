@@ -67,6 +67,12 @@ pub struct Fleet {
     pub runs_now: std::collections::BTreeMap<mellifer_core::Id, mellifer_protocol::Now>,
     /// What agents want a yes or no to, the oldest first.
     pub questions: Vec<mellifer_protocol::agents::Question>,
+    /// Bringing in the agents' own chats.
+    pub history: mellifer_protocol::start::History,
+    /// Boxes on which another Mellifer of the user's goes on.
+    pub homes: Vec<mellifer_protocol::homes::HomeView>,
+    /// This window shows the one on this box (home.rs).
+    pub home: Option<String>,
 }
 
 impl Fleet {
@@ -221,12 +227,16 @@ pub struct SessionView {
     pub waiting: Vec<mellifer_protocol::Waiting>,
     /// The usage limit is used up: when the chat goes on by itself.
     pub resumes_at: Option<i64>,
+    /// What the agent left running after an answer, as commands.
+    pub left: Vec<String>,
     /// When the agent was last given something to do (unix seconds).
     pub since: Option<i64>,
     /// What a chat's agent does right now, read with its feed.
     pub now: Option<mellifer_protocol::Now>,
     /// What a terminal runs instead of the shell: a program and its arguments.
     pub run: Vec<String>,
+    /// `PORT` for its terminals: that of the copy it works in.
+    pub port: Option<u16>,
 }
 
 /// Where a run on a box lives, for the Terminal tab.
@@ -660,7 +670,7 @@ impl Model {
         let chats = wait.into_iter().chain(done);
         // Those that can't go on without an answer first.
         let asks = self.fleet.iter().flat_map(|f| &f.questions);
-        let asks = asks.map(|q| q.session);
+        let asks = asks.filter(|q| q.goal.is_none()).map(|q| q.session);
         for id in asks.chain(chats.map(|e| e.session_id)) {
             let k = format!("chat:{id}");
             if !out.contains(&k) {
@@ -749,6 +759,7 @@ impl Model {
             selected: Some(s("fix-auth-redirect")),
             session: Some(SessionView {
                 run: Vec::new(),
+                port: None,
                 seqs: Default::default(),
                 place: String::new(),
                 since: None,
@@ -863,6 +874,7 @@ impl Model {
                 remote: None,
                 waiting: Vec::new(),
                 resumes_at: None,
+                left: Vec::new(),
             }),
             files_root: s("mellifer/fix-auth-redirect"),
             tree: None,

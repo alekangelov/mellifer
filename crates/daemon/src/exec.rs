@@ -3,11 +3,11 @@
 //! it ended and hand over to the lifecycle.
 
 use mellifer_core::plan::{LEAD_SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT};
-use mellifer_core::remote::LINK_EVENT;
+use mellifer_core::remote::{BoxProc, LINK_EVENT};
 use mellifer_core::{
     Agent, Crew, Id, Run, RunKind, RunStatus, is_repair, lead_schema, run_branch, turn_cost,
 };
-use mellifer_runner_claude::{Event, Outcome, Run as ClaudeRun, RunConfig};
+use mellifer_runner_claude::{Event, Outcome, RunConfig};
 use mellifer_runner_codex as codex;
 use mellifer_store::RunEnd;
 
@@ -21,9 +21,18 @@ const RESUME_PROMPT: &str =
 pub(crate) fn keep_event(ev: &Event) -> bool {
     match ev {
         Event::Other(v) if v["type"] == LINK_EVENT => false,
+        Event::Ask(_) | Event::Settled(_) => false,
+        // What claude and we tell each other, not the user.
+        Event::Other(v)
+            if v["type"].as_str().is_some_and(|t| {
+                t.starts_with("control_") || matches!(t, "keep_alive" | "command_lifecycle")
+            }) =>
+        {
+            false
+        }
         Event::Other(v) => !matches!(
             v.get("subtype").and_then(|s| s.as_str()),
-            Some("hook_started" | "hook_response" | "commands_changed")
+            Some("hook_started" | "hook_response" | "commands_changed" | "thinking_tokens")
         ),
         _ => true,
     }
@@ -221,10 +230,10 @@ struct Ended {
     error: Option<String>,
 }
 
-/// Save the agent's pid on its box once known, so a restarted daemon can stop it.
-fn save_remote_pid(d: &Daemon, run_id: Id, saved: &mut bool, pid: Option<u32>) -> Result<()> {
-    if !*saved && let Some(p) = pid {
-        d.db(|s| s.set_remote_pid(run_id, Some(p)))?;
+/// Save the agent on its box once known, so a restarted daemon can stop it.
+fn save_remote(d: &Daemon, run_id: Id, saved: &mut bool, there: Option<BoxProc>) -> Result<()> {
+    if !*saved && let Some(p) = there {
+        d.db(|s| s.set_remote_proc(run_id, Some(&p)))?;
         *saved = true;
     }
     Ok(())
@@ -245,7 +254,10 @@ async fn drive_claude(
     } else if run.kind == RunKind::Worker && !mellifer_sys::LOCAL_SANDBOX {
         run_without_sandbox(&mut cfg);
     }
-    let mut proc = ClaudeRun::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
+    let (mut proc, _) = crate::gate::claude(d, &cfg).await?;
+    if remote.is_none() {
+        crate::left::run_agent(d, run.id, Some(proc.pid()))?;
+    }
     set_stopper(d, run.id, Stopper::Claude(proc.stopper()));
     let mut limit = limits::Watch::default();
     let mut session_saved = false;
@@ -256,7 +268,7 @@ async fn drive_claude(
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
-        save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
+        save_remote(d, run.id, &mut pid_saved, proc.remote_proc())?;
         limit.see(&ev);
         if let Event::Result(r) = &ev {
             // Before the line is stored: its total covers the resumed session.
@@ -301,7 +313,7 @@ async fn drive_claude(
 pub(crate) fn keep_codex_event(ev: &codex::Event) -> bool {
     match ev {
         codex::Event::Other(v) if v["type"] == LINK_EVENT => false,
-        codex::Event::Helper(_) => false,
+        codex::Event::Helper(_) | codex::Event::Ask(_) | codex::Event::Settled(_) => false,
         codex::Event::Other(v) => !v
             .get("method")
             .and_then(|m| m.as_str())
@@ -322,7 +334,10 @@ async fn drive_codex(
         cfg.remote = Some(w.remote.clone());
         cfg.codex_bin = boxes::box_bin(Agent::Codex);
     }
-    let mut proc = codex::Run::spawn(&cfg).map_err(|e| Error::Invalid(e.to_string()))?;
+    let (mut proc, _) = crate::gate::codex(d, &cfg).await?;
+    if remote.is_none() {
+        crate::left::run_agent(d, run.id, Some(proc.pid()))?;
+    }
     set_stopper(d, run.id, Stopper::Codex(proc.stopper()));
     let mut session_saved = false;
     let mut pid_saved = false;
@@ -332,7 +347,7 @@ async fn drive_codex(
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?
     {
-        save_remote_pid(d, run.id, &mut pid_saved, proc.remote_pid())?;
+        save_remote(d, run.id, &mut pid_saved, proc.remote_proc())?;
         crate::now::run(d, run.id, &raw);
         if let codex::Event::Other(v) = &ev {
             reset = codex::events::limit_reset(v).or(reset);
@@ -450,6 +465,7 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
     if d.db(|s| s.run_unsaved(run.id))? {
         return save_again(d, run, crew).await;
     }
+    crate::left::run_is_free(d, run.id).await?;
     let crew_agent = d.db(|s| s.crew_agent(crew.id))?;
     // Workers placed on a box run there; the lead always runs here.
     let box_name = match run.kind {
@@ -483,7 +499,9 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
         _ => drive_claude(d, run, crew, crew_agent, &cwd, remote.as_ref()).await,
     };
     if remote.is_some() {
-        d.db(|s| s.set_remote_pid(run.id, None))?;
+        d.db(|s| s.set_remote_proc(run.id, None))?;
+    } else if out.is_ok() {
+        crate::left::run_agent(d, run.id, None)?;
     }
     let mut out = out?;
     // Stopped by the user, it stays stopped when the limit resets.
@@ -538,8 +556,26 @@ async fn exec_inner(d: &Daemon, run: &Run, crew: &Crew) -> Result<Finished> {
 
 /// Run `run` to the end. Never panics the scheduler: errors become a failed run.
 pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
+    let (mut asks, mut there) = (None, None);
     let (status, end, limited_until) = match exec_inner(&d, &run, &crew).await {
         Ok(x) => x,
+        // Nothing started: it does when the goal goes on.
+        Err(Error::Starts(s)) if run.goal_id.is_some() => {
+            asks = Some(*s);
+            let end = RunEnd {
+                error: Some("waits for your yes".into()),
+                ..Default::default()
+            };
+            (RunStatus::Stopped, end, None)
+        }
+        Err(Error::StillThere(why)) if run.goal_id.is_some() => {
+            let end = RunEnd {
+                error: Some(why.clone()),
+                ..Default::default()
+            };
+            there = Some(why);
+            (RunStatus::Stopped, end, None)
+        }
         Err(e) => (
             RunStatus::Failed,
             RunEnd {
@@ -561,6 +597,18 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
     {
         eprintln!("melliferd: pausing goal #{goal} for its limit: {e}");
     }
+    if let (Some(s), Some(goal)) = (asks, run.goal_id)
+        && let Err(e) = crate::gate::hold_goal(&d, goal, ran_on(&run), s)
+    {
+        eprintln!("melliferd: asking for goal #{goal}: {e}");
+    }
+    if let (Some(why), Some(goal)) = (there, run.goal_id)
+        && let Err(e) = d
+            .db(|s| s.goal(goal))
+            .and_then(|g| lifecycle::pause_goal(&d, g, &why))
+    {
+        eprintln!("melliferd: pausing goal #{goal}: {e}");
+    }
     if let Err(e) = lifecycle::on_run_end(&d, run.id, cost) {
         eprintln!("melliferd: after run {}: {e}", run.id);
     }
@@ -571,6 +619,24 @@ pub async fn exec_run(d: Daemon, run: Run, crew: Crew) {
 pub(crate) mod tests {
     use super::*;
     use mellifer_core::{Agent, RunStatus};
+
+    /// As claude 2.1.354 writes them around every answer.
+    #[test]
+    fn what_claude_counts_by_the_way_is_not_kept() {
+        let kept = |l: &str| keep_event(&mellifer_runner_claude::parse_line(l).unwrap());
+        for l in [
+            r#"{"type":"command_lifecycle","command_uuid":"u","state":"queued","session_id":"s"}"#,
+            r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"session_id":"s"}"#,
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart","session_id":"s"}"#,
+            r#"{"type":"keep_alive"}"#,
+        ] {
+            assert!(!kept(l), "{l}");
+        }
+        assert!(kept(
+            r#"{"type":"system","subtype":"init","session_id":"s"}"#
+        ));
+        assert!(kept(r#"{"type":"something_new"}"#));
+    }
 
     fn run(kind: RunKind) -> Run {
         Run {

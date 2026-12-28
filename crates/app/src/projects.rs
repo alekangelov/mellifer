@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::{Context, PathPromptOptions, SharedString, Window, prelude::*};
 use mellifer_core::{Id, Session, SessionKind, SessionState};
+use mellifer_protocol::copies::NewCopy;
 use mellifer_protocol::{ChatMessage, method};
-use mellifer_ui::{BtnKind, button};
 use serde_json::json;
 
 use crate::pages::Page;
@@ -64,16 +64,6 @@ impl MainView {
                 .is_some_and(|f| f.projects.is_empty())
     }
 
-    pub(crate) fn open_folder_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        button(BtnKind::Primary)
-            .id("open-folder")
-            .cursor_pointer()
-            .child("Open a folder")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_folder(None, None, window, cx);
-            }))
-    }
-
     /// Add a project: the system's folder dialog here, a typed path on a box.
     /// `then` is a message to start a chat with once it is open.
     pub(crate) fn open_folder(
@@ -88,6 +78,7 @@ impl MainView {
             cx.notify();
             return;
         }
+        let box_name = box_name.or_else(|| crate::home::here().map(Into::into));
         if let Some(box_name) = box_name {
             crate::forms::ask(self, Ask::Folder { box_name }, "", window, cx);
             return;
@@ -156,12 +147,26 @@ impl MainView {
             self.ask_both(project, m, cx);
             return;
         }
+        match self.comp.copies.next.take() {
+            Some(copy) => self.ask_copy_files(project, copy, m, cx),
+            None => self.create_chat(project, m, None, cx),
+        }
+    }
+
+    pub(crate) fn create_chat(
+        &mut self,
+        project: Id,
+        m: ChatMessage,
+        copy: Option<NewCopy>,
+        cx: &mut Context<Self>,
+    ) {
         let kind = self.next_agent();
         self.act_then(
             method::SESSION_CREATE,
             json!({
                 "project_id": project, "kind": kind, "text": m.text,
                 "attachments": m.attachments, "options": self.fresh_options(kind),
+                "copy": copy,
             }),
             "chat",
             Some(m),
@@ -188,10 +193,22 @@ impl MainView {
         );
     }
 
+    /// In the folder of the project, or in the copy that the chat in front
+    /// works in.
     pub(crate) fn new_terminal(&mut self, project: Id, cx: &mut Context<Self>) {
+        let beside = self.copy_in_front(project).map(|(id, _)| id);
+        self.new_terminal_beside(project, beside, cx);
+    }
+
+    pub(crate) fn new_terminal_beside(
+        &mut self,
+        project: Id,
+        beside: Option<Id>,
+        cx: &mut Context<Self>,
+    ) {
         self.act_then(
             method::SESSION_CREATE,
-            json!({"project_id": project, "kind": SessionKind::Terminal}),
+            json!({"project_id": project, "kind": SessionKind::Terminal, "beside": beside}),
             "terminal",
             None,
             |this, v, _, cx| {
@@ -359,9 +376,7 @@ impl MainView {
         what: Gone,
         cx: &mut Context<Self>,
     ) {
-        for seq in self.toasts.removals.undoable() {
-            self.carry_out(seq, cx);
-        }
+        self.end_removals(cx);
         let seq = self.toasts.removals.add(keys.clone(), id, name, what);
         self.hide_tabs(seq, keys, cx);
         let undo = move |v: &mut MainView| {
@@ -376,6 +391,13 @@ impl MainView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// What was removed can't be undone from here on.
+    pub(crate) fn end_removals(&mut self, cx: &mut Context<Self>) {
+        for seq in self.toasts.removals.undoable() {
+            self.carry_out(seq, cx);
+        }
     }
 
     /// Undo is over: really remove it.

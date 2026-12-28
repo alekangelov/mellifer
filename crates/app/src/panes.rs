@@ -1641,7 +1641,7 @@ impl MainView {
         self.in_pane(pane, |v| {
             v.comp.focused = v.input.read(cx).focus_handle(cx).is_focused(window);
             v.settle_placeholder(window, cx);
-            v.settle_question();
+            v.settle_question(window);
             // The comb opens and closes with the working line in the feed.
             if v.motion.opening() {
                 window.request_animation_frame();

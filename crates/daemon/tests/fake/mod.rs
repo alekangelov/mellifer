@@ -9,7 +9,13 @@ const FAKE: &str = r##"use std::io::Write;
 fn main() {
     let exe = std::env::current_exe().unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args = args.join(" ").replace('\n', " ");
+    let mut args = args.join(" ").replace('\n', " ");
+    if args.contains("--input-format") {
+        // The message comes as a line, and the input stays open.
+        for l in std::io::stdin().lines().map_while(Result::ok) {
+            if l.contains(r#""type":"user""#) { args = format!("{args} {l}"); break; }
+        }
+    }
     let log = exe.with_file_name("args.log");
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
     writeln!(f, "{args}").unwrap();
@@ -35,7 +41,9 @@ fn main() {
 "##;
 
 /// A `claude.exe` in `dir` that logs its arguments beside itself and follows
-/// `rules`: each applies if its word is among the arguments.
+/// `rules`: each applies if its word is among the arguments. It ends after one
+/// message, unlike the real one: a daemon that hands it several keeps no agent
+/// ready (`keep_ready(0, â€¦)`), or the next message may go to one that is gone.
 pub fn claude(dir: &Path, rules: &[(&str, String)]) -> PathBuf {
     static ONE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
     let (_, built) = ONE.get_or_init(|| {

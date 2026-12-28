@@ -744,9 +744,14 @@ fn goal_card(v: &MainView, r: &Row, gix: usize, cx: &mut Context<MainView>) -> A
                 )
                 .child(right.flex_1().flex_basis(px(0.)).min_w_0()),
         )
-        .when_some(r.live.as_ref().and_then(|l| l.stop.as_ref()), |d, s| {
-            d.child(stop_box(s, r.rank == 1))
-        })
+        // Its question says it all.
+        .when_some(
+            r.live
+                .as_ref()
+                .filter(|l| !v.goal_asks(l.id))
+                .and_then(|l| l.stop.as_ref()),
+            |d, s| d.child(stop_box(s, r.rank == 1)),
+        )
         .when_some(r.live.as_ref().and_then(|l| l.note.clone()), |d, n| {
             d.child(
                 text(n, 13.5, if r.rank == 1 { RED } else { INK2 })
@@ -782,6 +787,7 @@ fn goal_card(v: &MainView, r: &Row, gix: usize, cx: &mut Context<MainView>) -> A
         d.child(div().flex_1()).child(act_row(v, l, cx))
     }))
     .children(reply_line(v, &act_tag(l.id)).map(|e| e.mt(px(10.))))
+    .children(v.goal_question(l.id, cx).map(|e| e.mt(px(14.)).mb(px(0.))))
     .id(("goal-card", l.id as usize))
     .cursor_pointer()
     .hover(|s| s.border_color(c(BORDER_STRONG)))

@@ -34,8 +34,14 @@ type Write = (Option<String>, String, &'static str);
 #[derive(Default)]
 pub(crate) struct Writing(Mutex<Vec<Write>>);
 
+impl Writing {
+    pub(crate) fn count(&self) -> usize {
+        lock(&self.0).len()
+    }
+}
+
 /// Nobody else writes there until this is dropped.
-struct Guard<'a>(&'a Daemon, Write);
+pub(crate) struct Guard<'a>(&'a Daemon, Write);
 
 /// What a message waits for, as in "Waiting for …".
 const COMMIT: &str = "the commit in this folder and its hooks";
@@ -71,7 +77,7 @@ pub(crate) fn meet(a: &str, b: &str) -> bool {
 }
 
 /// `None` while an agent is at work in the folder, or somebody writes there.
-fn begin<'a>(
+pub(crate) fn begin<'a>(
     d: &'a Daemon,
     box_name: Option<&str>,
     path: &str,
@@ -80,7 +86,7 @@ fn begin<'a>(
     // A message puts its chat in here first and then looks at `writing`.
     let chats = lock(&d.inner.chats);
     for id in chats.keys() {
-        let p = d.db(|s| s.project(s.session(*id)?.project_id))?;
+        let p = d.db(|s| s.workplace(*id))?;
         if p.box_name.as_deref() == box_name && meet(&p.path, path) {
             return Ok(None);
         }
@@ -157,10 +163,11 @@ fn bad(why: String) -> Error {
     Error::Invalid(shown(&why, 4000).trim().to_string())
 }
 
-/// The project a chat works in, and its box.
+/// The project a chat works in, and its box. `path` is the chat's own copy of
+/// the project if it has one (see `copies.rs`): ask this, not the project.
 pub(crate) fn project_of(d: &Daemon, session: Id) -> Result<(Project, Option<BoxHost>)> {
     let (p, host) = d.db(|s| {
-        let p = s.project(s.session(session)?.project_id)?;
+        let p = s.workplace(session)?;
         let h = p.box_name.as_deref().map(|n| s.box_named(n)).transpose()?;
         Ok((p, h))
     })?;
@@ -242,12 +249,12 @@ pub(crate) fn picked(r: &Review, hunks: &[String], files: &[String]) -> Option<V
 
 // ------------------------------------------------------------------- undo
 
-fn store(d: &Daemon) -> PathBuf {
+pub(crate) fn store(d: &Daemon) -> PathBuf {
     d.inner.cfg.home.join("undo")
 }
 
 /// The name of an undo's copy: other services may use the same box.
-fn key(d: &Daemon, id: Id) -> Result<String> {
+pub(crate) fn key(d: &Daemon, id: Id) -> Result<String> {
     Ok(format!("{}-{id}", d.db(|s| s.review_home())?))
 }
 
@@ -261,7 +268,11 @@ fn outcome(r: &mut Reply<ChildStdout>) -> io::Result<Outcome> {
 }
 
 /// The answer got lost: ask what became of it.
-async fn ask_again(d: &Daemon, host: &BoxHost, key: &str) -> std::result::Result<Outcome, Trouble> {
+pub(crate) async fn ask_again(
+    d: &Daemon,
+    host: &BoxHost,
+    key: &str,
+) -> std::result::Result<Outcome, Trouble> {
     let mut last = Trouble::Cut(String::new());
     for wait in [1, 3, 8] {
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -414,6 +425,51 @@ pub async fn redo(d: &Daemon, p: RedoParams) -> Result<Undone> {
     Ok(r)
 }
 
+/// What is staged is older than the last commit, and it isn't certain why.
+const UNTIDY: &str = "What git has staged here is older than the last commit, and Mellifer left it \
+                      as it is, because something else happened at the same time. If “git status” \
+                      shows changes to be committed that you didn’t stage, “git reset” takes them \
+                      out of there. Your files stay as they are.";
+
+/// The chat says it, its agent needn't hear of it.
+pub(crate) fn tell(d: &Daemon, id: Id, text: &str) {
+    let e = serde_json::json!({"type": mellifer_protocol::MOVED, "text": text, "quiet": true});
+    if let Err(e) = d.db(|s| s.append_session_event(id, &e.to_string(), 0.0)) {
+        eprintln!("could not write into a chat: {e}");
+    }
+}
+
+pub(crate) fn tell_untidy(d: &Daemon, id: Id) {
+    tell(d, id, UNTIDY);
+}
+
+/// The newest chat in that folder says it.
+fn tell_untidy_in(d: &Daemon, folder: &Path) {
+    let known = d.db(|s| Ok((s.projects()?, s.sessions()?)));
+    let (projects, sessions) = known.unwrap_or_default();
+    let here = |s: &&mellifer_core::Session| {
+        let own = projects.iter().find(|p| p.id == s.project_id);
+        let own = own.filter(|p| p.box_name.is_none());
+        let copy = s.copy.as_ref().map(|c| &c.path).filter(|p| !p.is_empty());
+        own.is_some_and(|p| Path::new(copy.unwrap_or(&p.path)) == folder)
+    };
+    if let Some(s) = sessions.iter().filter(here).max_by_key(|s| s.id) {
+        tell_untidy(d, s.id);
+    }
+}
+
+/// The folders on this computer that chats work in.
+fn folders(d: &Daemon) -> Vec<PathBuf> {
+    let known = d.db(|s| Ok((s.projects()?, s.sessions()?)));
+    let (projects, sessions) = known.unwrap_or_default();
+    let here = |id| projects.iter().any(|p| p.id == id && p.box_name.is_none());
+    let copies = sessions.iter().filter(|s| here(s.project_id));
+    let copies = copies.filter_map(|s| Some(s.copy.as_ref()?.path.clone()));
+    let own = projects.iter().filter(|p| p.box_name.is_none());
+    let own = own.map(|p| p.path.clone()).chain(copies);
+    own.filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+}
+
 /// When the service starts: what the last one left half done here is put back
 /// as it was, before any agent runs. What is known of boxes is asked later.
 pub(crate) fn recover(d: &Daemon) {
@@ -422,7 +478,33 @@ pub(crate) fn recover(d: &Daemon) {
     }
     let shelf = snapshots::shelf(d);
     tokio::task::spawn_blocking(move || mellifer_keep::carry::recover(&shelf));
-    snapshots::tidy(d);
+    // A commit that was cut off, before the user makes one of their own. Git
+    // and its hooks can be at it still, for ten minutes at most.
+    let (mut open, own) = (folders(d), d.clone());
+    tokio::spawn(async move {
+        for _ in 0..11 * 60 {
+            let look = move || {
+                let look = |f: PathBuf| (commit::mend(&f), commit::left(&f), f);
+                open.into_iter().map(look).collect::<Vec<_>>()
+            };
+            let all = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+            for (_, _, f) in all.iter().filter(|(_, left, _)| *left) {
+                tell_untidy_in(&own, f);
+            }
+            let all = all.into_iter().filter(|(open, _, _)| *open);
+            open = all.map(|(_, _, f)| f).collect();
+            if open.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    crate::carry::tell_all(d);
+    if !d.inner.restored {
+        // Chats this database doesn't know may come back with the other one.
+        crate::copies::recover(d);
+        snapshots::tidy(d);
+    }
     let open = d.db(|s| s.open_undos()).unwrap_or_default();
     for u in open {
         let Ok(key) = key(d, u.id) else { continue };
@@ -588,9 +670,21 @@ pub async fn commit(d: &Daemon, p: CommitParams) -> Result<Committed> {
         return Err(Error::Invalid("A commit needs a message.".into()));
     }
     let (project, host) = project_of(d, id)?;
-    let Some(_guard) = begin(d, project.box_name.as_deref(), &project.path, COMMIT)? else {
+    let Some(guard) = begin(d, project.box_name.as_deref(), &project.path, COMMIT)? else {
         return Ok(Committed::Busy);
     };
+    commit_in(d, &guard, &project, host, p).await
+}
+
+/// The same for somebody who has more to do there: nobody else gets in
+/// between.
+pub(crate) async fn commit_in(
+    d: &Daemon,
+    _: &Guard<'_>,
+    project: &Project,
+    host: Option<BoxHost>,
+    p: CommitParams,
+) -> Result<Committed> {
     // The version says whether spaces were left out when it was looked at.
     let mut now = pinned(d, p.review, Since::Base, false, &p.version).await?;
     if now.is_none() {
@@ -606,7 +700,7 @@ pub async fn commit(d: &Daemon, p: CommitParams) -> Result<Committed> {
         return Ok(Committed::Changed);
     };
     let seen = !p.hooks.is_empty();
-    let (place, runs) = snapshots::runs(d, &project, host.as_ref()).await?;
+    let (place, runs) = snapshots::runs(d, project, host.as_ref()).await?;
     let wish = commit::Wish {
         old,
         new,
@@ -634,11 +728,16 @@ pub async fn commit(d: &Daemon, p: CommitParams) -> Result<Committed> {
                 Ok(match r.word(0) {
                     "commit" => {
                         let rest = String::from_utf8_lossy(&rest).into_owned();
-                        let (runs, left) = rest.split_once('\0').unwrap_or((&rest, ""));
+                        let mut all = rest.split('\0');
+                        let mut next = || all.next().unwrap_or_default();
+                        let list = |t: &str| t.lines().map(String::from).collect();
                         Made::Commit {
                             id: r.word(1).into(),
-                            runs: runs.into(),
-                            left: left.lines().map(String::from).collect(),
+                            runs: next().into(),
+                            left: list(next()),
+                            more: list(next()),
+                            lost: list(next()),
+                            untidy: next() == "true",
                         }
                     }
                     "changed" => Made::Changed,
@@ -671,13 +770,44 @@ pub async fn commit(d: &Daemon, p: CommitParams) -> Result<Committed> {
             names: shown(names),
             print: mellifer_core::remote::printable(&print, 64),
         }),
-        Made::Commit { id, runs, left } => {
+        Made::Commit {
+            id,
+            runs,
+            left,
+            more,
+            lost,
+            untidy,
+        } => {
             if seen {
                 d.db(|s| s.accept_runs(&place, &runs, commit::NEXT))?;
+            }
+            let mut note = String::new();
+            if !lost.is_empty() {
+                let lost = shown(lost);
+                let some = lost.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                let more = match lost.len().saturating_sub(5) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                note = format!(
+                    "A script of this project committed after you, without your changes in \
+                     {some}{more}: the last commit doesn’t have them. They are still in the \
+                     folder, so commit them again."
+                );
+            }
+            if untidy {
+                note = format!("{note} {UNTIDY}").trim().to_string();
+            }
+            if !note.is_empty()
+                && let ReviewOf::Session(id) = p.review
+            {
+                tell(d, id, &note);
             }
             Ok(Committed::Done {
                 commit: mellifer_core::remote::printable(&id, 64),
                 left: shown(left),
+                more: shown(more),
+                note,
             })
         }
     }

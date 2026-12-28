@@ -125,6 +125,16 @@ pub fn search(d: &Daemon, text: &str) -> Result<SearchResult> {
     }
     chats.sort_by_key(|c| std::cmp::Reverse(c.hits.iter().map(|h| h.at).max()));
     chats.truncate(CHATS);
+    // Not all of them are in the sidebar.
+    d.db(|s| {
+        for c in &mut chats {
+            if let Ok(chat) = s.session(c.session_id) {
+                (c.title, c.project_id, c.kind) = (chat.title, chat.project_id, Some(chat.kind));
+            }
+        }
+        Ok(())
+    })?;
+    chats.retain(|c| c.kind.is_some());
     Ok(SearchResult { chats, reading })
 }
 
@@ -237,6 +247,8 @@ pub fn branch(d: &Daemon, id: Id, seq: i64) -> Result<Session> {
         s.set_session_options(new.id, old.kind, &old.options)?;
         s.set_instructions(new.id, s.instructions(id)?.as_deref())?;
         s.copy_events(id, seq, new.id)?;
+        // Both work where the files are that they talk about.
+        s.set_copy(new.id, old.copy.as_ref())?;
         let note = serde_json::json!({
             "type": BRANCHED,
             "from": id,

@@ -10,7 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mellifer_core::{BoxHost, Id, Project};
@@ -28,12 +29,47 @@ const WAIT: Duration = Duration::from_secs(2);
 const BOX_WAIT: Duration = Duration::from_secs(4);
 /// What took too long twice in a row isn't tried for a while.
 const REST: Duration = Duration::from_secs(300);
+/// Where the last one was done this soon, a ready agent gets its message
+/// meanwhile: it says and does nothing before its model answers, which takes
+/// longer.
+const QUICK: Duration = Duration::from_millis(350);
+
+const UNKNOWN_TREE: &str = "Nobody noted how the folder was then.";
 
 /// Folders in which it took too long: how often in a row, and when last.
 #[derive(Default)]
 pub(crate) struct Waits {
     limit: Mutex<Option<Duration>>,
     slow: Mutex<HashMap<String, (u32, Instant)>>,
+    /// How long the last one took.
+    took: Mutex<HashMap<String, Duration>>,
+    /// For tests: whatever it took.
+    meanwhile: AtomicBool,
+}
+
+const RUNS: u8 = 0;
+const TAKEN: u8 = 1;
+const LATE: u8 = 2;
+
+/// A snapshot that is taken while the message is on its way.
+pub(crate) struct Ahead {
+    state: Arc<AtomicU8>,
+    job: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Ahead {
+    /// The agent may change something from now on: what isn't taken yet would
+    /// have that in it, and counts as none.
+    pub(crate) fn over(&self) {
+        let _ = (self.state).compare_exchange(RUNS, LATE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Until it is noted, one way or the other.
+    pub(crate) async fn done(&self) {
+        if let Some(job) = self.job.lock().await.take() {
+            let _ = job.await;
+        }
+    }
 }
 
 impl Waits {
@@ -45,6 +81,18 @@ impl Waits {
     fn limit(&self, on_box: bool) -> Duration {
         let set = *self.limit.lock().unwrap_or_else(|e| e.into_inner());
         set.unwrap_or(if on_box { BOX_WAIT } else { WAIT })
+    }
+
+    pub(crate) fn set_meanwhile(&self) {
+        self.meanwhile.store(true, Ordering::Relaxed);
+    }
+
+    /// Tests set a limit, and their agents answer at once.
+    fn is_quick(&self, place: &str) -> bool {
+        let set = self.limit.lock().unwrap_or_else(|e| e.into_inner());
+        let took = self.took.lock().unwrap_or_else(|e| e.into_inner());
+        let quick = took.get(place).is_some_and(|t| *t <= QUICK);
+        self.meanwhile.load(Ordering::Relaxed) || (set.is_none() && quick)
     }
 
     fn rests(&self, place: &str) -> bool {
@@ -250,9 +298,38 @@ pub(crate) async fn before(
     host: Option<&BoxHost>,
     text: &str,
 ) {
-    if let Err(e) = note(d, id, project, host, text).await {
+    if let Err(e) = note(d, id, project, host, text, None).await {
         eprintln!("melliferd: chat {id}: no snapshot: {e}");
     }
+}
+
+/// The same for an agent that is ready here, without waiting for it: see
+/// [`QUICK`]. `None`: it has to be waited for.
+pub(crate) fn ahead(d: &Daemon, id: Id, project: &Project, text: &str) -> Option<Ahead> {
+    // A command can run programs before the model hears of it.
+    let plain = !text.trim_start().starts_with(['/', '!', '#']) && text != chats::GO_ON;
+    if !plain || project.box_name.is_some() || !d.inner.snapshots.is_quick(&project.path) {
+        return None;
+    }
+    // If the service dies now, the tree of the message before must not pass
+    // for this one's.
+    let mut had = d.db(|s| s.trees(id)).ok().flatten()?;
+    if had.project_id != project.id {
+        return None;
+    }
+    (had.last, had.why) = (None, Some(UNKNOWN_TREE.into()));
+    d.db(|s| s.set_trees(id, &had)).ok()?;
+    let state = Arc::new(AtomicU8::new(RUNS));
+    let (d, project, text, mine) = (d.clone(), project.clone(), text.to_string(), state.clone());
+    let job = tokio::spawn(async move {
+        if let Err(e) = note(&d, id, &project, None, &text, Some(&mine)).await {
+            eprintln!("melliferd: chat {id}: no snapshot: {e}");
+        }
+    });
+    Some(Ahead {
+        state,
+        job: tokio::sync::Mutex::new(Some(job)),
+    })
 }
 
 async fn note(
@@ -261,6 +338,7 @@ async fn note(
     project: &Project,
     host: Option<&BoxHost>,
     text: &str,
+    race: Option<&AtomicU8>,
 ) -> Result<()> {
     let had = d.db(|s| s.trees(id))?;
     let had = had.filter(|t| t.project_id == project.id);
@@ -281,7 +359,7 @@ async fn note(
         // From now on it is one of those whose snapshots stay.
         let t = Trees {
             project_id: project.id,
-            why: Some("Nobody noted how the folder was then.".into()),
+            why: Some(UNKNOWN_TREE.into()),
             ..Trees::default()
         };
         d.db(|s| s.set_trees(id, &t))?;
@@ -322,8 +400,35 @@ async fn note(
         Err(TOO_LONG.to_string())
     } else {
         // One that comes later would have the agent's changes in it.
+        let begun = Instant::now();
         let taken = tokio::time::timeout(wait, taken).await;
         let taken = taken.unwrap_or_else(|_| Err(TOO_LONG.into()));
+        let mut took = d
+            .inner
+            .snapshots
+            .took
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        took.insert(project.path.clone(), begun.elapsed());
+        drop(took);
+        let won = |s: &AtomicU8| {
+            s.compare_exchange(RUNS, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        };
+        let taken = match race {
+            Some(s) if !won(s) => {
+                // The next one is waited for.
+                let mut took = d
+                    .inner
+                    .snapshots
+                    .took
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                took.remove(&project.path);
+                Err(TOO_LONG.into())
+            }
+            _ => taken,
+        };
         let late = taken.as_ref().is_err_and(|e| e == TOO_LONG);
         d.inner.snapshots.was(&at, late);
         taken

@@ -49,13 +49,21 @@ pub(crate) fn ssh(d: &Daemon, host: &BoxHost, own: bool) -> Vec<String> {
     v
 }
 
-/// The project's box. An error for one on this computer.
+/// The project's box. An error for one on this computer. Below zero it is a
+/// chat, see [`mellifer_protocol::files::of_chat`].
 fn place(d: &Daemon, project: Id) -> Result<(Project, BoxHost)> {
     let (p, host) = d.db(|s| {
-        let p = s.project(project)?;
+        let p = match project {
+            ..0 => s.workplace(-project)?,
+            _ => s.project(project)?,
+        };
         let host = p.box_name.as_deref().map(|n| s.box_named(n)).transpose()?;
         Ok((p, host))
     })?;
+    if host.is_none() && d.inner.always_on {
+        // The user's own computer asks for what is on this one.
+        return Ok((p, crate::homes::there::this_box()));
+    }
     let host = host.ok_or_else(|| Error::Invalid("this project is on this computer".into()))?;
     boxes::checked(&host)?;
     Ok((p, host))
@@ -113,6 +121,13 @@ pub(crate) async fn call<T: Send + 'static>(
     stop: Arc<Stop>,
     read: impl Fn(&mut Reply<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
 ) -> std::result::Result<T, Trouble> {
+    if d.inner.always_on && host.destination.is_empty() {
+        let job = tokio::task::spawn_blocking(move || {
+            crate::homes::there::helper(verb, &args, &input, read)
+        });
+        let ended = job.await;
+        return ended.unwrap_or_else(|e| Err(Trouble::Said(e.to_string())));
+    }
     let ssh = ssh(d, host, false);
     let job = tokio::task::spawn_blocking(move || {
         let args: Vec<&str> = [verb]
@@ -290,6 +305,13 @@ pub struct Transfers {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Transfers {
+    pub(crate) fn running(&self) -> usize {
+        let all = lock(&self.all);
+        all.values().filter(|j| lock(&j.ended).is_none()).count()
+    }
 }
 
 /// This computer's fault, not the connection's.
@@ -572,6 +594,17 @@ fn put_plain(
 /// Bring a file of a project on a box to this computer.
 pub fn fetch(d: &Daemon, p: FileFetchParams) -> Result<Transfer> {
     let (project, host) = place(d, p.project_id)?;
+    fetch_from(d, host, project.path, p)
+}
+
+/// The same for a folder on `host` that this service has no project for.
+pub(crate) fn fetch_from(
+    d: &Daemon,
+    host: BoxHost,
+    dir: String,
+    p: FileFetchParams,
+) -> Result<Transfer> {
+    boxes::checked(&host)?;
     if !p.to.is_dir() {
         return Err(Error::Invalid(format!(
             "the folder {} is not there",
@@ -590,14 +623,7 @@ pub fn fetch(d: &Daemon, p: FileFetchParams) -> Result<Transfer> {
             .map_err(|e| said(&e))?;
         let mut known = "-".to_string();
         job.keep_trying(&host, || {
-            get(
-                &ssh,
-                &project.path,
-                &p.path,
-                &mut known,
-                part.as_file_mut(),
-                job,
-            )
+            get(&ssh, &dir, &p.path, &mut known, part.as_file_mut(), job)
         })?;
         for n in 0..1000 {
             let to = p.to.join(numbered(&name, n));

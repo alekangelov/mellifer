@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Notifications and the taskbar: only the app wants them.
 desktop = ["dep:windows"]
+# The start menu and the list of installed apps: only the installer.
+setup = ["dep:windows"]
 
 [dependencies]
 if-addrs = "0.13.4"
@@ -23,16 +25,27 @@ nix = { version = "0.32.0", features = ["dir", "fs", "process", "signal", "hostn
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
 windows-sys = { version = "0.61", features = [
+  "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_Kernel",
+  "Win32_System_LibraryLoader",
   "Win32_System_Power",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemServices",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", optional = true, features = [
@@ -41,9 +54,13 @@ windows = { version = "0.62", optional = true, features = [
   "UI_Notifications",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Storage_EnhancedStorage",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_Registry",
+  "Win32_System_Variant",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

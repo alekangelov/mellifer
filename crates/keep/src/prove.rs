@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,9 +35,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The end of what a command prints.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Said(Arc<Mutex<VecDeque<u8>>>);
+pub(crate) struct Said(Arc<Mutex<VecDeque<u8>>>, Arc<AtomicUsize>);
 
 impl Said {
+    /// [`Said::last`] of a command that ended. On a busy machine its words
+    /// arrive later than its end. Something it left running can keep the pipe
+    /// open, so this waits two seconds at most.
+    pub fn at_end(&self, n: usize) -> String {
+        let enough = Instant::now() + Duration::from_secs(2);
+        while self.is_open() && Instant::now() < enough {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.last(n)
+    }
+
+    /// Whether something still runs that could print.
+    pub fn is_open(&self) -> bool {
+        self.1.load(Ordering::Acquire) > 0
+    }
+
     pub fn last(&self, n: usize) -> String {
         let all = lock(&self.0);
         let from = all.len().saturating_sub(n);
@@ -46,18 +62,20 @@ impl Said {
     }
 
     fn listen(&self, mut from: impl Read + Send + 'static) {
-        let all = self.0.clone();
+        let (all, open) = (self.0.clone(), self.1.clone());
+        open.fetch_add(1, Ordering::AcqRel);
         std::thread::spawn(move || {
             let mut buf = [0; 8192];
             while let Ok(n) = from.read(&mut buf) {
                 if n == 0 {
-                    return;
+                    break;
                 }
                 let mut all = lock(&all);
                 all.extend(&buf[..n]);
                 let over = all.len().saturating_sub(KEPT);
                 all.drain(..over);
             }
+            open.fetch_sub(1, Ordering::AcqRel);
         });
     }
 }
@@ -464,7 +482,7 @@ fn run(
             limit.as_secs().div_ceil(60)
         ));
     }
-    Ok(Some((ok, said.last(KEPT))))
+    Ok(Some((ok, said.at_end(KEPT))))
 }
 
 /// Find out what `ask` asks about the folder `dir`. `sandbox` makes the
@@ -582,6 +600,28 @@ mod tests {
     use crate::edit::Run;
     use crate::snap::tests::{git, repo, shelf};
     use std::fs::{read_to_string, write};
+
+    #[test]
+    fn the_last_words_of_a_command_are_waited_for() {
+        /// A pipe that is read late, as on a busy machine.
+        struct Slow(&'static [u8], Duration);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(if self.0.is_empty() {
+                    self.1
+                } else {
+                    Duration::from_millis(300)
+                });
+                std::mem::take(&mut self.0).read(buf)
+            }
+        }
+        for stays in [0, 30] {
+            let (said, t) = (Said::default(), Instant::now());
+            said.listen(Slow(b"the tests fail", Duration::from_secs(stays)));
+            assert_eq!(said.at_end(KEPT), "the tests fail");
+            assert!(t.elapsed() < Duration::from_secs(15));
+        }
+    }
 
     fn sh(at: &Path, prefix: &str, cmd: &str) -> Result<Command> {
         let mut c = if cfg!(windows) {

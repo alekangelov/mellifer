@@ -380,7 +380,8 @@ mod windows_tests {
             run_cmd(
                 test_command(dir.path(), c, &[]),
                 Path::new("cmd"),
-                Duration::from_secs(20),
+                // Only for one that hangs: a busy computer took over 20 s.
+                Duration::from_secs(300),
             )
         };
         let ok = run("type \"a file.txt\" && echo ci=%CI%").await;
@@ -390,6 +391,76 @@ mod windows_tests {
             ok.out
         );
         assert!(!run("exit 3").await.ok);
+    }
+}
+
+/// How long a command that is stopped has to put things back.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// A test command that hears no Ctrl-C, by itself or under a shell that
+    /// is gone before it.
+    #[tokio::test]
+    async fn nothing_of_a_command_goes_on_after_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("deaf.rs");
+        std::fs::write(
+            &src,
+            r#"
+            #[cfg(unix)]
+            fn deafen() { unsafe extern "C" { fn signal(n: i32, to: usize) -> usize; } unsafe { signal(2, 1); } }
+            #[cfg(windows)]
+            fn deafen() {
+                #[link(name = "kernel32")]
+                unsafe extern "system" { fn SetConsoleCtrlHandler(f: usize, add: i32) -> i32; }
+                unsafe { SetConsoleCtrlHandler(0, 1); }
+            }
+            fn main() {
+                deafen();
+                for n in 0..1200 {
+                    std::fs::write("beat", n.to_string()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }"#,
+        )
+        .unwrap();
+        let exe = dir
+            .path()
+            .join(format!("deaf{}", std::env::consts::EXE_SUFFIX));
+        let mut c = std::process::Command::new("rustc");
+        c.arg("--edition=2024").arg(&src).arg("-o").arg(&exe);
+        assert!(c.status().unwrap().success());
+        let shells: &[&str] = match cfg!(windows) {
+            true => &[r".\deaf.exe", r".\deaf.exe & echo over"],
+            false => &["./deaf", "./deaf & wait", "./deaf & exit 0"],
+        };
+        for line in shells {
+            let _ = std::fs::remove_file(dir.path().join("beat"));
+            let mut c = match cfg!(windows) {
+                true => tokio::process::Command::new("cmd"),
+                false => tokio::process::Command::new("/bin/sh"),
+            };
+            c.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(line);
+            c.current_dir(dir.path());
+            let r = run_cmd(c, Path::new("sh"), Duration::from_secs(4)).await;
+            assert!(!r.ok && r.out.contains("timed out"), "{line}: {}", r.out);
+            let beat = || std::fs::read_to_string(dir.path().join("beat")).unwrap();
+            // A busy disk may still hold its last write. It goes on for a
+            // minute if nobody ends it.
+            let mut quiet = false;
+            for _ in 0..10 {
+                let then = beat();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                quiet = beat() == then;
+                if quiet {
+                    break;
+                }
+            }
+            assert!(quiet, "{line}");
+        }
     }
 }
 
@@ -419,7 +490,16 @@ async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duratio
             child.wait()
         )
     };
-    match tokio::time::timeout(timeout, end).await {
+    let end = tokio::time::timeout(timeout, end).await;
+    if !matches!(end, Ok(Ok(_)))
+        && let Some(pid) = pid
+    {
+        let _ = mellifer_sys::interrupt_group(pid);
+        let _ = tokio::time::timeout(PATIENCE, child.wait()).await;
+        // Whatever hears no Ctrl-C, or was started by something that is gone.
+        let _ = tokio::task::spawn_blocking(move || mellifer_sys::end_group(pid)).await;
+    }
+    match end {
         Ok(Ok((out, err, status))) => {
             let mut out = String::from_utf8_lossy(&out).into_owned();
             out.push_str(&String::from_utf8_lossy(&err));
@@ -428,24 +508,14 @@ async fn run_cmd(mut cmd: tokio::process::Command, prog: &Path, timeout: Duratio
                 out,
             }
         }
-        Ok(Err(e)) => {
-            if let Some(pid) = pid {
-                let _ = mellifer_sys::interrupt_group(pid);
-            }
-            Cmd {
-                ok: false,
-                out: e.to_string(),
-            }
-        }
-        Err(_) => {
-            if let Some(pid) = pid {
-                let _ = mellifer_sys::interrupt_group(pid);
-            }
-            Cmd {
-                ok: false,
-                out: format!("timed out after {} minutes", timeout.as_secs() / 60),
-            }
-        }
+        Ok(Err(e)) => Cmd {
+            ok: false,
+            out: e.to_string(),
+        },
+        Err(_) => Cmd {
+            ok: false,
+            out: format!("timed out after {} minutes", timeout.as_secs() / 60),
+        },
     }
 }
 
@@ -1145,10 +1215,7 @@ async fn open_pr(
         .home
         .join(format!("pr-body-{}.md", proof.goal.id));
     std::fs::write(&body_path, pr_body(proof)).map_err(|e| e.to_string())?;
-    let mut title: String = format!("Goal #{}: {}", proof.goal.id, proof.goal.text);
-    if title.chars().count() > 72 {
-        title = title.chars().take(71).collect::<String>() + "…";
-    }
+    let title = short_title(&format!("Goal #{}: {}", proof.goal.id, proof.goal.text));
     let body = body_path.to_string_lossy().into_owned();
     let mut args = vec![
         "pr",
@@ -1174,13 +1241,24 @@ async fn open_pr(
     if !gh.ok {
         return Err(format!("gh pr create failed: {}", tail(&gh.out, 5)));
     }
-    gh.out
-        .lines()
+    pr_url(&gh.out).ok_or_else(|| format!("gh printed no PR URL: {}", tail(&gh.out, 3)))
+}
+
+/// The title of a pull request is one short line.
+pub(crate) fn short_title(title: &str) -> String {
+    if title.chars().count() <= 72 {
+        return title.into();
+    }
+    title.chars().take(71).collect::<String>() + "…"
+}
+
+/// The address `gh pr create` prints last.
+pub(crate) fn pr_url(out: &str) -> Option<String> {
+    out.lines()
         .rev()
         .map(str::trim)
         .find(|l| l.starts_with("https://") && l.chars().all(|c| c.is_ascii_graphic()))
         .map(str::to_string)
-        .ok_or_else(|| format!("gh printed no PR URL: {}", tail(&gh.out, 3)))
 }
 
 #[cfg(test)]

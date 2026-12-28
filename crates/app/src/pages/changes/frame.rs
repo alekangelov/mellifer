@@ -20,7 +20,7 @@ use mellifer_ui::{
 use super::acts::{self, count};
 use super::draw::{self, clip, counts, quiet};
 use super::rows::{self, Row};
-use super::{Job, Look, Panel, chat, on_box, title, writer};
+use super::{Job, Look, Panel, chat, on_box, ship, title, writer};
 use crate::box_files::shown;
 use crate::context::{self, item};
 use crate::pages;
@@ -164,7 +164,7 @@ fn trouble(v: &MainView, of: ReviewOf, e: &str, cx: &mut Context<MainView>) -> D
         )))
 }
 
-fn strip() -> Div {
+pub(super) fn strip() -> Div {
     div()
         .w_full()
         .flex_none()
@@ -218,7 +218,7 @@ const SINCES: [(Since, &str, &str); 3] = [
 fn bar(v: &MainView, l: &Look, cx: &mut Context<MainView>) -> Div {
     let of = l.of;
     let narrow = l.narrow();
-    let picks = matches!(l.panel, Panel::Commit(_));
+    let picks = l.picks();
     let goal = matches!(of, ReviewOf::Goal(_));
     let mut since = div()
         .flex()
@@ -310,6 +310,17 @@ fn bar(v: &MainView, l: &Look, cx: &mut Context<MainView>) -> Div {
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| acts::two(v, cx))),
             )
         })
+        // Also when all of it is committed: then it can still be pushed.
+        .when(!goal && !matches!(l.panel, Panel::Ship(_)), |d| {
+            let name = if narrow { "Send…" } else { "Pull request…" };
+            d.child(
+                quiet("rv-ship", name)
+                    .tooltip(tip("Commit, push and open a pull request"))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+                        ship::panel_open(v, of, window, cx)
+                    })),
+            )
+        })
         .child(
             div()
                 .id("rv-more")
@@ -352,6 +363,9 @@ fn more(v: &MainView, of: ReviewOf) -> Vec<context::Item> {
     if !goal {
         out.push(item("Commit…", move |v, w, cx| {
             acts::commit_panel(v, of, w, cx)
+        }));
+        out.push(item("Pull request…", move |v, w, cx| {
+            ship::panel_open(v, of, w, cx)
         }));
     }
     let fold = |label: &'static str, shut: bool| {
@@ -857,6 +871,7 @@ fn panel(v: &MainView, l: &Look, cx: &mut Context<MainView>) -> Option<Div> {
     };
     let out = match &l.panel {
         Panel::None => return None,
+        Panel::Ship(f) => return Some(ship::panel(v, l, f, close, cx)),
         Panel::Tests(input) => {
             let d = strip().items_end().child(
                 body.child(

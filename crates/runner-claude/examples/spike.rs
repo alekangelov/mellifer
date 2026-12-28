@@ -68,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             r.total_cost_usd,
             r.permission_denials.len()
         ),
+        Event::Ask(_) | Event::Settled(_) => {}
         Event::Other(v) => eprintln!(
             "[other] {}",
             v.get("type").and_then(|t| t.as_str()).unwrap_or("?")

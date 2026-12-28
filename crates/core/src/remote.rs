@@ -80,6 +80,17 @@ pub fn printable(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
+/// [`printable`] for text of many lines: whole escape sequences and control
+/// characters go, lines and tabs stay.
+pub fn printable_lines(text: &str) -> String {
+    let fine = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+    if text.chars().all(fine) {
+        return text.into();
+    }
+    let plain = crate::attention::strip_escapes(text);
+    plain.chars().filter(|c| fine(*c)).collect()
+}
+
 impl BoxCheck {
     /// Takes new work for `agent`: reachable, with git and that agent.
     pub fn healthy_for(&self, agent: crate::Agent) -> bool {
@@ -260,6 +271,46 @@ pub const REMOTE_PATH: &str =
 /// The line the remote wrapper prints before it execs the agent.
 pub const PID_TAG: &str = "mellifer-pid";
 
+/// The agent on a box, known well enough to stop only it: its number can be
+/// another program's a moment later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxProc {
+    pub pid: u32,
+    pub pgid: Option<u32>,
+    /// When it began, as the box says it. Empty: not known, so never stopped.
+    pub since: String,
+}
+
+/// `since <pid>`, for a script: when that program began. On Linux with the
+/// boot it was in, on a Mac to the second.
+const SINCE: &str = r#"since() { if [ -r /proc/self/stat ]; then b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); s=$(sed -n 's/.*) //p' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20); else b=ps; s=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -cd A-Za-z0-9); fi; [ -z "$b" ] || [ -z "$s" ] || echo "$b.$s"; }"#;
+
+/// What an agent leaves behind on a box is known by this, with `since`.
+const MARK: &str = "MELLIFER_AT";
+
+impl BoxProc {
+    /// `kill -INT <pid>` if that is still the agent. Never SIGTERM.
+    pub fn stop_script(&self) -> String {
+        let Self { pid, since, .. } = self;
+        if since.is_empty() {
+            return "true".into();
+        }
+        format!(r#"{SINCE}; [ "$(since {pid})" = "{since}" ] && kill -INT {pid}; true"#)
+    }
+
+    /// `kill -INT -- -<pgid>` if somebody in that group is the agent or was
+    /// started by it: whatever the run left behind.
+    pub fn stop_group_script(&self) -> String {
+        let Self { pid, pgid, since } = self;
+        let (Some(g), false) = (pgid, since.is_empty()) else {
+            return "true".into();
+        };
+        format!(
+            r#"{SINCE}; for p in $(ps -eo pid=,pgid= 2>/dev/null | awk '$2 == {g} {{print $1}}'); do if [ "$p" = {pid} ] && [ "$(since {pid})" = "{since}" ] || tr '\000' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qxF "{MARK}={since}"; then kill -INT -- -{g}; break; fi; done 2>/dev/null; true"#
+        )
+    }
+}
+
 /// `sh -c '<script>'` as one shell word list, for after `ssh … --`.
 pub fn sh_c(script: &str) -> String {
     format!("sh -c {}", shell_quote(script))
@@ -284,6 +335,8 @@ pub struct Remote {
     pub destination: String,
     /// Working directory on the box (absolute).
     pub cwd: String,
+    /// `PORT` for the agent.
+    pub port: Option<u16>,
     /// Keep the agent running there when the connection goes.
     pub link: Option<Link>,
 }
@@ -299,11 +352,20 @@ pub struct Link {
     pub id: String,
     /// It was started before: go on with it, never start it.
     pub again: bool,
+    /// With `again`: start it if the box never got it. The box knows.
+    pub or_start: bool,
 }
 
 /// The `type` of the line a link prints when its connection goes or comes
-/// back, with `state` `lost` or `back`.
+/// back, with `state` `lost` or `back`; `unsent` is a lost one before the box
+/// had the command, and `taken` says once that it has it.
 pub const LINK_EVENT: &str = "mellifer_link";
+
+/// Goes before a command on a box that works in a chat's own copy.
+pub fn export_port(port: Option<u16>) -> String {
+    port.map(|p| format!("export PORT={p}; "))
+        .unwrap_or_default()
+}
 
 impl Remote {
     /// Arguments for `ssh` running `remote_cmd` (one shell string) on the box.
@@ -316,8 +378,8 @@ impl Remote {
     }
 
     /// The wrapper that runs `bin args…` in `cwd` on the box: it prints
-    /// `mellifer-pid <pid> <pgid>` and then execs the agent, so the pid is
-    /// the agent's own and stopping it is `kill -INT <pid>`.
+    /// `mellifer-pid <pid> <pgid> at=<since>` and then execs the agent, so the
+    /// pid is the agent's own ([`BoxProc`]).
     fn wrap(&self, bin: &str, args: &[String]) -> String {
         let mut cmd = program_word(bin);
         for a in args {
@@ -325,9 +387,12 @@ impl Remote {
             cmd.push_str(&shell_quote(a));
         }
         let script = format!(
-            "{REMOTE_PATH}; cd {cwd} || exit 97; \
-             echo \"{PID_TAG} $$ $(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')\"; exec {cmd}",
+            "{REMOTE_PATH}; {port}cd {cwd} || exit 97; {SINCE}; \
+             {MARK}=$(since $$); export {MARK}; \
+             echo \"{PID_TAG} $$ $(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ') at=${MARK}\"; \
+             exec {cmd}",
             cwd = shell_quote(&self.cwd),
+            port = export_port(self.port),
         );
         script
     }
@@ -345,7 +410,11 @@ impl Remote {
         a.extend(self.ssh_opts.iter().cloned());
         a.push(self.destination.clone());
         a.push("--".into());
-        a.push(if l.again { String::new() } else { script });
+        a.push(if l.again && !l.or_start {
+            String::new()
+        } else {
+            script
+        });
         (l.bin.clone(), a)
     }
 
@@ -360,19 +429,19 @@ impl Remote {
         (bin, a)
     }
 
-    /// `kill -INT <pid>` on the box. Never SIGTERM.
-    pub fn stop_args(&self, pid: u32) -> Vec<String> {
-        self.ssh_args(&format!("kill -INT {pid}"))
+    /// [`BoxProc::stop_script`] on the box.
+    pub fn stop_args(&self, p: &BoxProc) -> Vec<String> {
+        self.ssh_args(&sh_c(&p.stop_script()))
     }
 
-    /// `kill -INT -- -<pgid>` on the box: whatever the run left behind.
-    pub fn stop_group_args(&self, pgid: u32) -> Vec<String> {
-        self.ssh_args(&format!("kill -INT -- -{pgid}"))
+    /// [`BoxProc::stop_group_script`] on the box.
+    pub fn stop_group_args(&self, p: &BoxProc) -> Vec<String> {
+        self.ssh_args(&sh_c(&p.stop_group_script()))
     }
 }
 
-/// `(pid, pgid)` from the wrapper's first line.
-pub fn parse_pid_line(line: &str) -> Option<(u32, Option<u32>)> {
+/// What the wrapper's first line says.
+pub fn parse_pid_line(line: &str) -> Option<BoxProc> {
     let mut it = line.split_whitespace();
     if it.next()? != PID_TAG {
         return None;
@@ -381,11 +450,25 @@ pub fn parse_pid_line(line: &str) -> Option<(u32, Option<u32>)> {
     if pid <= 1 {
         return None;
     }
-    let pgid = it
-        .next()
-        .and_then(|g| g.parse::<u32>().ok())
-        .filter(|g| *g > 1);
-    Some((pid, pgid))
+    let (mut pgid, mut since) = (None, "");
+    for w in it {
+        match w.strip_prefix("at=") {
+            // It goes into a script.
+            Some(s)
+                if s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c)) =>
+            {
+                since = s;
+            }
+            Some(_) => {}
+            None => pgid = pgid.or(w.parse::<u32>().ok().filter(|g| *g > 1)),
+        }
+    }
+    Some(BoxProc {
+        pid,
+        pgid,
+        since: since.into(),
+    })
 }
 
 /// `ssh://<dest>/~/<path>` for git: `path` is relative to the box user's
@@ -502,6 +585,7 @@ mod tests {
             ssh_opts: ssh_options(Path::new("/h/.mellifer/ssh")),
             destination: "box1".into(),
             cwd: "/home/u/wt it's".into(),
+            port: None,
             link: None,
         };
         let (_, a) = r.launch(
@@ -518,18 +602,41 @@ mod tests {
         // The remote login shell runs the string: check what sh -c gets.
         let remote = &a[dest_at + 2];
         assert!(remote.starts_with("sh -c '"));
-        assert_eq!(r.stop_args(42)[dest_at..], ["box1", "--", "kill -INT 42"]);
-        assert!(!r.stop_args(42).iter().any(|x| x.contains("TERM")));
+        let known = |pid, pgid, since: &str| BoxProc {
+            pid,
+            pgid,
+            since: since.into(),
+        };
+        let stop = r.stop_args(&known(42, None, "b.7"));
+        assert_eq!(stop[dest_at..dest_at + 2], ["box1", "--"]);
+        assert!(stop[dest_at + 2].contains("kill -INT 42"), "{stop:?}");
+        assert!(!stop.iter().any(|x| x.contains("TERM")));
         assert_eq!(
-            parse_pid_line("mellifer-pid 123 120\n"),
-            Some((123, Some(120)))
+            parse_pid_line("mellifer-pid 123 120 at=b-1.7\n"),
+            Some(known(123, Some(120), "b-1.7"))
         );
-        assert_eq!(parse_pid_line("mellifer-pid 123 "), Some((123, None)));
+        assert_eq!(
+            parse_pid_line("mellifer-pid 123  at=b.7"),
+            Some(known(123, None, "b.7"))
+        );
+        // Not certain which program that is: nobody is stopped.
+        for l in ["mellifer-pid 123 120", "mellifer-pid 123 120 at=\"$(id)"] {
+            let p = parse_pid_line(l).unwrap();
+            assert_eq!(p, known(123, Some(120), ""));
+            assert_eq!(p.stop_script(), "true");
+            assert_eq!(p.stop_group_script(), "true");
+        }
         assert_eq!(parse_pid_line("mellifer-pid 1 1"), None);
         assert_eq!(parse_pid_line("{\"type\":\"x\"}"), None);
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_port_goes_before_the_agent() {
+        assert_eq!(export_port(None), "");
+        assert_eq!(export_port(Some(20100)), "export PORT=20100; ");
+    }
+
     #[test]
     fn wrapper_runs_in_a_real_shell() {
         let dir = std::env::temp_dir();
@@ -538,6 +645,7 @@ mod tests {
             ssh_opts: vec![],
             destination: "box1".into(),
             cwd: dir.to_string_lossy().into_owned(),
+            port: None,
             link: None,
         };
         let (_, a) = r.launch(
@@ -551,9 +659,108 @@ mod tests {
             .unwrap();
         let out = String::from_utf8(out.stdout).unwrap();
         let mut lines = out.lines();
-        let (pid, _) = parse_pid_line(lines.next().unwrap()).unwrap();
-        assert!(pid > 1);
+        let p = parse_pid_line(lines.next().unwrap()).unwrap();
+        assert!(p.pid > 1);
         assert_eq!(lines.next().unwrap(), "a 'b'|$(id) `x`");
+    }
+
+    /// With real programs: the agent and what it left are stopped, another
+    /// program that has the number by now is not.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_agent_itself_is_stopped() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        let r = Remote {
+            ssh_bin: "ssh".into(),
+            ssh_opts: vec![],
+            destination: "box1".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            port: None,
+            link: None,
+        };
+        let begin = |script: &str| -> (Child, BoxProc) {
+            let (_, a) = r.launch("sh", &["-c".into(), script.into()]);
+            let mut c = Command::new("sh")
+                .args(["-c", a.last().unwrap()])
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut l = String::new();
+            let mut out = BufReader::new(c.stdout.take().unwrap());
+            out.read_line(&mut l).unwrap();
+            (c, parse_pid_line(&l).unwrap())
+        };
+        let tell = |s: String| {
+            let ok = Command::new("sh").args(["-c", &s]).status().unwrap();
+            assert!(ok.success());
+        };
+        let ends = |c: &mut Child| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) {
+                if c.try_wait().unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        for group in [false, true] {
+            let script = |p: &BoxProc| match group {
+                true => p.stop_group_script(),
+                false => p.stop_script(),
+            };
+            let (mut c, p) = begin("exec sleep 60");
+            assert!(!p.since.is_empty() && p.pgid.is_some(), "{p:?}");
+            let mut other = p.clone();
+            other.since.push('1');
+            tell(script(&other));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(c.try_wait().unwrap().is_none(), "another one was ended");
+            tell(script(&p));
+            assert!(ends(&mut c), "it goes on, group: {group}");
+        }
+        // The agent is over, and left something behind.
+        if cfg!(target_os = "linux") {
+            // Not with `&`: what a shell starts so doesn't hear SIGINT.
+            let (mut c, p) = begin("sleep 60 | exit 0; :");
+            let left = || {
+                let ps = Command::new("ps")
+                    .args(["-eo", "pgid=,stat=,comm="])
+                    .output();
+                let ps = String::from_utf8(ps.unwrap().stdout).unwrap();
+                let g = p.pgid.unwrap().to_string();
+                ps.lines().any(|l| {
+                    let mut w = l.split_whitespace();
+                    w.next() == Some(&g)
+                        && !w.next().unwrap_or("Z").starts_with('Z')
+                        && w.next() == Some("sleep")
+                })
+            };
+            let t = Instant::now();
+            while !left() {
+                assert!(t.elapsed() < Duration::from_secs(5), "it didn't begin");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The agent alone goes, as in a crash; its `sleep` stays.
+            c.kill().unwrap();
+            c.wait().unwrap();
+            assert!(left());
+            let mut other = p.clone();
+            other.since.push('1');
+            tell(other.stop_group_script());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(left(), "another one's was ended");
+            tell(p.stop_group_script());
+            let t = Instant::now();
+            while left() {
+                assert!(t.elapsed() < Duration::from_secs(5), "it goes on");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]
@@ -598,11 +805,13 @@ mod tests {
             ssh_opts: vec!["-o".into(), "BatchMode=yes".into()],
             destination: "box1".into(),
             cwd: "/w".into(),
+            port: None,
             link: Some(Link {
                 bin: "/m/melliferd".into(),
                 helpers: "/m/box".into(),
                 id: "chat-1".into(),
                 again: false,
+                or_start: false,
             }),
         };
         let (bin, a) = r.launch("claude", &["-p".into()]);
@@ -627,6 +836,10 @@ mod tests {
         // Going on with it never starts it a second time.
         r.link.as_mut().unwrap().again = true;
         assert_eq!(r.launch("claude", &[]).1.last().unwrap(), "");
+        // Unless the box has never seen it, which it finds out there.
+        r.link.as_mut().unwrap().or_start = true;
+        assert!(r.launch("claude", &[]).1.last().unwrap().contains("claude"));
+        r.link.as_mut().unwrap().or_start = false;
         assert_eq!(r.talk("claude", &[]).1[..2], ["box-link", "talk"]);
     }
 }

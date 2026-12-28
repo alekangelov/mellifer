@@ -10,6 +10,7 @@
 pub mod aside;
 pub mod carry;
 pub mod commit;
+pub mod copy;
 pub mod edit;
 pub mod files;
 pub mod frame;
@@ -19,6 +20,7 @@ mod large;
 pub mod link;
 pub mod look;
 mod moves;
+pub mod port;
 #[cfg(target_os = "linux")]
 pub mod proof;
 pub mod prove;
@@ -26,7 +28,9 @@ mod put;
 pub mod review;
 pub mod room;
 pub mod shelf;
+pub mod ship;
 pub mod snap;
+mod spread;
 pub mod starts;
 pub mod staying;
 pub mod undo;

@@ -13,8 +13,9 @@
 
 mod catalog;
 pub mod events;
+pub mod talk;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use catalog::{Catalog, Model, Skill, catalog};
-pub use mellifer_core::remote::Remote;
+pub use mellifer_core::remote::{BoxProc, Remote};
 use mellifer_core::session::Media;
 
 use mellifer_runner_acp::wire;
@@ -32,6 +33,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+pub use mellifer_runner_acp::wire::OnSend;
+pub use talk::{About, Ask, Talk, Talker};
+use talk::{OURS, Said};
 
 pub use events::{Denial, Event, Item, TokenUsage, TurnEnd, TurnStatus};
 
@@ -63,6 +68,10 @@ pub struct RunConfig {
     /// Run `codex app-server` on a box over the user's `ssh`, with the
     /// JSON-RPC conversation going through the ssh channel.
     pub remote: Option<Remote>,
+    /// `PORT` for it and what it starts here. On a box: [`Remote::port`].
+    pub port: Option<u16>,
+    /// More of the environment, for one that runs here.
+    pub env: Vec<(String, String)>,
     pub prompt: String,
     /// Images that go with the prompt.
     pub media: Vec<Media>,
@@ -79,6 +88,9 @@ pub struct RunConfig {
     pub sandbox: String,
     /// Hand out the answer while it is written ([`Event::TextDelta`]).
     pub partial: bool,
+    /// Somebody is there to answer what it asks ([`Event::Ask`]). It only
+    /// asks with an `approval_policy` that lets it.
+    pub talk: Option<Talk>,
     /// Append the conversation to this file, one `{"c":…}` (client) or
     /// `{"s":…}` (server) object per line: the fixture format the tests replay.
     pub record_to: Option<PathBuf>,
@@ -93,6 +105,8 @@ impl RunConfig {
             codex_bin: PathBuf::from("codex"),
             cwd: cwd.into(),
             remote: None,
+            port: None,
+            env: Vec::new(),
             prompt: prompt.into(),
             media: Vec::new(),
             resume: None,
@@ -102,6 +116,7 @@ impl RunConfig {
             approval_policy: "never".into(),
             sandbox: "workspace-write".into(),
             partial: false,
+            talk: None,
             record_to: None,
             stop_grace: Duration::from_secs(10),
         }
@@ -133,7 +148,6 @@ impl RunConfig {
             _ => "workspace-write",
         };
         let mut p = json!({
-            "cwd": self.cwd,
             "approvalPolicy": self.approval_policy,
             "sandbox": sandbox,
         });
@@ -143,8 +157,13 @@ impl RunConfig {
         match &self.resume {
             Some(id) => {
                 p["threadId"] = json!(id);
+                // Without it the thread goes on in the folder it began in.
+                p["cwd"] = json!(self.cwd);
                 ("thread/resume", p)
             }
+            // No `cwd`: with it codex writes into the user's config that it
+            // trusts the folder, and from then on starts what its `.codex`
+            // names (0.179). It is started in that folder anyway.
             None => {
                 if let Some(d) = &self.developer_instructions {
                     p["developerInstructions"] = json!(d);
@@ -155,11 +174,10 @@ impl RunConfig {
     }
 }
 
-/// What we know about a run on a box: the pid its wrapper printed.
+/// What we know about a run on a box: what its wrapper printed.
 #[derive(Debug, Default)]
 struct RemoteState {
-    pid: Option<u32>,
-    pgid: Option<u32>,
+    proc: Option<BoxProc>,
 }
 
 /// Tell the box something, when there is a connection.
@@ -179,6 +197,11 @@ pub struct Stopper {
 }
 
 impl Stopper {
+    /// The process on this computer.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn stop(&self) -> Result<()> {
         if self.tx.send(()).is_err() {
             // Nobody is reading the run any more: signal it directly.
@@ -192,20 +215,20 @@ impl Stopper {
     pub fn stop_group(&self) -> Result<()> {
         if let Some((r, st)) = &self.remote {
             let st = st.lock().unwrap_or_else(|p| p.into_inner());
-            match (st.pgid, st.pid) {
-                (Some(g), _) => spawn_ssh(r, r.stop_group_args(g)),
-                (None, Some(p)) => spawn_ssh(r, r.stop_args(p)),
-                (None, None) => {}
+            match &st.proc {
+                Some(p) if p.pgid.is_some() => spawn_ssh(r, r.stop_group_args(p)),
+                Some(p) => spawn_ssh(r, r.stop_args(p)),
+                None => {}
             }
         }
         mellifer_sys::interrupt_group(self.pid).map_err(Error::Signal)
     }
 
-    /// The server's pid on the box, once its wrapper printed it.
-    pub fn remote_pid(&self) -> Option<u32> {
+    /// The server on the box, once its wrapper said which it is.
+    pub fn remote_proc(&self) -> Option<BoxProc> {
         self.remote
             .as_ref()
-            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.pid))
+            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.proc.clone()))
     }
 }
 
@@ -315,7 +338,13 @@ enum Pending {
     Thread,
     Turn,
     Interrupt,
+    /// What the user said about a question.
+    Steer,
 }
+
+/// Requests that the user causes are numbered from here: at which point of the
+/// conversation they come is not known before.
+const USERS: i64 = 1000;
 
 /// A live `codex app-server` process running one turn.
 pub struct Run {
@@ -335,6 +364,27 @@ pub struct Run {
     /// SIGINT the process group at this time.
     signal_at: Option<Instant>,
     partial: bool,
+    /// What an earlier run sent that was not written again yet.
+    replay: VecDeque<String>,
+    /// Questions it answered.
+    before: HashSet<String>,
+    /// Lines the user caused. They go after ours.
+    said: VecDeque<Value>,
+    said_tx: mpsc::UnboundedSender<Said>,
+    said_rx: mpsc::UnboundedReceiver<Said>,
+    next_users: i64,
+    /// Questions nobody answered yet.
+    asks: Vec<Value>,
+    /// The changes to files that were begun, by the item's id.
+    changes: HashMap<String, Value>,
+    /// Threads of helpers at work.
+    helpers: HashSet<String>,
+    idle: bool,
+    /// The turn is over, whatever the process does after it.
+    over: bool,
+    /// Commands that began and didn't end, by the item's id. Those of a turn
+    /// that is over run on in the background.
+    running: BTreeMap<String, String>,
     turn_id: Option<String>,
     out: Outcome,
     pid: u32,
@@ -355,8 +405,11 @@ impl Run {
                 (p.bin, vec!["app-server".to_string()], cfg.cwd.clone())
             }
             Some(r) => {
-                let (bin, args) =
-                    r.launch(&cfg.codex_bin.to_string_lossy(), &["app-server".into()]);
+                let (bin, args) = (cfg.codex_bin.to_string_lossy(), ["app-server".into()]);
+                let (bin, args) = match cfg.talk {
+                    Some(_) => r.talk(&bin, &args),
+                    None => r.launch(&bin, &args),
+                };
                 (bin, args, PathBuf::from("/"))
             }
         };
@@ -372,6 +425,12 @@ impl Run {
             .kill_on_drop(remote.as_ref().is_some_and(|r| r.link.is_some()));
         // On its own: a Ctrl-C in the user's terminal must not hit runs.
         mellifer_sys::isolate(cmd.as_std_mut());
+        if let Some(p) = cfg.port {
+            cmd.env("PORT", p.to_string());
+        }
+        if cfg.remote.is_none() {
+            cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
+        }
         let mut child = cmd.spawn().map_err(|source| match source.kind() {
             std::io::ErrorKind::NotFound if remote.is_none() => {
                 Error::NotInstalled { bin: bin.clone() }
@@ -396,6 +455,12 @@ impl Run {
             None => None,
         };
         let (stop_tx, stop_rx) = mpsc::unbounded_channel();
+        let (said_tx, said_rx) = mpsc::unbounded_channel();
+        let replay: VecDeque<String> = cfg.talk.iter().flat_map(|t| t.sent.clone()).collect();
+        let old: Vec<Value> = replay
+            .iter()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
         let mut run = Run {
             cfg: cfg.clone(),
             child,
@@ -411,6 +476,22 @@ impl Run {
             done: false,
             signal_at: None,
             partial: cfg.partial,
+            replay,
+            before: old
+                .iter()
+                .filter(|v| v.get("method").is_none())
+                .map(|v| v["id"].to_string())
+                .collect(),
+            said: VecDeque::new(),
+            said_tx,
+            said_rx,
+            next_users: USERS + old.len() as i64,
+            asks: Vec::new(),
+            changes: HashMap::new(),
+            helpers: HashSet::new(),
+            idle: false,
+            over: false,
+            running: BTreeMap::new(),
             turn_id: None,
             out: Outcome {
                 thread_id: cfg.resume.clone(),
@@ -444,8 +525,84 @@ impl Run {
     }
 
     /// The server's pid on the box, once known.
-    pub fn remote_pid(&self) -> Option<u32> {
-        self.stopper().remote_pid()
+    pub fn remote_proc(&self) -> Option<BoxProc> {
+        self.stopper().remote_proc()
+    }
+
+    /// Whoever answers what it asks.
+    pub fn talker(&self) -> Talker {
+        Talker(self.said_tx.clone())
+    }
+
+    /// The answer is over and it waits for [`Run::again`]. Only with
+    /// [`Talk::stay`].
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+
+    /// The answer is over. Its process may take its time to end.
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// What it left running, as commands.
+    pub fn left(&self) -> Vec<String> {
+        self.running.values().cloned().collect()
+    }
+
+    /// How the answer ended, for one that [`Run::is_over`].
+    pub fn outcome(&self) -> Outcome {
+        Outcome {
+            exit_code: Some(0),
+            ..self.out.clone()
+        }
+    }
+
+    /// Close its stdin: it ends when it is done. Read it to the end after
+    /// that.
+    pub fn end(&mut self) {
+        self.idle = false;
+        self.finish();
+    }
+
+    /// Send the next message to a run that [`Run::is_idle`]: only the
+    /// prompt and its media count. False: it is gone.
+    pub fn again(&mut self, cfg: &RunConfig) -> bool {
+        let thread = self.out.thread_id.clone().filter(|_| self.idle);
+        let (Some(thread), Some(_)) = (thread, &self.stdin) else {
+            return false;
+        };
+        (self.idle, self.over) = (false, false);
+        (self.cfg.prompt, self.cfg.media) = (cfg.prompt.clone(), cfg.media.clone());
+        self.turn_id = None;
+        self.changes.clear();
+        self.out = Outcome {
+            thread_id: Some(thread.clone()),
+            ..Default::default()
+        };
+        let p = self.cfg.turn_params(&thread);
+        self.request(Pending::Turn, "turn/start", p);
+        true
+    }
+
+    /// Read what it said since it is idle. False when it can't be used any
+    /// more: it is gone, or it does something nobody asked for.
+    pub async fn quiet(&mut self) -> bool {
+        loop {
+            let next = tokio::time::timeout(Duration::ZERO, self.next_raw()).await;
+            match next {
+                // The end of its output can come later than its own.
+                Err(_) => {
+                    return self.idle
+                        && self.stdin.is_some()
+                        && matches!(self.child.try_wait(), Ok(None));
+                }
+                Ok(Ok(Some((_, Event::Other(v))))) if v["method"] != "turn/started" => {}
+                // A command it had left running ended.
+                Ok(Ok(Some((_, Event::Item(Item::CommandExecution { .. }))))) => {}
+                Ok(_) => return false,
+            }
+        }
     }
 
     /// On a box, the wrapper's first line is its pid. True if `line` was it.
@@ -454,17 +611,11 @@ impl Run {
             return false;
         };
         let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
-        if st.pid.is_some() {
+        if st.proc.is_some() {
             return false;
         }
-        match mellifer_core::remote::parse_pid_line(line) {
-            Some((pid, pgid)) => {
-                st.pid = Some(pid);
-                st.pgid = pgid;
-                true
-            }
-            None => false,
-        }
+        st.proc = mellifer_core::remote::parse_pid_line(line);
+        st.proc.is_some()
     }
 
     /// The thread id, once the thread is started (or the one being resumed).
@@ -487,15 +638,58 @@ impl Run {
         Ok(())
     }
 
+    /// The next line to write. First what an earlier run wrote, in the same
+    /// order: a box knows how many bytes the server has.
+    fn next_line(&mut self) -> Result<Option<String>> {
+        if let Some(old) = self.replay.front() {
+            if old != OURS {
+                return Ok(self.replay.pop_front());
+            }
+            let Some(msg) = self.outbox.pop_front() else {
+                return Ok(None);
+            };
+            self.replay.pop_front();
+            self.record("c", &msg)?;
+            return Ok(Some(msg.to_string()));
+        }
+        let ours = self.outbox.pop_front();
+        let Some(msg) = ours.clone().or_else(|| self.said.pop_front()) else {
+            return Ok(None);
+        };
+        self.record("c", &msg)?;
+        let line = msg.to_string();
+        if let Some(f) = self.cfg.talk.as_ref().and_then(|t| t.on_send.as_ref()) {
+            (f.0)(if ours.is_some() { OURS } else { &line });
+        }
+        Ok(Some(line))
+    }
+
+    /// Take in the user's answer to a question.
+    fn hear(&mut self, s: Said) {
+        self.asks.retain(|a| *a != s.id);
+        self.said.push_back(s.line);
+        if let (Some(why), Some(t), Some(u)) = (s.why, &self.out.thread_id, &self.turn_id) {
+            let p = json!({"threadId": t, "expectedTurnId": u,
+                "input": [{"type": "text", "text": why}]});
+            self.users_request(Pending::Steer, "turn/steer", p);
+        }
+    }
+
+    fn users_request(&mut self, kind: Pending, method: &str, params: Value) {
+        let id = self.next_users;
+        self.next_users += 1;
+        self.pending.insert(id, kind);
+        self.said
+            .push_back(json!({"id": id, "method": method, "params": params}));
+    }
+
     /// Write queued messages. A closed pipe means the server is gone; the
     /// read side will see EOF.
     async fn flush(&mut self) -> Result<()> {
-        while let Some(msg) = self.outbox.pop_front() {
-            self.record("c", &msg)?;
+        while let Some(mut line) = self.next_line()? {
             let Some(w) = self.stdin.as_mut() else {
                 continue;
             };
-            let mut line = msg.to_string();
             line.push('\n');
             if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
                 self.stdin = None;
@@ -509,13 +703,17 @@ impl Run {
             return;
         }
         self.out.stop_requested = true;
+        if self.idle {
+            self.end();
+            return;
+        }
         // With no turn yet, the thread/turn answers in `on_response` see
         // `stop_requested` and don't start (or interrupt) one.
         if !self.done
             && let (Some(t), Some(u)) = (&self.out.thread_id, &self.turn_id)
         {
             let p = json!({"threadId": t, "turnId": u});
-            self.request(Pending::Interrupt, "turn/interrupt", p);
+            self.users_request(Pending::Interrupt, "turn/interrupt", p);
         }
         self.signal_at = Some(Instant::now() + self.cfg.stop_grace);
     }
@@ -549,7 +747,7 @@ impl Run {
                 Pending::Thread if self.cfg.resume.is_some() => "thread/resume",
                 Pending::Thread => "thread/start",
                 Pending::Turn => "turn/start",
-                Pending::Interrupt => return Event::Other(v.clone()),
+                Pending::Interrupt | Pending::Steer => return Event::Other(v.clone()),
             };
             let msg = events::error_message(err).unwrap_or_else(|| err.to_string());
             return self.fail(format!("codex refused {what}: {msg}"));
@@ -596,16 +794,28 @@ impl Run {
                     && let Some(t) = self.out.thread_id.clone()
                 {
                     let p = json!({"threadId": t, "turnId": turn_id});
-                    self.request(Pending::Interrupt, "turn/interrupt", p);
+                    self.users_request(Pending::Interrupt, "turn/interrupt", p);
                 }
                 Event::TurnStarted { turn_id }
             }
-            Pending::Interrupt => Event::Other(v.clone()),
+            Pending::Interrupt | Pending::Steer => Event::Other(v.clone()),
         }
     }
 
     fn on_server_request(&mut self, v: &Value, method: &str) -> Event {
         let id = v.get("id").cloned().unwrap_or(Value::Null);
+        let params = v.get("params").unwrap_or(&Value::Null);
+        if self.cfg.talk.is_some()
+            && let Some(mut ask) = talk::ask(&id, method, params)
+        {
+            if self.before.contains(&id.to_string()) {
+                return Event::Other(v.clone());
+            }
+            let item = params["itemId"].as_str().unwrap_or_default();
+            ask.changes = self.changes.get(item).cloned().unwrap_or_default();
+            self.asks.push(id);
+            return Event::Ask(Box::new(ask));
+        }
         let (answer, denied) = events::answer_request(method);
         self.outbox.push_back(match answer {
             Ok(result) => json!({"id": id, "result": result}),
@@ -634,6 +844,16 @@ impl Run {
             _ => true,
         };
         if !ours(params, &self.out.thread_id) {
+            let thread = params["threadId"].as_str().unwrap_or_default();
+            match method {
+                "turn/started" => {
+                    self.helpers.insert(thread.into());
+                }
+                "turn/completed" => {
+                    self.helpers.remove(thread);
+                }
+                _ => {}
+            }
             return (!events::is_delta(method)).then(|| Event::Helper(v.clone()));
         }
         if events::is_delta(method) {
@@ -643,7 +863,27 @@ impl Run {
                 .map(|t| Event::TextDelta(t.to_string()));
         }
         Some(match method {
+            "item/started" if params["item"]["type"] == "fileChange" => {
+                let id = params["item"]["id"].as_str().unwrap_or_default();
+                self.changes
+                    .insert(id.into(), params["item"]["changes"].clone());
+                Event::Other(v.clone())
+            }
+            "item/started" if params["item"]["type"] == "commandExecution" => {
+                let text = |k: &str| params["item"][k].as_str().unwrap_or_default().to_string();
+                self.running.insert(text("id"), text("command"));
+                Event::Other(v.clone())
+            }
+            "serverRequest/resolved" => {
+                let id = &params["requestId"];
+                match self.asks.iter().position(|a| a == id) {
+                    Some(at) => Event::Settled(self.asks.remove(at)),
+                    None => Event::Other(v.clone()),
+                }
+            }
             "item/completed" => {
+                let id = params["item"]["id"].as_str().unwrap_or_default();
+                self.running.remove(id);
                 let item = Item::from_value(params.get("item").unwrap_or(&Value::Null));
                 match &item {
                     Item::AgentMessage { text } => self.out.messages.push(text.clone()),
@@ -677,7 +917,16 @@ impl Run {
                     return Some(Event::Other(v.clone()));
                 }
                 self.out.turn = Some(end.clone());
-                self.finish();
+                self.asks.clear();
+                self.over = true;
+                // Helpers that still work end with it. A command runs on.
+                self.idle = self.cfg.talk.as_ref().is_some_and(|t| t.stay)
+                    && end.status == TurnStatus::Completed
+                    && self.helpers.is_empty()
+                    && !self.out.stop_requested;
+                if !self.idle {
+                    self.finish();
+                }
                 Event::TurnCompleted(end)
             }
             "error" => {
@@ -727,9 +976,16 @@ impl Run {
     pub async fn next_raw(&mut self) -> Result<Option<(String, Event)>> {
         loop {
             self.flush().await?;
-            if self.done && self.stdin.is_some() {
-                // The server exits when its stdin closes.
-                self.stdin = None;
+            if self.done
+                && let Some(mut stdin) = self.stdin.take()
+            {
+                // The server exits when its stdin closes. A link has to be
+                // told: without it, this is one of us being killed.
+                let r = self.remote.as_ref().filter(|(r, _)| r.link.is_some());
+                if r.is_some() && self.cfg.talk.is_some() {
+                    let _ = stdin.write_all(&[mellifer_keep::link::TALK_END]).await;
+                    let _ = stdin.flush().await;
+                }
             }
             let deadline = self.signal_at;
             let accept_stop = !self.out.stop_requested;
@@ -746,6 +1002,7 @@ impl Run {
                     }
                 }
                 Some(()) = self.stop_rx.recv(), if accept_stop => self.ask_stop(),
+                Some(s) = self.said_rx.recv() => self.hear(s),
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     self.signal_at = None;
                     let _ = self.stopper().stop_group();
@@ -756,6 +1013,9 @@ impl Run {
 
     /// Drain the remaining events and wait for the server to exit.
     pub async fn wait(mut self) -> Result<Outcome> {
+        if self.idle {
+            self.end();
+        }
         while self.next_event().await?.is_some() {}
         self.stdin = None;
         let status = match tokio::time::timeout(self.cfg.stop_grace, self.child.wait()).await {
@@ -821,7 +1081,7 @@ mod tests {
         assert_eq!(m, "thread/start");
         assert_eq!(p["approvalPolicy"], "never");
         assert_eq!(p["sandbox"], "workspace-write");
-        assert_eq!(p["cwd"], "/w");
+        assert!(p.get("cwd").is_none(), "codex would trust the folder");
         assert_eq!(p["developerInstructions"], "be a worker");
         assert_eq!(p["model"], "gpt-5-codex");
 
@@ -829,6 +1089,7 @@ mod tests {
         let (m, p) = c.thread_request();
         assert_eq!(m, "thread/resume");
         assert_eq!(p["threadId"], "thr_9");
+        assert_eq!(p["cwd"], "/w");
         assert_eq!(p["approvalPolicy"], "never");
         assert!(p.get("developerInstructions").is_none());
     }

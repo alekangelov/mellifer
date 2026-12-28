@@ -176,6 +176,8 @@ pub const ALL: &[Cmd] = &[
     cmd("folder.open", GENERAL, "Open a folder", "mod+o", |v, w, cx| v.open_folder(None, None, w, cx)).ready(live).icon("folder").words("project directory").unlisted(),
 
     cmd("chat.search", CHATS, "Search in all chats", "mod+shift+f", crate::pages::search::open).ready(live).icon("search").words("find text history"),
+    cmd("chat.earlier", CHATS, "Earlier chats of Claude and Codex", "g e", |v, _, cx| crate::pages::earlier::open(v, None, cx)).ready(live).icon("clock").words("history import old sessions resume bring in take out"),
+    cmd("start", GENERAL, "Getting started", "g n", |v, _, cx| v.go(Page::Start, cx)).ready(live).icon("checklist").words("install sign in agents find projects sample import first steps welcome"),
     cmd("chat.new", CHATS, "New chat", "c, mod+n", new_chat).icon("sessions").unlisted(),
     cmd("chat.write", CHATS, "Write a message", "mod+l, mod+shift+l", write).ready(live).icon("pencil").words("focus message box composer"),
     cmd("chat.stop", CHATS, "Stop the answer", "mod+.", stop).ready(|v| working(v).is_some()).icon("stop").words("cancel interrupt agent"),
@@ -211,6 +213,7 @@ pub const ALL: &[Cmd] = &[
 
     cmd("changes.open", CHANGES, "Read the changes", "d, mod+shift+g", |v, _, cx| changes::open(v, cx)).ready(changes::here).icon("diff").words("diff review files lines what it changed"),
     cmd("changes.beside", CHANGES, "Read the changes beside the chat", "shift+d", |v, _, cx| changes::open_beside(v, cx)).ready(changes::here).icon("diff").words("diff review pane split"),
+    cmd("changes.ship", CHANGES, "Commit, push and open a pull request", "shift+p", changes::open_ship).ready(changes::here).icon("arrow-up").words("pull request pr github push ship merge"),
     cmd("changes.next", CHANGES, "Next part", "j", |v, w, cx| changes::press(v, Do::Next, w, cx)).when(When::Changes).unlisted(),
     cmd("changes.prev", CHANGES, "Previous part", "k", |v, w, cx| changes::press(v, Do::Prev, w, cx)).when(When::Changes).unlisted(),
     cmd("changes.next_file", CHANGES, "Next file", "shift+j", |v, w, cx| changes::press(v, Do::NextFile, w, cx)).when(When::Changes).unlisted(),
@@ -231,12 +234,13 @@ pub const ALL: &[Cmd] = &[
     cmd("changes.page_up", CHANGES, "Scroll up a page", "pageup", |v, w, cx| changes::press(v, Do::PageUp, w, cx)).when(When::Changes).unlisted(),
 
     cmd("go.session", GO, "Sessions", "g c", |v, _, cx| v.go(Page::Session, cx)).icon("sessions").unlisted(),
+    cmd("go.board", GO, "Board", "g k", |v, _, cx| v.go(Page::Board, cx)).ready(live).icon("board").words("kanban lanes overview all chats goals"),
     cmd("go.boxes", GO, "Boxes", "g b", |v, _, cx| v.go(Page::Boxes, cx)).icon("boxes").unlisted(),
     cmd("go.usage", GO, "Usage", "g u", |v, _, cx| v.go(Page::Usage, cx)).icon("usage").unlisted(),
     cmd("go.prompts", GO, "Prompts", "g m", |v, _, cx| v.go(Page::Prompts, cx)).ready(live).icon("pencil").words("saved templates"),
     cmd("go.schedules", GO, "Schedules", "g h", |v, _, cx| v.go(Page::Schedules, cx)).ready(live).icon("clock").words("repeat every day cron timer"),
     cmd("go.team", GO, "Crews", "g t", |v, _, cx| v.go(Page::Team, cx)).icon("team").unlisted(),
-    cmd("go.project", GO, "Project board", "g p", |v, _, cx| v.go(Page::Project, cx)).crew().icon("layers").unlisted(),
+    cmd("go.project", GO, "Project view", "g p", |v, _, cx| v.go(Page::Project, cx)).crew().icon("layers").unlisted(),
     cmd("go.goals", GO, "Goals", "g o", |v, _, cx| v.go(Page::Goal, cx)).crew().icon("checklist").unlisted(),
     cmd("go.swarm", GO, "Swarm", "g w", |v, _, cx| v.go(Page::Swarm, cx)).crew().icon("swarm").unlisted(),
     cmd("go.tasks", GO, "Tasks", "g i", |v, _, cx| v.go(Page::Tasks, cx)).crew().icon("inbox").unlisted(),
@@ -637,7 +641,7 @@ fn defaults(c: &Cmd) -> Vec<Keys> {
 
 /// How long the second key of two may take.
 pub const NEXT_KEY: Duration = Duration::from_millis(900);
-const FILE: &str = "keys.json";
+pub const FILE: &str = "keys.json";
 
 pub struct State {
     /// By command, what the user changed. Ids this version doesn't know stay

@@ -9,19 +9,20 @@ use std::time::{Duration, Instant};
 
 use mellifer_core::agents::{built_in, id_for};
 use mellifer_core::remote::{REMOTE_PATH, printable, program_word};
-use mellifer_core::session::ChatOptions;
+use mellifer_core::session::{ChatMode, ChatOptions};
 use mellifer_core::{Agent, AgentHere, AgentInfo, BoxHost, How, OwnAgent, Session, SessionKind};
 use mellifer_protocol::agents::{
-    ANSWER, AgentOpenParams, AgentParams, AgentTest, AgentsParams, AnswerParams, LIST, OPEN,
-    REMOVE, SAVE, TEST,
+    ALLOWED, ALLOWED_STARTS, ANSWER, AgentOpenParams, AgentParams, AgentTest, AgentsParams,
+    AllowedParams, AnswerParams, FORGET, FORGET_STARTS, FolderParams, ForgetParams, LIST, OPEN,
+    REMOVE, SAVE, START, TEST,
 };
 use mellifer_protocol::{AgentOptions, ChatMessage, CommandInfo, ModelInfo, RpcError};
-use mellifer_runner_acp::{About, End, Error as RunError, Run, RunConfig};
+use mellifer_runner_acp::{About, End, Error as RunError, RunConfig};
 use mellifer_store::AgentSeen;
 use serde_json::Value;
 
 use crate::api::{R, ok, params};
-use crate::{Daemon, Error, Result, acp, boxes, chats};
+use crate::{Daemon, Error, Result, boxes, chats, gate};
 
 /// What was found on a box is good for this long.
 const KEEP: Duration = Duration::from_secs(60);
@@ -37,9 +38,20 @@ pub(crate) async fn handle(d: &Daemon, m: &str, p: &Value) -> Option<R> {
         REMOVE => answer(params(p).map(|p: AgentParams| remove(d, &p.id))),
         TEST => answer(test(d, p).await),
         OPEN => answer(params(p).map(|p| open(d, &p))),
-        ANSWER => {
-            answer(params(p).map(|p: AnswerParams| acp::answer(d, p.id, &p.question, &p.choice)))
+        ANSWER => answer(
+            params(p).map(|p: AnswerParams| match p.question.starts_with(START) {
+                true => gate::answer(d, p.id, p.goal, &p.question, &p.choice, &p.by),
+                false => crate::asks::answer(d, &p),
+            }),
+        ),
+        FORGET_STARTS => {
+            answer(params(p).map(|p: FolderParams| gate::forget(d, Path::new(&p.path))))
         }
+        ALLOWED_STARTS => {
+            answer(params(p).map(|p: FolderParams| gate::list(d, Path::new(&p.path))))
+        }
+        ALLOWED => answer(params(p).map(|p: AllowedParams| d.db(|s| s.allowed(p.project_id)))),
+        FORGET => answer(params(p).map(|p: ForgetParams| d.db(|s| s.forget_allowed(p.id)))),
         _ => return None,
     })
 }
@@ -74,6 +86,24 @@ pub(crate) fn of_chat(d: &Daemon, kind: SessionKind) -> Result<AgentInfo> {
         return bad(format!("{} only runs in a terminal.", info.name));
     }
     Ok(info)
+}
+
+/// What `kind` does here, or on a box, in a chat that is set to `mode`. The
+/// app hears the same from [`look`].
+pub(crate) fn fit(d: &Daemon, kind: SessionKind, on_box: bool, mode: ChatMode) -> ChatMode {
+    let Some(agent) = kind.agent() else {
+        return mode;
+    };
+    let mut can = agent.can();
+    if !on_box {
+        can.on_this_computer(agent, codex_waits(d));
+    }
+    can.fit(mode)
+}
+
+fn codex_waits(d: &Daemon) -> bool {
+    let order = std::sync::atomic::Ordering::Relaxed;
+    d.inner.codex_waits.load(order)
 }
 
 /// Only what can be stopped, continued and held in a sandbox works where
@@ -225,7 +255,10 @@ async fn look(d: &Daemon, infos: Vec<AgentInfo>, host: Option<&BoxHost>) -> Resu
             .collect::<mellifer_store::Result<Vec<_>>>()
     })?;
     let Some(host) = host else {
-        out.iter_mut().for_each(|a| find_here(d, a));
+        for a in &mut out {
+            find_here(d, a);
+            a.agent.can.on_this_computer(a.agent.id, codex_waits(d));
+        }
         return Ok(out);
     };
     let bins: Vec<String> = out
@@ -424,7 +457,7 @@ async fn probe(d: &Daemon, a: &AgentInfo, host: Option<&BoxHost>) -> Result<(End
     }
     cfg.name = a.name.clone();
     cfg.patience = Duration::from_secs(40);
-    let run = Run::spawn(&cfg).map_err(bad)?;
+    let run = gate::acp(d, &cfg).await?;
     let handle = run.handle();
     let out = run.wait().await.map_err(bad)?;
     handle.stop_group();

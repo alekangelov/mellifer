@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::SessionKind;
+use crate::session::ChatMode;
 
 /// The name of an agent that isn't built into the types.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -365,6 +366,34 @@ pub fn id_for(name: &str, taken: &[&str]) -> String {
     id
 }
 
+/// The one agent and place where "asks first" is of no use.
+pub const CANT_ASK: &str = "Codex can't ask first on Windows yet: what you allow never starts.";
+
+impl Can {
+    /// What `agent` can't do on this computer itself. On a box it can.
+    /// `windows`: this computer runs Windows. codex 0.179 waits there for
+    /// ever after a yes under its policy "untrusted", see docs/LESSONS.md.
+    pub fn on_this_computer(&mut self, agent: Agent, windows: bool) {
+        if windows && agent == Agent::Codex {
+            self.asks = false;
+            self.notes.push(CANT_ASK.into());
+        }
+    }
+
+    /// Can be told to ask first. One that was never asked may.
+    pub fn asks_first(&self) -> bool {
+        self.asks || !self.known
+    }
+
+    /// What it does when a chat is set to `mode`: never more than that.
+    pub fn fit(&self, mode: ChatMode) -> ChatMode {
+        match mode {
+            ChatMode::Ask if !self.asks_first() => ChatMode::Plan,
+            m => m,
+        }
+    }
+}
+
 pub const NO_SANDBOX: &str =
     "No sandbox: it runs with your rights, and only its own questions hold it back.";
 const NO_CREWS: &str = "Not for crews or a second look: nobody watches there, and Mellifer can't \
@@ -412,7 +441,7 @@ fn claude() -> AgentInfo {
             commands: true,
             resume: true,
             stop: true,
-            asks: false,
+            asks: true,
             sandbox: true,
             crew: true,
             lead: true,
@@ -655,6 +684,26 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_first_becomes_planning_and_nothing_looser() {
+        let on = |a: Agent, windows: Option<bool>| {
+            let mut can = a.can();
+            if let Some(w) = windows {
+                can.on_this_computer(a, w);
+            }
+            can.fit(ChatMode::Ask)
+        };
+        // A box runs Linux, whatever this computer runs.
+        for (agent, windows, does) in [
+            (Agent::Codex, Some(true), ChatMode::Plan),
+            (Agent::Codex, Some(false), ChatMode::Ask),
+            (Agent::Codex, None, ChatMode::Ask),
+            (Agent::Claude, Some(true), ChatMode::Ask),
+        ] {
+            assert_eq!(on(agent, windows), does, "{agent} {windows:?}");
+        }
+    }
 
     #[test]
     fn any_name_can_be_read() {

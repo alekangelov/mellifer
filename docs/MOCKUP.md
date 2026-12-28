@@ -70,6 +70,20 @@ take it yourself from prototype.html at 1440×900).
 5. **Status bar** along the bottom: `● 2 boxes online  2 working  4 need you  7 ports  $9.51 today`
    on the left; `melliferd 0.4.2 · gpu-box 41 ms · build-box 63 ms` on the right.
 
+## Board (not in the prototype)
+
+`app/src/pages/board.rs`: every chat and goal of all projects as one card. Rail, `G K`, the palette, "N working" in
+the status bar. `mellifer-app --demo --page board`.
+
+- **Lanes:** Needs you, Working, Ready to review, Done (the last 7 days). `core/src/board.rs` works them out from
+  the inbox's own list, so both always agree. Cards can't be dragged.
+- **Card:** state, title, agent (or the team icon for a goal), project and box, one line of why it is there, what
+  the tests said, then time, tasks, files and cost. What isn't known is left out.
+- **Clicks:** a card opens its chat, or the crew of its goal. Buttons: Answer, Try again, Resume, Raise, Stop,
+  Pause, Changes, Open PR, Mark as done. A question is answered in its chat, where all of it can be read, never
+  on the card. Right-click: the menu of the chat.
+- **Narrow:** a lane is never under 224px; the lanes scroll sideways.
+
 ## Changes (not in the prototype)
 
 `app/src/pages/changes/`, beside the demo's Review page. A tab of a chat, also beside it, or a page
@@ -92,9 +106,19 @@ for a goal. Opened by "N changes", under the last answer, the changes list, a go
   there are more than two; "More (14)" for those that aren't here, greyed. On the right the models and the
   effort, or "As it is set up", or what is missing and how to get it. A line when there is no sandbox.
 - **Marks:** ours, a letter in a tinted cell. Only Claude and Codex have their own.
+- **Still running: npm run dev** with **Stop** is a line above the box while something the agent started goes on after
+  its answer. While it answers, the line has no Stop: the one in the box stops all.
+- **What it may do** is a button beside the agent: "Can edit", "Asks first" (shield), "Plan only", each with a line in
+  its menu that says what it means for this agent. Anything but the first is tinted. Shift+Tab takes the next one.
+  Codex on Windows itself has no "Asks first". Where it is set all the same, a line above the box (shield) says why and
+  that it is on "Plan only".
 - **Menus** list five agents, then "More agents…".
-- **A question** stands above the message box: who wants what, the command or the diff as it is, what the agent
-  says about it, then "Allow once", "Allow for this chat" if offered, "Don't allow". White, like all that waits.
+- **A question** stands above the message box: who wants what and in which shell, the command or the diff as it is, what the agent
+  says about it, then "Allow once", "Always in this chat" and more if offered, "Don't allow", "No, and say why…". The folder and the
+  computer stand below the command, and for a build or test one line that it runs the project's own code. White, like all that waits. When it is longer than the card, "49 more lines below"
+  and "Show more" stand under it, and the yeses are pale until its end was on screen. In a low pane
+  the title scrolls too and that line moves beside the buttons. After an agent that died with a
+  message a line says so, with "Send it again".
 - **Costs** are left out where an agent doesn't tell them, never $0.00.
 - **Settings › Agents & models:** the default, then per computer or box what was found, what works with it
   and when it was used; one row opens to the program, version, what it can't do, Test and Sign in.

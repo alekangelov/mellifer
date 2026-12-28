@@ -121,6 +121,37 @@ Link-time optimisation was tried: programs about 4 % smaller, a much longer buil
 out from the noise. It is off. `panic = "abort"` is off for safety: one failed task must not end the service and
 every agent with it.
 
+## An agent that stays between messages (2026-12-27, fakes only)
+
+From sending to the agent having the message, with a pretend agent that starts in about a millisecond
+(`daemon/tests/talk.rs`, `how_long_a_message_takes`), Linux in WSL, while other builds ran on the PC: about 10 ms at
+best, both with a process for each message and with one that stays. On Windows, just as busy, 40 to 60 ms, both ways. **So nothing of our own became faster.** What a
+process that stays saves is the agent's own start and its reading of the session. That is not measured: the only
+real figures are the starts until the first screen above, 216 ms for `claude` and 302 ms for `codex`, and those are
+another way of starting. Time it with the real ones before saying anything about it.
+
+It costs memory while it waits: `claude` had 168 MB of its own at rest. That is why at most 3 stay.
+
+## Found, not done yet (2026-12-27)
+
+From reading the code, most useful first. Nothing here has been timed.
+
+- **Git holds up the answer:** the thread that reads a chat also runs up to five git calls every 5 s
+  (`app/src/live.rs`, `changes::load`), once for each pane, probably also in the tray. Give it a thread of its own.
+- **Git on the service's four threads:** `prepare_cwd` and `save_work` in `daemon/src/exec.rs` need `spawn_blocking`.
+- **Changes while an agent works:** each stored event starts the look at the folder again, about 12 git calls
+  (`look` in `daemon/src/review.rs`). Those starts also make edits show up soon, so measure both.
+- **Changes of a goal:** 9 git calls every 3 s for commits that can't change (`goal_place`).
+- **A key in the message box, the editor or a terminal** draws the whole window (`composer_changed`, `editor.rs`,
+  `tabs.rs`), and a focused editor does so at each blink. Use `redraw`.
+- **History tab** builds every row at each batch of words (`tabs.rs`). Use `uniform_list`.
+- **The model is copied whole** for each batch of words (`publish` and `poll` in `app/src/live.rs`). Use `Arc`.
+- **Merging** hashes each task's whole folder up to four times (`commit_all` in `crates/worktree`).
+- **The first frame is drawn twice:** the settings are read after the window opens (`app/src/pages/mod.rs`).
+- **Pictures are stored twice** in the database. It does get smaller now when chats are deleted (`store/src/shrink.rs`).
+
+The benchmark has no pictures, no big tool results and no big database, so it can't show any of that yet.
+
 ## What must not get worse
 
 Ordinary tests without a clock, so they don't fail on a slow machine:

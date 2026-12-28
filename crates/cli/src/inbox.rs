@@ -79,6 +79,7 @@ pub fn items(st: &StatusInfo, crew: Option<&str>, now: i64, days: u32) -> Res<Ve
 /// `resume`, which would resume every goal.
 fn command(i: &Item, crews: &[CrewView]) -> Option<String> {
     Some(match &i.next {
+        NextStep::AllowStart { .. } => "mellifer allow".into(),
         NextStep::Resume { goal_id } => format!("mellifer resume {goal_id}"),
         NextStep::RaiseBudget { goal_id, usd } => format!("mellifer budget {goal_id} {usd:.0}"),
         NextStep::OpenPr { url } => format!("open {url}"),

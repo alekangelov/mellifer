@@ -39,7 +39,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
     {
         let p = dir.join("claude");
         let text = format!(
-            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\necho '{init}'\n\
+            "#!/bin/sh\nl=; case \"$*\" in *--input-format*) while read -r l; do case \"$l\" in *'\"type\":\"user\"'*) break;; esac; done;; esac; set -- \"$* $l\"\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\necho '{init}'\n\
              case \"$*\" in *FAIL*) echo '{bad}'; exit 1;; esac\necho '{says}'\necho '{ok}'\n"
         );
         std::fs::write(&p, text).unwrap();
@@ -76,6 +76,8 @@ async fn env() -> Env {
         auto_ports: false,
     })
     .unwrap();
+    // The fake one ends after one answer: it must not pass for a ready one.
+    d.keep_ready(0, Duration::ZERO);
     let project = chats::add_project(&d, &folder.to_string_lossy(), None)
         .await
         .unwrap()

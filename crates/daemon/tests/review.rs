@@ -13,21 +13,43 @@ use mellifer_protocol::review::{Found, LineKind, Review, ReviewComment, method};
 use mellifer_store::NewCrew;
 use serde_json::{Value, json};
 
-/// Logs its arguments, writes a file it is told to with `WRITE`, and is done. A compiled program, because Windows can't
-/// pass a message of several lines to a `.cmd`.
+/// Logs its arguments, writes a file it is told to with `WRITE`, and waits for the next message, as
+/// the real one does: one that ends by itself can take the next message with it. A compiled program,
+/// because Windows can't pass a message of several lines to a `.cmd`.
 const FAKE: &str = r##"use std::io::Write;
-fn main() {
+fn answer(args: &[String]) {
     let log = std::env::current_exe().unwrap().with_file_name("args.log");
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     writeln!(f, "call {}", args.join(" ")).unwrap();
-    for a in &args {
+    for a in args {
         if let Some(name) = a.trim().strip_prefix("WRITE ") {
+            std::fs::write(name, "by the agent\n").unwrap();
+        }
+        // As the real one does it: its model speaks first, soon or after a while.
+        for (word, ms) in [("SOON ", 0), ("LATER ", 1500)] {
+            let Some(name) = a.trim().strip_prefix(word) else { continue };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            println!("{}", r#"{"type":"stream_event","event":{"type":"message_start"}}"#);
+            std::thread::sleep(std::time::Duration::from_millis(10));
             std::fs::write(name, "by the agent\n").unwrap();
         }
     }
     println!("{}", r#"{"type":"system","subtype":"init","session_id":"s1"}"#);
     println!("{}", r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","total_cost_usd":0.1}"#);
+}
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a.starts_with("--input-format")) {
+        return answer(&args);
+    }
+    // Each message comes as a line, and the input stays open.
+    for l in std::io::stdin().lines().map_while(Result::ok) {
+        let Some((_, t)) = l.split_once(r#""text":""#) else { continue };
+        let t = t.split(r#"","type""#).next().unwrap().split(r#""}"#).next().unwrap();
+        let mut args = args.clone();
+        args.push(t.replace("\\n", "\n"));
+        answer(&args);
+    }
 }
 "##;
 
@@ -135,7 +157,9 @@ impl Env {
 
     async fn settled(&self, chat: i64) {
         for _ in 0..800 {
-            if self.d.db(|s| s.session(chat)).unwrap().state != SessionState::Working {
+            let s = self.d.db(|s| s.session(chat)).unwrap();
+            if s.state != SessionState::Working {
+                assert_eq!(s.state, SessionState::Idle, "{:?}", s.error);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -436,6 +460,40 @@ async fn since_the_chat_began_and_since_its_last_message() {
     assert_eq!(names("base").await, "first.txt mine.txt second.txt");
     assert_eq!(names("chat").await, "first.txt second.txt");
     assert_eq!(names("answer").await, "second.txt");
+}
+
+/// An agent that is ready gets its message while git still notes how the
+/// folder is. What comes too late must not pass for how it was before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_comes_too_late_is_none() {
+    let mut e = Env::new(&[("a.txt", TEN)]);
+    let p = e.d.db(|s| Ok(s.session(e.chat)?.project_id)).unwrap();
+    e.d.wait_for_snapshots(Duration::from_secs(120));
+    e.d.snapshots_meanwhile();
+    let first = "WRITE 1.txt".into();
+    let s = chats::create(&e.d, p, SessionKind::Claude, ChatOptions::default(), first);
+    e.chat = s.unwrap().id;
+    e.settled(e.chat).await;
+    for (say, name, known) in [
+        ("LATER 2.txt", "2.txt", true),
+        ("SOON 3.txt", "3.txt", false),
+        ("LATER 4.txt", "4.txt", true),
+    ] {
+        while e.d.ready_agents().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        chats::send(&e.d, e.chat, say, false).unwrap();
+        e.settled(e.chat).await;
+        let r = e.look(json!({"since": "answer"})).await;
+        let names: Vec<&str> = r.files.iter().map(|f| &f.path[..]).collect();
+        match known {
+            true => assert_eq!((r.note, names), (None, vec![name])),
+            false => {
+                assert!(r.note.unwrap().contains("too long"), "{say}");
+                assert!(names.contains(&name) && names.len() > 1, "{names:?}");
+            }
+        }
+    }
 }
 
 fn seen_lines(r: &Review) -> Vec<u32> {

@@ -45,7 +45,7 @@ In **Agents & models**, choose **Add your own**. Give it a name and the command 
 
 ## Choices in a chat
 
-- **Can edit** or **Plan only.** Plan only reads and thinks, and leaves your files alone.
+- **Can edit**, **Asks first** or **Plan only.** Can edit lets the agent decide what it asks you. Asks first makes it ask before each change and each command. Codex can't do that on Windows yet, only on a box: there it plans instead. A server it starts in the background keeps running after its answer, with a Stop button above the message box. Plan only reads and thinks, and leaves your files alone.
 - **Model and effort**, from the list the agent itself offers.
 - **Ask both.** Claude and Codex answer the same question side by side, without editing. Keep the one you like.
 

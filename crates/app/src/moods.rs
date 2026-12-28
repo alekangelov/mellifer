@@ -42,7 +42,7 @@ pub(crate) fn at_work(now: &Now, plans: bool) -> Look {
         Mood::Sleep
     } else if let Some(to) = &now.moving {
         Mood::Move { back: to == HERE }
-    } else if now.away {
+    } else if now.away || now.unsent {
         Mood::Away
     } else if n > 1 {
         Mood::Swarm
@@ -296,6 +296,9 @@ pub(crate) fn sentence(now: &Now, who: &str) -> Option<String> {
     }
     if let Some(to) = &now.moving {
         return Some(format!("Moving to {to}"));
+    }
+    if now.unsent {
+        return Some("The box can't be reached. Your message goes out when it can".into());
     }
     if now.away {
         return Some(format!("Connection lost. {who} works on over there"));

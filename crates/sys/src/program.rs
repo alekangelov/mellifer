@@ -55,6 +55,29 @@ impl fmt::Display for Unusable {
 
 impl std::error::Error for Unusable {}
 
+/// The `PATH`, and after it where the agents' own installers put them: an
+/// agent installed a minute ago isn't on the `PATH` of what already runs.
+fn search() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let under = |var: &str, rest: &str| Some(PathBuf::from(std::env::var_os(var)?).join(rest));
+    let home = crate::user_home().map(|h| h.join(".local/bin"));
+    let more = match cfg!(windows) {
+        true => vec![
+            home,
+            under("LOCALAPPDATA", "Programs/OpenAI/Codex/bin"),
+            under("APPDATA", "npm"),
+        ],
+        false => vec![home],
+    };
+    for d in more.into_iter().flatten() {
+        if d.is_absolute() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
 /// What to start for `bin`: a name on the `PATH`, or a path. One that isn't
 /// found comes back as it is, and starting it says so.
 pub fn program(bin: &Path) -> Result<Program, Unusable> {
@@ -63,10 +86,13 @@ pub fn program(bin: &Path) -> Result<Program, Unusable> {
         first: Vec::new(),
     };
     if !cfg!(windows) {
-        return Ok(as_is(bin.into()));
+        // A bare name that is on the PATH is found there by the system too.
+        return Ok(as_is(match installed(bin) {
+            Some(Ok(at)) => at,
+            _ => bin.into(),
+        }));
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let dirs = search();
     let Some(found) = find(bin, &dirs) else {
         return Ok(as_is(bin.into()));
     };
@@ -79,8 +105,7 @@ pub fn program(bin: &Path) -> Result<Program, Unusable> {
 /// Where `bin` (a name, or a full path) is, without starting it. `None`: it
 /// isn't there. `Err`: it is, and can't be used.
 pub fn installed(bin: &Path) -> Option<Result<PathBuf, Unusable>> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let dirs = search();
     if cfg!(windows) {
         let at = find(bin, &dirs)?;
         return Some(match is_script(&at) {

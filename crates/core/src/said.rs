@@ -45,9 +45,13 @@ pub fn parts(e: &Value) -> Vec<Said> {
             }
             out.extend(trimmed(&e["text"]).map(Said::User));
         }
-        Some(BRANCHED | "mellifer_moved" | "mellifer_looked_over" | crate::asks::NOTE) => {
-            out.extend(trimmed(&e["text"]).map(Said::Note))
-        }
+        Some(
+            BRANCHED
+            | "mellifer_moved"
+            | "mellifer_looked_over"
+            | crate::asks::NOTE
+            | crate::history::IMPORTED,
+        ) => out.extend(trimmed(&e["text"]).map(Said::Note)),
         Some(crate::asks::ASKED) => {
             if let Ok(q) = serde_json::from_value::<crate::asks::Question>(e.clone()) {
                 out.push(Said::Note(q.words()));

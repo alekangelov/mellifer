@@ -11,8 +11,10 @@
 //! - a phone is let in with a one-time code from this computer's screen. It
 //!   then keeps a random token in a cookie, of which only a hash is stored.
 //!   Over Tailscale the token is good for that phone's address alone;
-//! - a page can send a message, stop an answer and start a chat. There is no
-//!   way from here to modes, settings, boxes, files, commands or schedules.
+//! - a page can send a message, stop an answer, start a chat and answer an
+//!   agent's question: "no", or "yes, this once" to what the page showed to the
+//!   last sign, and that only where what is sent is encrypted. There is no way
+//!   from here to modes, settings, boxes, files or schedules.
 //!   Do not add a general one: every form has its own arm in [`act`].
 //!
 //! The pages have no scripts. An answer is read while it is written because
@@ -220,6 +222,11 @@ pub fn set_addresses(d: &Daemon, a: Vec<Address>) {
 /// For tests: what tells this network from others, if that can be read.
 pub fn set_network(d: &Daemon, id: Option<&str>) {
     fake(d).get_or_insert_default().network = id.map(str::to_string);
+}
+
+/// Where phones find it, while they can.
+pub(crate) fn url(d: &Daemon) -> Option<String> {
+    now(d).url.clone()
 }
 
 pub fn view(d: &Daemon) -> Result<PhoneView> {
@@ -563,6 +570,9 @@ struct Who {
     id: Id,
     /// Goes with every form, and can't be told from outside.
     csrf: String,
+    /// It may say yes to a command: nobody else on the network can read, and
+    /// then use, what it sends.
+    may_allow: bool,
 }
 
 /// Whether a phone's token is good for a request like this one. An address on
@@ -611,6 +621,7 @@ fn who(d: &Daemon, site: &Site, from: IpAddr, r: &Request) -> Result<Option<Who>
     Ok(Some(Who {
         id: p.id,
         csrf: hex(&hash(&["mellifer form ", token])),
+        may_allow: site.way != Way::Lan,
     }))
 }
 
@@ -835,10 +846,13 @@ async fn connection(
                 .await?;
         }
         Some((id, who, nonce)) => {
+            use self::chat;
             head.push_str("Transfer-Encoding: chunked\r\n\r\n");
             out.send(head.as_bytes()).await?;
             out.chunk(&String::from_utf8_lossy(&reply.body)).await?;
-            let feed = pages::Feed::new(&nonce);
+            let made = chat(d, id).ok().flatten().map_or(0, |s| s.created_at);
+            let keys = pages::keys(&who.csrf, made);
+            let feed = pages::Feed::new(&nonce).asks(keys, who.may_allow);
             let whole = stream(d, id, &who, feed, &mut out, &mut input);
             timeout(STREAM_LIVES + PATIENCE, whole).await??;
             out.send(b"0\r\n\r\n").await?;
@@ -1084,7 +1098,32 @@ fn show(d: &Daemon, who: Who, path: &str) -> Result<Reply> {
     })
 }
 
-/// The three things a phone can do.
+/// Whether a page's answer is one that its question takes from a phone. `saw`
+/// is the mark of what the page showed.
+fn choice(
+    q: &mellifer_core::asks::Question,
+    say: &str,
+    saw: &str,
+    may_allow: bool,
+) -> Option<String> {
+    let o = mellifer_core::reach::offer(q);
+    match say {
+        "once" => {
+            let shown = o.seen().as_deref().map(mark)?;
+            o.once
+                .filter(|_| may_allow && same(shown.as_bytes(), saw.as_bytes()))
+        }
+        "no" => o.no,
+        _ => None,
+    }
+}
+
+/// What a page sends back to say what it showed.
+fn mark(whole: &str) -> String {
+    hex(&hash(&["mellifer saw ", whole]))
+}
+
+/// The four things a phone can do.
 fn act(d: &Daemon, who: &Who, path: &str, body: &str) -> Result<Reply> {
     let text = rules::field(body, "text").unwrap_or_default();
     let too_long = text.chars().count() > MAX_MESSAGE;
@@ -1126,6 +1165,32 @@ fn act(d: &Daemon, who: &Who, path: &str, body: &str) -> Result<Reply> {
                 say(Some(id), Some(e.to_string()), text);
             }
         }
+        "answer" => {
+            let f = |name| rules::field(body, name).unwrap_or_default();
+            let asked = f("q");
+            let all = crate::acp::questions(d);
+            let q = all.iter().find(|q| q.session == id && q.id == asked);
+            let error = match q {
+                None => Some("It doesn't wait for this answer any more.".into()),
+                Some(q) => match choice(q, &f("say"), &f("saw"), who.may_allow) {
+                    None => Some("This can only be answered on your computer.".into()),
+                    Some(c) => crate::acp::answer(d, id, &asked, &c)
+                        .and_then(|_| {
+                            d.db(|s| {
+                                s.add_audit(&format!(
+                                    "Answered from phone {}, in chat {id}",
+                                    who.id
+                                ))
+                            })
+                        })
+                        .err()
+                        .map(|e| e.to_string()),
+                },
+            };
+            if error.is_some() {
+                say(Some(id), error, String::new());
+            }
+        }
         "stop" => {
             let back: Vec<_> = chats::stop(d, id)
                 .into_iter()
@@ -1146,6 +1211,7 @@ fn begin(d: &Daemon, project: Id, kind: SessionKind, text: &str) -> Result<Sessi
     let set = d.db(|s| s.project_settings(project))?;
     let options = ChatOptions {
         model: set.model.filter(|_| set.agent == Some(kind)),
+        mode: pages::new_mode(d),
         ..Default::default()
     };
     chats::create(d, project, kind, options, ChatMessage::from(text))
@@ -1234,13 +1300,15 @@ fn next_part(
     let mut html = feed.events(&now.events);
     if !more {
         // The answer goes on last: what is written after it would be in it.
-        html.push_str(&feed.state(&now));
+        let mut asks = crate::acp::questions(d);
+        asks.retain(|q| q.session == id);
+        html.push_str(&feed.state(&now, &asks));
         html.push_str(&feed.writing(&now.partial));
     }
     let done = !more && !now.working;
     if done {
         let failed = chat(d, id)?.filter(|s| s.state == SessionState::Failed);
-        html.push_str(&feed.end(failed.and_then(|s| s.error), now.resumes_at));
+        html.push_str(&feed.end(failed.and_then(|s| s.error), now.resumes_at, &now.left));
     }
     Ok(Some(Part {
         feed,

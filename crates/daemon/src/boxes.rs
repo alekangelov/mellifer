@@ -130,11 +130,13 @@ pub fn remote_for(d: &Daemon, host: &BoxHost, cwd: &str) -> Remote {
         ssh_opts: opts(d),
         destination: host.destination.clone(),
         cwd: cwd.to_string(),
+        port: None,
         link: d.inner.cfg.box_link.as_ref().map(|bin| Link {
             bin: bin.clone(),
             helpers: mellifer_keep::link::helper_dir(),
             id: held_id("run"),
             again: false,
+            or_start: false,
         }),
     }
 }
@@ -619,22 +621,17 @@ pub async fn remove_worktree(d: &Daemon, w: &RemoteWorker, delete_branch: bool) 
     let _ = ssh_sh(d, &w.host, &format!("{script}; true"), STEP_TIMEOUT).await;
 }
 
-/// Runs a dead daemon left on boxes: SIGINT them now (never SIGTERM).
+/// Runs a dead daemon left on boxes: SIGINT them now (never SIGTERM). One that
+/// isn't certain to be the same program is left alone.
 pub async fn stop_orphans(d: &Daemon) {
     let Ok(orphans) = d.db(|s| s.remote_orphans()) else {
         return;
     };
-    for (run_id, box_name, pid) in orphans {
+    for (run_id, box_name, there) in orphans {
         if let Ok(Some(host)) = d.db(|s| s.box_by_name(&box_name)) {
-            let _ = ssh_sh(
-                d,
-                &host,
-                &format!("kill -INT {pid} 2>/dev/null; true"),
-                CHECK_TIMEOUT,
-            )
-            .await;
+            let _ = ssh_sh(d, &host, &there.stop_script(), CHECK_TIMEOUT).await;
         }
-        let _ = d.db(|s| s.set_remote_pid(run_id, None));
+        let _ = d.db(|s| s.set_remote_proc(run_id, None));
     }
 }
 
@@ -676,9 +673,11 @@ mod output_tests {
             c.arg("--version");
             c
         };
-        let wait = Duration::from_secs(20);
+        // Only for one that hangs: a busy computer can take over 20 s.
+        let wait = Duration::from_secs(300);
         let all = run_up_to(git(), Stdio::null(), wait, 1000).await;
-        assert!(all.code == Some(0) && all.stdout.starts_with("git version"));
+        assert_eq!(all.code, Some(0), "{}", all.stderr);
+        assert!(all.stdout.starts_with("git version"), "{}", all.stdout);
         let cut = run_up_to(git(), Stdio::null(), wait, 5).await;
         assert_eq!((cut.code, &cut.stdout[..]), (None, ""));
         assert!(cut.stderr.contains("more than it may"), "{}", cut.stderr);

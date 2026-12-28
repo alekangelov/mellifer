@@ -12,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use mellifer_sys::{UnixListener, UnixStream};
 
+use crate::homes::relay;
 use crate::{Daemon, Error, Result, api};
 
 /// Bind the socket, refusing if another daemon answers on it and removing a
@@ -45,18 +46,47 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+/// Who answers on a socket.
+#[derive(Clone)]
+pub enum To {
+    /// This service.
+    Here(Daemon),
+    /// The one on a box (`homes.rs`).
+    Home(relay::Home),
+}
+
+impl To {
+    /// One line for each line; `None` for a notification.
+    async fn answer(&self, line: &str) -> Option<String> {
+        let r = match self {
+            Self::Here(d) => handle_line(d, line).await?,
+            Self::Home(h) => relay::handle_line(h, line).await?,
+        };
+        let mut out = serde_json::to_string(&r).ok()?;
+        out.push('\n');
+        Some(out)
+    }
+
+    #[cfg(windows)]
+    fn over(&self) -> bool {
+        match self {
+            Self::Here(d) => *d.shutdown_requested().borrow(),
+            Self::Home(h) => h.is_over(),
+        }
+    }
+}
+
 /// tokio has no Unix sockets on Windows, so accepting and each connection get
 /// a thread. There are only ever a few: the app and the odd CLI call.
 #[cfg(windows)]
-pub async fn accept_loop(d: Daemon, l: UnixListener) {
+pub async fn accept_loop(to: To, l: UnixListener) {
     let rt = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
-        let stop = d.shutdown_requested();
-        while !*stop.borrow() {
+        while !to.over() {
             match l.accept() {
                 Ok((s, _)) => {
-                    let (d, rt) = (d.clone(), rt.clone());
-                    std::thread::spawn(move || serve_conn(&d, &rt, s));
+                    let (to, rt) = (to.clone(), rt.clone());
+                    std::thread::spawn(move || serve_conn(&to, &rt, s));
                 }
                 Err(e) => {
                     eprintln!("melliferd: accept failed: {e}");
@@ -69,7 +99,7 @@ pub async fn accept_loop(d: Daemon, l: UnixListener) {
 }
 
 #[cfg(windows)]
-fn serve_conn(d: &Daemon, rt: &tokio::runtime::Handle, s: UnixStream) {
+fn serve_conn(to: &To, rt: &tokio::runtime::Handle, s: UnixStream) {
     use std::io::{BufRead, Write};
     let Ok(mut w) = s.try_clone() else { return };
     for line in std::io::BufReader::new(s).lines() {
@@ -77,13 +107,9 @@ fn serve_conn(d: &Daemon, rt: &tokio::runtime::Handle, s: UnixStream) {
         if line.trim().is_empty() {
             continue;
         }
-        let Some(resp) = rt.block_on(handle_line(d, &line)) else {
+        let Some(out) = rt.block_on(to.answer(&line)) else {
             continue;
         };
-        let Ok(mut out) = serde_json::to_string(&resp) else {
-            break;
-        };
-        out.push('\n');
         if w.write_all(out.as_bytes()).is_err() {
             break;
         }
@@ -91,11 +117,11 @@ fn serve_conn(d: &Daemon, rt: &tokio::runtime::Handle, s: UnixStream) {
 }
 
 #[cfg(unix)]
-pub async fn accept_loop(d: Daemon, l: UnixListener) {
+pub async fn accept_loop(to: To, l: UnixListener) {
     loop {
         match l.accept().await {
             Ok((s, _)) => {
-                tokio::spawn(serve_conn(d.clone(), s));
+                tokio::spawn(serve_conn(to.clone(), s));
             }
             Err(e) => {
                 eprintln!("melliferd: accept failed: {e}");
@@ -131,20 +157,16 @@ pub async fn handle_line(d: &Daemon, line: &str) -> Option<Response> {
 }
 
 #[cfg(unix)]
-async fn serve_conn(d: Daemon, s: UnixStream) {
+async fn serve_conn(to: To, s: UnixStream) {
     let (r, mut w) = s.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
         }
-        let Some(resp) = handle_line(&d, &line).await else {
+        let Some(out) = to.answer(&line).await else {
             continue;
         };
-        let Ok(mut out) = serde_json::to_string(&resp) else {
-            break;
-        };
-        out.push('\n');
         if w.write_all(out.as_bytes()).await.is_err() {
             break;
         }

@@ -313,7 +313,13 @@ impl State {
             std::sync::Arc::make_mut(fleet).unread.retain(|e| !read(e));
         }
         // A chat counts once, however many questions it has.
-        let asking: HashSet<Id> = fleet.questions.iter().map(|q| q.session).collect();
+        let asking: HashSet<Id> = fleet
+            .questions
+            .iter()
+            // A goal that asks is paused, and counted as that.
+            .filter(|q| q.goal.is_none())
+            .map(|q| q.session)
+            .collect();
         let left = || {
             let all = fleet.unread.iter();
             all.filter(|e| !asking.contains(&e.session_id))
@@ -359,6 +365,8 @@ pub enum Target {
     Session(String),
     Url(String),
     Review,
+    /// The page with the goals, whose questions stand in their cards.
+    Goals,
 }
 
 pub fn target(m: &Model, i: &Item) -> Target {
@@ -368,6 +376,7 @@ pub fn target(m: &Model, i: &Item) -> Target {
         ReadLogs { run_id } => Target::Session(format!("run:{run_id}")),
         OpenPr { url } => Target::Url(url.clone()),
         ReviewBranch { .. } => Target::Review,
+        AllowStart { .. } => Target::Goals,
         Resume { goal_id } | RaiseBudget { goal_id, .. } => {
             Target::Session(goal_place(m, *goal_id))
         }
@@ -401,8 +410,10 @@ pub fn open(v: &mut MainView, t: Target, cx: &mut Context<MainView>) {
             v.select(key, cx);
         }
         Target::Session(_) => {}
-        Target::Url(u) => cx.open_url(&u),
+        // From the service, and in the window of a box from there.
+        Target::Url(u) => crate::pages::open_web_url(&u, cx),
         Target::Review => v.go(Page::Review, cx),
+        Target::Goals => v.go(Page::Goal, cx),
     }
 }
 
@@ -430,6 +441,14 @@ pub fn start(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) 
         }
     })
     .detach();
+}
+
+impl State {
+    /// Has the user not been in this window for so long?
+    pub fn gone_for(&self, long: Duration) -> bool {
+        let still = |t: Instant| t.elapsed() > long;
+        !self.active && self.touched.is_none_or(still)
+    }
 }
 
 /// Ask the service what happened while the user was away.
@@ -562,6 +581,15 @@ fn mark_seen(v: &mut MainView, id: Id, end: Id) {
         params: json!({"id": id, "end": end}),
     });
     v.away.settle(&mut v.model);
+}
+
+/// Chat `id` counts as looked at.
+pub fn see(v: &mut MainView, id: Id) {
+    let unread = v.model.fleet.iter().flat_map(|f| &f.unread);
+    let end = unread.filter(|e| e.session_id == id).map(|e| e.id).max();
+    if let Some(end) = end {
+        mark_seen(v, id, end);
+    }
 }
 
 /// Every unread chat counts as looked at.
@@ -1021,17 +1049,18 @@ pub fn service_button(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .bg(mellifer_ui::selected())
         .hover(|s| s.bg(mellifer_ui::pressed()))
         .cursor_pointer()
-        .tooltip(crate::view::tip(if stuck {
-            "Ends the stuck one. Agents that work on this computer stop"
-        } else {
-            "Your chats and what you typed stay"
+        .tooltip(crate::view::tip(match crate::home::here() {
+            // It may well be fine there, and this computer offline.
+            Some(_) => "What works there goes on",
+            None if stuck => "Ends the stuck one. Agents that work on this computer stop",
+            None => "Your chats and what you typed stay",
         }))
         .child(
             text(
-                if stuck {
-                    "Restart it"
-                } else {
-                    "Start it again"
+                match crate::home::here() {
+                    Some(_) => "Try again",
+                    None if stuck => "Restart it",
+                    None => "Start it again",
                 },
                 12.,
                 INK,

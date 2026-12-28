@@ -1,0 +1,6 @@
+# The public halves of the keys that sign our releases, one a line, as
+# `mellifer-release new-key` prints them. A build takes an update only if one of
+# these signed it. While there is none, a build doesn't look for updates at all.
+#
+# To change keys: add the new one here, release once more signed with the old
+# one, then sign with the new one. See docs/RELEASE.md.

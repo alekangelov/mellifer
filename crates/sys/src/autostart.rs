@@ -9,7 +9,7 @@ const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start `app` at sign-in, or stop doing so.
 pub fn start_at_login(app: &Path, on: bool) -> io::Result<()> {
-    change(RUN, "Mellifer", app, on)
+    change(RUN, crate::product::NAME, app, on)
 }
 
 #[cfg(windows)]

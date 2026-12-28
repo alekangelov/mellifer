@@ -288,11 +288,16 @@ impl MainView {
     // ------------------------------------------------------------- commands
 
     /// The terminal that command `name` of `project` has, if it is open.
+    /// One in the copy of the chat in front is not the one in the folder.
     fn command_terminal(&self, project: Id, name: &str) -> Option<String> {
         let p = self.project_view(project)?;
+        let copy = self.copy_in_front(project).map(|(_, c)| c);
+        let name = &copy.map_or(name.to_string(), |c| c.named(name));
+        let copy = copy.map(|c| &c.id);
         p.sessions
             .iter()
-            .filter(|s| !s.kind.is_chat() && s.title == name)
+            .filter(|s| !s.kind.is_chat() && s.title == *name)
+            .filter(|s| s.copy.as_ref().map(|c| &c.id) == copy)
             .map(|s| session_key(s.id, s.kind))
             .rfind(|k| !self.toasts.removals.hides(k))
     }
@@ -381,9 +386,12 @@ impl MainView {
             self.type_when_ready(key, command.command, cx);
             return;
         }
+        let copy = self.copy_in_front(project);
+        let title = copy.map_or(command.name.clone(), |(_, c)| c.named(&command.name));
+        let beside = copy.map(|(id, _)| id);
         self.act_then(
             main_method::SESSION_CREATE,
-            json!({"project_id": project, "kind": SessionKind::Terminal}),
+            json!({"project_id": project, "kind": SessionKind::Terminal, "beside": beside}),
             "terminal",
             None,
             move |this, v, _, cx| {
@@ -391,7 +399,7 @@ impl MainView {
                 let key = session_key(id, SessionKind::Terminal);
                 this.act(
                     main_method::SESSION_RENAME,
-                    json!({"id": id, "text": command.name}),
+                    json!({"id": id, "text": title}),
                     "session",
                     |_| None,
                     cx,
@@ -571,6 +579,18 @@ impl MainView {
             };
             small("read-changes", "diff", "Read what it changed").on_click(cx.listener(read))
         });
+        let last = ix + 1 == s.feed.len();
+        let ship = (last && crate::pages::changes::here(self)).then(|| {
+            let open = |v: &mut Self, _: &ClickEvent, w: &mut Window, cx: &mut Context<Self>| {
+                crate::pages::changes::open_ship(v, w, cx)
+            };
+            small(
+                "ship-changes",
+                "arrow-up",
+                "Commit, push and open a pull request",
+            )
+            .on_click(cx.listener(open))
+        });
         Some(
             div()
                 .flex()
@@ -581,7 +601,8 @@ impl MainView {
                     small("branch", "branch", "New chat from here. This one stays")
                         .on_click(branch),
                 )
-                .children(changes),
+                .children(changes)
+                .children(ship),
         )
     }
 

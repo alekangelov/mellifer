@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mellifer_core::stop::{BUDGET_NOTE, CONFLICT_NOTE, PROOF_NOTE};
 use mellifer_core::{Agent, Goal, GoalStatus, Run, RunKind, RunStatus, is_repair, stop};
@@ -179,6 +179,10 @@ const BOTH: &str = if cfg!(windows) {
     "grep one shared.txt && grep two shared.txt"
 };
 
+/// A goal nothing happens to for this long hangs. Not a limit for the whole
+/// goal: on a full disk queue one write alone took 160 s.
+const STUCK: Duration = Duration::from_secs(300);
+
 struct Env {
     tmp: tempfile::TempDir,
     repo: PathBuf,
@@ -288,18 +292,26 @@ impl Env {
     }
 
     async fn until(&self, want: GoalStatus) {
-        for _ in 0..1200 {
-            let st = self.goal().status;
-            if st == want {
-                return;
+        // Never by way of a failure that wasn't expected.
+        let over = [want, GoalStatus::Failed, GoalStatus::Done];
+        let g = self.when(|g| over.contains(&g.status)).await;
+        assert_eq!(g.status, want, "{g:?}\n{}", self.said());
+    }
+
+    async fn when(&self, ok: impl Fn(&Goal) -> bool) -> Goal {
+        let mut last = (String::new(), Instant::now());
+        loop {
+            let g = self.goal();
+            if ok(&g) {
+                return g;
             }
-            // Never by way of a failure that wasn't expected.
-            if st == GoalStatus::Failed || st == GoalStatus::Done {
-                break;
+            let now = format!("{g:?}\n{:?}\n{}", self.runs(), self.said());
+            if now != last.0 {
+                last = (now, Instant::now());
             }
+            assert!(last.1.elapsed() < STUCK, "it hangs: {}", last.0);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("not {want}: {:?}\n{}", self.goal(), self.said());
     }
 
     async fn end(&self, srv: tokio::task::JoinHandle<()>) {
@@ -746,12 +758,7 @@ async fn trying_again_does_not_go_past_the_budget() {
 async fn a_budget_lowered_below_the_cost_pauses_the_goal() {
     let e = Env::new(&["wait"], "", "");
     let srv = e.start(5.0);
-    for _ in 0..600 {
-        if !e.read("tasks.log").is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    e.when(|_| !e.read("tasks.log").is_empty()).await;
     e.call(method::GOAL_BUDGET, json!({"goal_id": 1, "usd": 0.05}));
     let g = e.goal();
     assert_eq!(g.status, GoalStatus::Paused);
@@ -801,12 +808,8 @@ async fn finished_work_that_cannot_be_committed_is_not_paid_for_again() {
         // The first time round nothing was put right.
         let before = e.said().matches("could not be saved").count();
         e.resume();
-        for _ in 0..200 {
-            if e.said().matches("could not be saved").count() > before {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        e.when(|_| e.said().matches("could not be saved").count() > before)
+            .await;
     }
     std::fs::remove_dir_all(folder.join("sub/.git")).unwrap();
     e.resume();
@@ -870,12 +873,8 @@ async fn commits_on_the_goal_branch_survive_every_rebuild() {
     commit_on_goal(&e, "own.txt", "own\n", &[]);
     // A repair from there, which fails the tests too.
     e.resume();
-    for _ in 0..1200 {
-        if e.repairs().len() == 2 && e.goal().status == GoalStatus::Failed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    e.when(|g| e.repairs().len() == 2 && g.status == GoalStatus::Failed)
+        .await;
     let has_it = || git(&e.repo, &["show", "mellifer/goal-1-goal:own.txt"]);
     assert_eq!(has_it(), "own");
     // Another commit, and a changed task: now everything is merged anew.
@@ -884,12 +883,8 @@ async fn commits_on_the_goal_branch_survive_every_rebuild() {
     std::fs::write(task.join("mine.txt"), "mine\n").unwrap();
     e.resume();
     // The third repair is wrong again, the fourth is right.
-    for _ in 0..1200 {
-        if e.repairs().len() == 3 && e.goal().status == GoalStatus::Failed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    e.when(|g| e.repairs().len() == 3 && g.status == GoalStatus::Failed)
+        .await;
     e.resume();
     e.until(GoalStatus::Done).await;
     for (f, want) in [

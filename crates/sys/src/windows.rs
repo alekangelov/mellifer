@@ -26,9 +26,9 @@ use windows_sys::Win32::System::Power::{
     SetThreadExecutionState,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    SetEvent, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, IsWindowVisible, SW_HIDE, SW_SHOW,
@@ -51,6 +51,25 @@ pub fn free_space(dir: &std::path::Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
+pub fn idle() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `last` says its own size and outlives the call.
+    let now = unsafe {
+        if GetLastInputInfo(&mut last) == 0 {
+            return None;
+        }
+        GetTickCount()
+    };
+    // Both start again at 0 after 49 days.
+    let ms = now.wrapping_sub(last.dwTime);
+    Some(std::time::Duration::from_millis(ms.into()))
+}
+
 /// Hide a window of ours, also from the taskbar.
 pub fn hide_window(hwnd: isize) {
     // SAFETY: a stale handle only makes the call fail.
@@ -64,6 +83,12 @@ pub fn in_front(hwnd: isize) -> bool {
     unsafe { GetForegroundWindow() == hwnd as _ && IsWindowVisible(hwnd as _) != 0 }
 }
 
+/// Is it on screen or on the taskbar, not hidden?
+pub fn is_shown(hwnd: isize) -> bool {
+    // SAFETY: as above.
+    unsafe { IsWindowVisible(hwnd as _) != 0 }
+}
+
 /// Show a window [`hide_window`] hid.
 pub fn show_window(hwnd: isize) {
     // SAFETY: as above.
@@ -75,28 +100,108 @@ static AGAIN: OnceLock<usize> = OnceLock::new();
 
 /// Whether this is the first app with this `name` in the user's session. If
 /// not, the first one is told (see [`started_again`]) and this one should
-/// leave.
+/// leave. One that is just ending still has the name for some seconds and
+/// takes no notice: then this one waits for it.
 pub fn first_instance(name: &str) -> bool {
+    first_within(name, std::time::Duration::from_secs(12))
+}
+
+fn first_within(name: &str, at_most: std::time::Duration) -> bool {
     let wide: Vec<u16> = format!("Local\\mellifer-app-{name}")
         .encode_utf16()
         .chain([0])
         .collect();
-    // SAFETY: `wide` ends in a NUL and outlives the call.
-    unsafe {
-        let h = CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr());
-        if h.is_null() {
-            return true;
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+    let end = std::time::Instant::now() + at_most;
+    let mut told = false;
+    loop {
+        // SAFETY: `wide` ends in a NUL and outlives the call; the handle is
+        // checked, and closed unless we keep it.
+        unsafe {
+            let h = CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr());
+            if h.is_null() {
+                return true;
+            }
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                let _ = AGAIN.set(h as usize);
+                let quit = CreateEventW(std::ptr::null(), 0, 0, quit_event(name).as_ptr());
+                if !quit.is_null() {
+                    let _ = QUIT.set(quit as usize);
+                }
+                return true;
+            }
+            // It resets the event when it notices.
+            if told && WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                CloseHandle(h);
+                return false;
+            }
             // We were just started by the user, so we may pass the focus on.
             AllowSetForegroundWindow(ASFW_ANY);
             SetEvent(h);
+            told = true;
+            // Not held while we wait, or the name would never be free.
             CloseHandle(h);
+        }
+        if std::time::Instant::now() > end {
             return false;
         }
-        let _ = AGAIN.set(h as usize);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// Set when somebody asks the app with this `name` to end: an update, or the
+/// uninstaller.
+static QUIT: OnceLock<usize> = OnceLock::new();
+
+fn quit_event(name: &str) -> Vec<u16> {
+    let name = format!("Local\\mellifer-quit-{name}");
+    name.encode_utf16().chain([0]).collect()
+}
+
+/// Ask the app with this `name` to end. False if none runs, or it is too old
+/// to listen.
+pub fn ask_to_quit(name: &str) -> bool {
+    let wide = quit_event(name);
+    // SAFETY: `wide` ends in a NUL; the handle is checked and closed.
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        AllowSetForegroundWindow(ASFW_ANY);
+        SetEvent(h);
+        CloseHandle(h);
     }
     true
+}
+
+/// Does an app with this `name` run that [`ask_to_quit`] reaches?
+pub fn app_listens(name: &str) -> bool {
+    let wide = quit_event(name);
+    // SAFETY: as above.
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+        if !h.is_null() {
+            CloseHandle(h);
+        }
+        !h.is_null()
+    }
+}
+
+/// Somebody asked us to end since the last call.
+pub fn quit_asked() -> bool {
+    // SAFETY: the handle stays open as long as the process.
+    QUIT.get()
+        .is_some_and(|h| unsafe { WaitForSingleObject(*h as HANDLE, 0) } == WAIT_OBJECT_0)
+}
+
+/// Ctrl-C is for the program we wait for, not for us.
+pub fn leave_ctrl_c() {
+    unsafe extern "system" fn taken(_: u32) -> i32 {
+        1
+    }
+    // SAFETY: the handler touches nothing. A handler isn't inherited, unlike
+    // the flag that ignores Ctrl-C.
+    unsafe { SetConsoleCtrlHandler(Some(taken), 1) };
 }
 
 /// The app was started again since the last call.
@@ -282,6 +387,46 @@ pub fn program_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
+pub fn born(pid: u32) -> io::Result<Option<String>> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let none = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut born, mut a, mut b, mut c) = (none, none, none, none);
+    // SAFETY: the handle is checked and closed, and the times are ours.
+    unsafe {
+        let p = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if p.is_null() {
+            return match GetLastError() {
+                ERROR_INVALID_PARAMETER => Ok(None),
+                e => Err(io::Error::from_raw_os_error(e as i32)),
+            };
+        }
+        // One that is over stays while somebody has a handle to it.
+        let over = WaitForSingleObject(p, 0) == WAIT_OBJECT_0;
+        let r = check(GetProcessTimes(
+            p,
+            &raw mut born,
+            &raw mut a,
+            &raw mut b,
+            &raw mut c,
+        ));
+        CloseHandle(p);
+        if over {
+            return Ok(None);
+        }
+        r?;
+    }
+    let at = u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime);
+    Ok(Some(at.to_string()))
+}
+
 /// True once it is gone.
 pub fn end(pid: u32) -> io::Result<bool> {
     // SAFETY: the handle is checked and closed.
@@ -332,5 +477,47 @@ impl KeepAwake {
             })
             .ok()?;
         Some(KeepAwake { _stop: tx })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn event(name: &str) -> usize {
+        let wide = format!("Local\\mellifer-app-{name}\0");
+        let wide: Vec<u16> = wide.encode_utf16().collect();
+        // SAFETY: `wide` ends in a NUL and outlives the call.
+        unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) as usize }
+    }
+
+    #[test]
+    fn an_app_that_is_just_ending_is_waited_for() {
+        let name = format!("test-{}", std::process::id());
+        let h = event(&name);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            // SAFETY: ours, and closed once.
+            unsafe { CloseHandle(h as HANDLE) };
+        });
+        assert!(first_instance(&name), "it is gone after a moment");
+
+        // One that lives notices, and it is the only one.
+        let name = format!("{name}-2");
+        let h = event(&name);
+        std::thread::spawn(move || {
+            // SAFETY: open as long as the process.
+            unsafe { WaitForSingleObject(h as HANDLE, 5000) };
+        });
+        let t = Instant::now();
+        assert!(!first_instance(&name));
+        assert!(t.elapsed() < Duration::from_secs(3));
+
+        // One that hangs has it too, and we don't wait forever.
+        let name = format!("{name}-3");
+        let _h = event(&name);
+        assert!(!first_within(&name, Duration::from_millis(500)));
     }
 }

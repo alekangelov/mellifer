@@ -12,21 +12,20 @@
 //! `workspace-write` sandbox.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use mellifer_core::activity::Tracker;
-use mellifer_core::remote::{LINK_EVENT, shell_quote};
-use mellifer_core::session::{ChatMode, ChatOptions};
-use mellifer_core::{Agent, How, Id, Project, Session, SessionKind, SessionState};
+use mellifer_core::remote::{LINK_EVENT, Remote, shell_quote};
+use mellifer_core::session::ChatOptions;
+use mellifer_core::{How, Id, Project, Session, SessionKind, SessionState};
+use mellifer_protocol::copies::NewCopy;
 use mellifer_protocol::{
     ChatMessage, EventView, Now, ProjectView, SessionFeed, USER_MESSAGE, Waiting,
 };
-use mellifer_runner_claude::{Event, Run as ClaudeRun, RunConfig, text_delta};
-use mellifer_runner_codex as codex;
 
 use crate::acp::Ended;
-use crate::{Daemon, Error, Result, Stopper, attach, boxes, ends, exec, limits};
+use crate::late::or_stopped;
+use crate::{Daemon, Error, Result, Stopper, attach, boxes, ends, limits, talk};
 
 const NEW_CHAT: &str = "New chat";
 
@@ -35,12 +34,16 @@ const NEW_CHAT: &str = "New chat";
 pub(crate) struct LiveChat {
     pub(crate) stopper: Option<Stopper>,
     stop_requested: bool,
+    /// Only for the next message: the agent is to have this one.
+    pub(crate) makes_room: bool,
     /// The answer's text since the last stored event.
     pub(crate) partial: String,
     /// What the agent does.
     pub(crate) now: Tracker,
     /// What it asks the user, oldest first.
     pub(crate) questions: Vec<mellifer_core::asks::Question>,
+    /// How the answers to those of claude and codex get there.
+    pub(crate) open: Vec<crate::asks::Open>,
     /// Messages to send when this answer is done.
     waiting: VecDeque<Waiting>,
     /// The last [`Waiting::n`] given out.
@@ -48,16 +51,23 @@ pub(crate) struct LiveChat {
     pub box_name: Option<String>,
     /// The connection to its box is gone.
     away: bool,
+    /// The box hasn't been reached with the message yet.
+    pub(crate) unsent: bool,
+    /// Stopped for an update, and the next service tells it to go on.
+    goes_on: bool,
     /// Where it is being moved to.
     moving: Option<String>,
     /// Nothing is being written: the move can begin.
     parked: bool,
     /// The plan's usage limit ended this answer: when it is back.
-    limited: Option<i64>,
+    pub(crate) limited: Option<i64>,
     /// The user stopped it while it was being moved.
     stay_quiet: bool,
     /// Cut off for a move that came to nothing: it is to go on.
     go_on: bool,
+    /// Only finds out what an agent on a box has running, which rested when
+    /// the last service ended. Nobody waits for an answer.
+    rests: bool,
 }
 
 /// In the same place as [`Held`]: the plan's limit is used up, and the chat
@@ -120,10 +130,22 @@ pub(crate) struct Held {
     after_seq: i64,
     /// It was told to stop, which it may not have heard.
     #[serde(default)]
-    stopped: bool,
+    pub(crate) stopped: bool,
+    /// The box has it.
+    #[serde(default)]
+    taken: bool,
+    /// The box leaves a mark when it is over, so it can tell what was never
+    /// there. Those of older versions didn't.
+    #[serde(default)]
+    marks: bool,
+    /// Its answers are over. It is there for what it left running, or ends.
+    #[serde(default)]
+    pub(crate) rest: bool,
     /// The lines that an agent got which is answered as it goes.
     #[serde(default)]
     pub(crate) sent: Vec<String>,
+    #[serde(default)]
+    how: talk::How,
 }
 
 pub(crate) fn live(
@@ -197,10 +219,17 @@ pub async fn add_project(d: &Daemon, path: &str, box_name: Option<&str>) -> Resu
 
 /// Forget a project and its chats; its folder stays as it is.
 pub fn remove_project(d: &Daemon, id: Id) -> Result<()> {
-    let busy = d
-        .db(|s| s.sessions())?
-        .iter()
-        .any(|s| s.project_id == id && live(d).contains_key(&s.id));
+    let mut all = d.db(|s| s.sessions())?;
+    all.retain(|s| s.project_id == id);
+    let copy = |s: &&Session| s.copy.as_ref().is_some_and(|c| c.is_ready());
+    if let Some(s) = all.iter().find(copy) {
+        return Err(Error::Invalid(format!(
+            "The chat “{}” has its own copy of this project. Keep its work as a branch or delete \
+             the copy first.",
+            s.title
+        )));
+    }
+    let busy = all.iter().any(|s| live(d).contains_key(&s.id));
     if busy {
         return Err(Error::Invalid(
             "a chat in this project is still answering; stop it first".into(),
@@ -216,8 +245,10 @@ pub fn remove_project(d: &Daemon, id: Id) -> Result<()> {
         Ok(r)
     })?;
     for c in chats {
+        crate::warm::forget(d, c);
         crate::snapshots::forget(d, c, project.clone(), false);
     }
+    crate::history::tidy_soon(d);
     Ok(())
 }
 
@@ -234,20 +265,41 @@ pub fn create(
     options: ChatOptions,
     first: ChatMessage,
 ) -> Result<Session> {
+    create_in(d, project, kind, options, first, None, None)
+}
+
+/// The same, with a copy of the project of its own (see `copies.rs`).
+pub fn create_in(
+    d: &Daemon,
+    project: Id,
+    kind: SessionKind,
+    options: ChatOptions,
+    first: ChatMessage,
+    copy: Option<NewCopy>,
+    beside: Option<Id>,
+) -> Result<Session> {
     options.check().map_err(Error::Invalid)?;
     if kind.is_chat() {
         crate::agents::of_chat(d, kind)?;
     }
+    let place = match beside.filter(|_| !kind.is_chat()) {
+        Some(id) => crate::copies::beside(d, project, id)?,
+        None => None,
+    };
     let title = match kind {
         SessionKind::Terminal => {
             let n = d
                 .db(|s| s.sessions())?
                 .iter()
                 .filter(|s| s.project_id == project)
-                .filter_map(|s| s.title.strip_prefix("terminal ")?.parse::<u32>().ok())
+                .filter_map(|s| {
+                    let n = s.title.strip_prefix("terminal ")?;
+                    n.split(' ').next()?.parse::<u32>().ok()
+                })
                 .max()
                 .unwrap_or(0);
-            format!("terminal {}", n + 1)
+            let name = format!("terminal {}", n + 1);
+            place.as_ref().map_or(name.clone(), |c| c.named(&name))
         }
         _ if !is_empty(&first) => attach::title(&first),
         _ => NEW_CHAT.to_string(),
@@ -258,6 +310,9 @@ pub fn create(
         if kind.is_chat() {
             let i = s.project_settings(project)?.instructions;
             s.set_instructions(x.id, Some(i.as_str()).filter(|i| !i.is_empty()))?;
+            s.set_copy(x.id, copy.map(crate::copies::pending).as_ref())?;
+        } else {
+            s.set_copy(x.id, place.as_ref())?;
         }
         s.session(x.id)
     })?;
@@ -281,11 +336,7 @@ pub fn send(d: &Daemon, id: Id, message: impl Into<ChatMessage>, now: bool) -> R
     if is_empty(&message) {
         return Err(Error::Invalid("the message is empty".into()));
     }
-    let (session, project) = d.db(|s| {
-        let x = s.session(id)?;
-        let p = s.project(x.project_id)?;
-        Ok((x, p))
-    })?;
+    let (session, project) = d.db(|s| Ok((s.session(id)?, s.workplace(id)?)))?;
     if !session.kind.is_chat() {
         return Err(Error::Invalid("a terminal takes no messages".into()));
     }
@@ -307,6 +358,7 @@ pub fn send(d: &Daemon, id: Id, message: impl Into<ChatMessage>, now: bool) -> R
         }
     }
     d.db(|s| {
+        s.import_kept(id)?;
         if !chats.contains_key(&id) {
             s.append_session_event(id, &said(&message), 0.0)?;
         }
@@ -325,6 +377,7 @@ pub fn send(d: &Daemon, id: Id, message: impl Into<ChatMessage>, now: bool) -> R
         };
         if now {
             l.waiting.push_front(w);
+            l.makes_room |= !l.stop_requested;
             l.interrupt();
         } else {
             l.waiting.push_back(w);
@@ -337,14 +390,62 @@ pub fn send(d: &Daemon, id: Id, message: impl Into<ChatMessage>, now: bool) -> R
                 ..Default::default()
             },
         );
-        tokio::spawn(answer(d.clone(), id, project, message, None));
+        tokio::spawn(answer(d.clone(), id, project, message, None, None));
     }
     drop(chats);
     d.wake();
     d.db(|s| s.session(id))
 }
 
+/// The agent of chat `id` does something by itself, about what it left
+/// running. Err: the chat is at work already.
+pub(crate) fn goes_on(
+    d: &Daemon,
+    id: Id,
+    r: crate::warm::Ready,
+) -> std::result::Result<(), Box<crate::warm::Ready>> {
+    let mut chats = live(d);
+    let project = d.db(|s| {
+        let p = s.workplace(id)?;
+        s.set_session_state(id, SessionState::Working, None)?;
+        Ok(p)
+    });
+    let (false, Ok(project)) = (chats.contains_key(&id), project) else {
+        return Err(Box::new(r));
+    };
+    let l = LiveChat {
+        box_name: project.box_name.clone(),
+        ..Default::default()
+    };
+    chats.insert(id, l);
+    drop(chats);
+    d.wake();
+    tokio::spawn(answer(d.clone(), id, project, GO_ON.into(), None, Some(r)));
+    Ok(())
+}
+
 impl LiveChat {
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// Its agent can wait for the next message.
+    pub(crate) fn may_stay(&self) -> bool {
+        !self.stop_requested && !self.goes_on && self.moving.is_none()
+    }
+
+    /// Stopped, and on a box: whether there is a connection to it. Not while
+    /// it is moved: the move waits for the agent itself.
+    pub(crate) fn stops_on_box(&self) -> Option<bool> {
+        let stops = self.stop_requested && self.moving.is_none() && self.box_name.is_some();
+        stops.then_some(self.away || self.unsent)
+    }
+
+    /// The user doesn't want this message done any more.
+    pub(crate) fn is_off(&self) -> bool {
+        self.stop_requested && !self.makes_room
+    }
+
     fn interrupt(&mut self) {
         self.stop_requested = true;
         if let Some(s) = &self.stopper {
@@ -441,6 +542,7 @@ fn handoff(events: &[serde_json::Value]) -> Option<String> {
 
 /// The events after `after_seq` and the text being written after them.
 pub fn feed(d: &Daemon, id: Id, after_seq: i64, limit: u32) -> Result<SessionFeed> {
+    d.inner.warm.looked(id);
     // Under the lock `keep` takes, so no text is both stored and partial.
     let chats = live(d);
     let events = d.db(|s| s.session_events(id, after_seq, limit))?;
@@ -450,13 +552,15 @@ pub fn feed(d: &Daemon, id: Id, after_seq: i64, limit: u32) -> Result<SessionFee
         resumes_at: later.map(|l| l.resume_at),
         events: Vec::new(),
         partial: l.map(|l| l.partial.clone()).unwrap_or_default(),
-        working: l.is_some(),
+        working: l.is_some_and(|l| !l.rests || !l.waiting.is_empty()),
         waiting: l
             .map(|l| l.waiting.iter().cloned().collect())
             .unwrap_or_default(),
         away: l.is_some_and(|l| l.away),
+        unsent: l.is_some_and(|l| l.unsent),
         moving: l.and_then(|l| l.moving.clone()),
         activity: l.map(|l| l.now.now().clone()).unwrap_or_default(),
+        left: crate::left::of(d, id),
     };
     // Reading them takes longest, and every agent that says something waits
     // for this lock.
@@ -466,10 +570,86 @@ pub fn feed(d: &Daemon, id: Id, after_seq: i64, limit: u32) -> Result<SessionFee
         .map(|e| EventView {
             seq: e.seq,
             at: e.at,
-            event: serde_json::from_str(&e.json).unwrap_or_default(),
+            event: {
+                let mut v = serde_json::from_str(&e.json).unwrap_or_default();
+                without_files(&mut v);
+                v
+            },
         })
         .collect();
     Ok(feed)
+}
+
+impl Held {
+    /// What it is called on the box.
+    pub(crate) fn name(&self) -> &str {
+        &self.id
+    }
+
+    /// How long ago it was sent, see [`boxes::held_id`].
+    fn age(&self) -> Option<Duration> {
+        let at = self.id.split('-').nth(1)?;
+        let at = Duration::from_nanos(u64::from_str_radix(at, 16).ok()?);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.ok()?.checked_sub(at)
+    }
+
+    /// When the box says that it was never there, that is certain.
+    fn is_sure(&self) -> bool {
+        // It forgets its marks after two weeks.
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        self.marks && !self.taken && self.age().is_some_and(|a| a < days(13))
+    }
+
+    /// It may go out now if it never did: nobody expects that of one from
+    /// days ago.
+    fn may_start(&self) -> bool {
+        let day = Duration::from_secs(86_400);
+        self.is_sure() && !self.stopped && self.age().is_some_and(|a| a < day)
+    }
+}
+
+/// Why an answer on a box is lost, for the user: whether the message was sent
+/// at all, and what they can do. `sure`: see [`Held::is_sure`].
+fn lost_there(e: Error, sure: bool) -> Error {
+    use mellifer_core::asks::{NOT_SENT, UNSURE};
+    use mellifer_keep::link::{NEVER, OVER, RESTARTED};
+    let text = e.to_string();
+    let look = "Look at what changed, then send it again if you want that.";
+    let never = text.contains(NEVER);
+    let text = if never && sure {
+        format!("{NOT_SENT} Send it again if you still want that.")
+    } else if never {
+        format!("The box knows nothing of this answer any more. {UNSURE} {look}")
+    } else if text.contains(RESTARTED) || text.contains(OVER) {
+        let mut all = text.chars();
+        let first = all.next().map(char::to_uppercase);
+        let first: String = first.into_iter().flatten().collect();
+        format!("{first}{}. {UNSURE} {look}", all.as_str())
+    } else {
+        return e;
+    };
+    Error::Invalid(text)
+}
+
+/// Empty the bytes of pictures and other files an agent read. No screen shows
+/// them, each is in its event twice, and they were most of what a chat sent.
+/// They stay in the store.
+fn without_files(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(without_files),
+        Value::Object(o) => {
+            let coded = o.get("type").is_some_and(|t| t == "base64");
+            for (k, v) in o.iter_mut() {
+                match v {
+                    Value::String(s) if k == "base64" || (coded && k == "data") => s.clear(),
+                    v => without_files(v),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What the chats do that are at work, or wait for a limit.
@@ -480,6 +660,7 @@ pub(crate) fn now(d: &Daemon) -> Result<BTreeMap<Id, Now>> {
             let now = Now {
                 activity: l.now.now().clone(),
                 away: l.away,
+                unsent: l.unsent,
                 moving: l.moving.clone(),
                 ..Now::default()
             };
@@ -523,8 +704,10 @@ pub fn stop(d: &Daemon, id: Id) -> Vec<Waiting> {
     let mut chats = live(d);
     let Some(l) = chats.get_mut(&id) else {
         let _ = take_later(d, id);
+        crate::warm::stop_left(d, id);
         return Vec::new();
     };
+    l.makes_room = false;
     l.interrupt();
     l.go_on = false;
     l.stay_quiet = l.moving.is_some();
@@ -546,21 +729,68 @@ pub fn stop_all(d: &Daemon) {
         .unwrap_or_default();
     let ids: Vec<Id> = live(d).keys().copied().collect();
     for id in ids {
+        if !held.contains(&id) {
+            crate::asks::give_up(d, id);
+        }
         if held.contains(&id) {
             live(d).remove(&id);
+        } else if d.inner.go_on.load(std::sync::atomic::Ordering::SeqCst) {
+            stop_for_now(d, id);
         } else {
             stop(d, id);
         }
     }
 }
 
+/// Stop an answer on this computer so that the next service goes on with it,
+/// and with the messages that wait.
+fn stop_for_now(d: &Daemon, id: Id) {
+    if live(d).get(&id).is_none_or(|l| l.moving.is_some()) {
+        // A move puts itself right when the service is back.
+        stop(d, id);
+        return;
+    }
+    let waiting = stop(d, id);
+    let mut message: ChatMessage = GO_ON.into();
+    for w in waiting {
+        message.text.push_str("\n\n");
+        message.text.push_str(&w.message.text);
+        message.attachments.extend(w.message.attachments);
+    }
+    let Some(l) = live(d).get_mut(&id).map(|l| {
+        // Nothing else to say: it needn't, if it ends well before the stop.
+        l.goes_on = message.text == GO_ON;
+        Later {
+            resume_at: 0,
+            message,
+        }
+    }) else {
+        return;
+    };
+    let later = serde_json::to_string(&l).unwrap_or_default();
+    if let Err(e) = d.db(|s| s.set_held(id, Some(&later))) {
+        eprintln!("melliferd: chat {id} won't go on by itself: {e}");
+    }
+}
+
+/// Chats that answer on this computer.
+pub(crate) fn answering_here(d: &Daemon) -> u32 {
+    let n = live(d).values().filter(|l| l.box_name.is_none()).count();
+    n as u32
+}
+
+/// Chats on their way to or from a box.
+pub(crate) fn moving(d: &Daemon) -> usize {
+    live(d).values().filter(|l| l.moving.is_some()).count()
+}
+
 /// Go on with what was being answered on boxes when the last daemon ended.
 pub fn resume_held(d: &Daemon) {
     for (id, held) in d.db(|s| s.held()).unwrap_or_default() {
-        if serde_json::from_str::<Later>(&held).is_ok() {
+        if serde_json::from_str::<Later>(&held).is_ok() || crate::left::clear_away(d, id, &held) {
             continue;
         }
-        let there = d.db(|s| s.project(s.session(id)?.project_id));
+        let there = d.db(|s| s.workplace(id));
         let (Ok(held), Ok(project)) = (serde_json::from_str::<Held>(&held), there) else {
             let _ = d.db(|s| s.set_held(id, None));
             continue;
@@ -570,12 +800,15 @@ pub fn resume_held(d: &Daemon) {
             LiveChat {
                 box_name: project.box_name.clone(),
                 stop_requested: held.stopped,
+                rests: held.rest,
                 ..Default::default()
             },
         );
-        let _ = d.db(|s| s.set_session_state(id, SessionState::Working, None));
+        if !held.rest {
+            let _ = d.db(|s| s.set_session_state(id, SessionState::Working, None));
+        }
         let message = held.message.clone();
-        tokio::spawn(answer(d.clone(), id, project, message, Some(held)));
+        tokio::spawn(answer(d.clone(), id, project, message, Some(held), None));
     }
 }
 
@@ -585,12 +818,17 @@ pub fn remove(d: &Daemon, id: Id) -> Result<()> {
             "this chat is still answering; stop it first".into(),
         ));
     }
-    let project = d.db(|s| {
-        let p = s.project(s.session(id)?.project_id)?;
+    let (project, copy) = d.db(|s| {
+        let r = (s.workplace(id)?, s.session(id)?.copy);
         s.remove_session(id)?;
-        Ok(p)
+        Ok(r)
     })?;
+    if let Some(c) = copy {
+        crate::copies::left(d, c, project.box_name.clone());
+    }
+    crate::warm::forget(d, id);
     crate::snapshots::forget(d, id, project, false);
+    crate::history::tidy_soon(d);
     Ok(())
 }
 
@@ -600,39 +838,94 @@ pub(crate) fn running_on(d: &Daemon, name: &str) -> u32 {
         .values()
         .filter(|l| l.box_name.as_deref() == Some(name))
         .count() as u32
+        + crate::left::on_box(d, name)
 }
 
-/// Answer `message`, then whatever was sent meanwhile.
+/// Answer `message`, then whatever was sent meanwhile. With `own` hear what
+/// that agent does by itself first; `message` is nothing then.
 async fn answer(
     d: Daemon,
     id: Id,
-    project: Project,
+    mut project: Project,
     mut message: ChatMessage,
     mut held: Option<Held>,
+    mut own: Option<crate::warm::Ready>,
 ) {
+    let heard = d.db(|s| s.last_session_seq(id)).unwrap_or(0);
     loop {
-        let mut r = turn(&d, id, &project, &message, held.take(), false).await;
+        let ready = match &held {
+            _ if own.is_some() => Ok(true),
+            // It was sent, and its folder is there.
+            Some(_) => Ok(true),
+            None => crate::copies::before(&d, id, &mut project).await,
+        };
+        let sure = held.as_ref().is_none_or(Held::is_sure);
+        let mut r = match ready {
+            Ok(true) if let Some(r) = own.take() => {
+                or_stopped(&d, id, talk::by_itself(&d, id, &project, r)).await
+            }
+            Ok(true) => {
+                let turn = turn(&d, id, &project, &message, held.take(), false);
+                or_stopped(&d, id, turn).await
+            }
+            Ok(false) => not_begun(&d, id, &message),
+            Err(e) => Err(e),
+        };
         if matches!(r, Ok(Ended::Gone)) {
             // The agent forgot its session: a new one is told what was said.
             r = match d.db(|s| s.forget_agent_session(id)) {
-                Ok(()) => turn(&d, id, &project, &message, None, true).await,
+                Ok(()) => {
+                    let turn = turn(&d, id, &project, &message, None, true);
+                    or_stopped(&d, id, turn).await
+                }
                 Err(e) => Err(e),
             };
         }
-        let r = r.map(|_| ());
+        if matches!(r, Ok(Ended::NotBegun)) {
+            r = not_begun(&d, id, &message);
+        }
+        if project.box_name.is_none() && !matches!(r, Err(Error::StillThere(_))) {
+            crate::left::chat_agent(&d, id, None);
+        }
+        let mut r = r.map(|_| ());
+        if project.box_name.is_some() {
+            r = r.map_err(|e| lost_there(e, sure));
+        }
         let mut chats = live(&d);
         let Some(l) = chats.get_mut(&id) else { return };
         if project.box_name.is_some() {
-            let _ = d.db(|s| s.set_held(id, None));
+            let _ = d.db(|s| match s.held_by(id)? {
+                // What it left running is still there.
+                Some(h) if crate::left::is_rest(&h) => Ok(()),
+                _ => s.set_held(id, None),
+            });
         }
-        l.away = false;
+        let rested = std::mem::take(&mut l.rests);
+        (l.away, l.unsent) = (false, false);
         l.partial.clear();
         l.questions.clear();
+        l.open.clear();
         l.now = Tracker::default();
         let stopped = l.stop_requested;
+        // What comes next takes the place of the error. This one the user has
+        // to see: nobody else knows whether the message was done.
+        let unsure = r.as_ref().err().map(Error::to_string);
+        let unsure = unsure.filter(|e| !stopped && e.contains(mellifer_core::asks::UNSURE));
+        if let Some(text) = unsure.filter(|_| l.moving.is_some() || !l.waiting.is_empty()) {
+            let e =
+                serde_json::json!({"type": mellifer_core::asks::NOTE, "text": text}).to_string();
+            if let Err(e) = d.db(|s| s.append_session_event(id, &e, 0.0)) {
+                eprintln!("melliferd: chat {id}: {e}");
+            }
+        }
+        if std::mem::take(&mut l.goes_on) && r.is_ok() {
+            // It was done before it heard of the stop.
+            let _ = d.db(|s| s.set_held(id, None));
+        }
         if l.moving.is_some() {
             l.stopper = None;
             l.stop_requested = false;
+            l.makes_room = false;
             l.parked = true;
             return;
         }
@@ -669,6 +962,7 @@ async fn answer(
             l.stopper = None;
             // The stop was for the answer that just ended.
             l.stop_requested = false;
+            l.makes_room = false;
             message = next.message;
             // It is said when the agent gets it, after the answer before it.
             if let Err(e) = d.db(|s| s.append_session_event(id, &said(&message), 0.0)) {
@@ -687,6 +981,10 @@ async fn answer(
             None => Some(Ok(())),
         };
         let r = d.db(|s| {
+            if rested && how.is_some() && s.last_session_seq(id)? == heard {
+                // Told already, by the service before this one.
+                return Ok(());
+            }
             s.set_session_state(id, state, error.as_deref())?;
             ends::note(s, id, &project, how)
         });
@@ -695,6 +993,7 @@ async fn answer(
         }
         drop(chats);
         d.wake();
+        crate::history::after_turn(&d, id);
         crate::review::ahead(&d, id);
         return;
     }
@@ -708,6 +1007,7 @@ pub(crate) fn hold_for_move(d: &Daemon, id: Id, to: &str) -> Result<bool> {
             return Err(Error::Invalid("the chat is being moved already".into()));
         }
         l.moving = Some(to.into());
+        l.makes_room = false;
         l.interrupt();
         return Ok(true);
     }
@@ -721,6 +1021,7 @@ pub(crate) fn hold_for_move(d: &Daemon, id: Id, to: &str) -> Result<bool> {
         },
     );
     drop(chats);
+    crate::warm::forget(d, id);
     d.wake();
     Ok(false)
 }
@@ -733,6 +1034,8 @@ pub(crate) async fn wait_stopped(d: &Daemon, id: Id, at_most: Duration) -> Resul
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Its session and its folder are nobody's then.
+    crate::warm::end_of(d, id).await;
     Ok(())
 }
 
@@ -794,7 +1097,7 @@ pub(crate) fn end_move(
     }
     match next {
         Some(m) => {
-            tokio::spawn(answer(d.clone(), id, project, m, None));
+            tokio::spawn(answer(d.clone(), id, project, m, None, None));
         }
         None => {
             chats.remove(&id);
@@ -809,14 +1112,34 @@ pub(crate) fn link_event(d: &Daemon, id: Id, v: &serde_json::Value) -> bool {
     if v["type"] != LINK_EVENT {
         return false;
     }
-    if let Some(l) = live(d).get_mut(&id) {
+    let mut chats = live(d);
+    if let Some(l) = chats.get_mut(&id) {
         l.away = v["state"] == "lost";
+        l.unsent = v["state"] == "unsent";
     }
+    if v["state"] == "taken" {
+        // A later service must not start it a second time.
+        let r = d.db(|s| {
+            let held = s.held_by(id)?;
+            let held = held.and_then(|h| serde_json::from_str::<Held>(&h).ok());
+            let Some(mut h) = held else { return Ok(()) };
+            h.taken = true;
+            s.set_held(id, serde_json::to_string(&h).ok().as_deref())
+        });
+        if let Err(e) = r {
+            eprintln!("melliferd: chat {id}: {e}");
+        }
+    }
+    drop(chats);
     d.wake();
     true
 }
 
 pub(crate) fn set_stopper(d: &Daemon, id: Id, stopper: Stopper) {
+    // On a box it goes on without the service.
+    if live(d).get(&id).is_some_and(|l| l.box_name.is_none()) {
+        crate::left::chat_agent(d, id, Some(stopper.pid()));
+    }
     if let Some(l) = live(d).get_mut(&id) {
         if l.stop_requested {
             stopper.stop();
@@ -827,6 +1150,86 @@ pub(crate) fn set_stopper(d: &Daemon, id: Id, stopper: Stopper) {
 
 /// One message and its answer. `Err` says why the agent couldn't finish.
 ///
+/// The chat waits for `what`. False if it was stopped, and not to make room
+/// for the next message.
+pub(crate) fn waits(d: &Daemon, id: Id, what: &str) -> bool {
+    let mut chats = live(d);
+    let Some(l) = chats.get_mut(&id) else {
+        return false;
+    };
+    l.now.waits(Some(what));
+    !l.is_off()
+}
+
+/// Asked right before the agent gets the message: a stop can come at any
+/// moment before, while the files are noted or a copy is made. An answer that
+/// is going on already on a box is stopped there, see [`set_stopper`].
+pub(crate) fn begins(d: &Daemon, id: Id, on: Option<&Remote>) -> bool {
+    on.and_then(|r| r.link.as_ref()).is_some_and(|l| l.again)
+        || !live(d).get(&id).is_some_and(LiveChat::is_off)
+}
+
+/// Stopped before the agent got `message`. Going on starts with it then.
+fn not_begun(d: &Daemon, id: Id, message: &ChatMessage) -> Result<Ended> {
+    if live(d).get(&id).is_some_and(|l| l.goes_on)
+        && let Some(mut l) = later(d, id)?
+    {
+        l.message = message.clone();
+        let l = serde_json::to_string(&l).unwrap_or_default();
+        d.db(|s| s.set_held(id, Some(&l)))?;
+        return Err(Error::Invalid("stopped before it began".into()));
+    }
+    Ok(Ended::Well)
+}
+
+/// Wait until the user allows what the files would start where the chat works.
+/// False: it was stopped.
+async fn may_start(d: &Daemon, id: Id, project: &Project) -> Result<bool> {
+    // The user may be taking something back in this folder.
+    if !crate::acts::wait_for(d, project, |what| waits(d, id, what)).await {
+        return Ok(false);
+    }
+    let dir = std::path::Path::new(&project.path);
+    if !dir.is_dir() {
+        // The start says what is wrong.
+        return Ok(true);
+    }
+    let kind = d.db(|s| s.session(id))?.kind;
+    let agent = crate::agents::of_chat(d, kind)?.id;
+    let wait = |waits: bool| {
+        let mut chats = live(d);
+        let Some(l) = chats.get_mut(&id) else {
+            return false;
+        };
+        l.now.waits(waits.then_some(crate::acp::YOU));
+        !l.is_off()
+    };
+    crate::gate::ready(d, crate::gate::Who::Chat(id), agent, dir, wait).await
+}
+
+/// The chat as it is now, in a mode that its agent has there.
+fn fitted(d: &Daemon, id: Id, project: &Project, held: bool) -> Result<Session> {
+    let mut session = d.db(|s| s.session(id))?;
+    let set = &mut session.options;
+    let fits = crate::agents::fit(d, session.kind, project.box_name.is_some(), set.mode);
+    if !held && set.mode != fits {
+        // It came from a box, say, or an older app set it. It may do less
+        // now, never more, and the chat says so.
+        set.mode = fits;
+        let text = format!(
+            "{} This chat is on \"{}\" now.",
+            mellifer_core::agents::CANT_ASK,
+            fits.name()
+        );
+        let note = serde_json::json!({"type": mellifer_core::asks::NOTE, "text": text});
+        d.db(|s| {
+            s.set_session_options(id, session.kind, &session.options)?;
+            s.append_session_event(id, &note.to_string(), 0.0)
+        })?;
+    }
+    Ok(session)
+}
+
 /// With `held` it is one that a daemon before this one started. `again`: it
 /// was begun just now, and nothing was sent.
 async fn turn(
@@ -837,7 +1240,20 @@ async fn turn(
     held: Option<Held>,
     again: bool,
 ) -> Result<Ended> {
-    let mut session = d.db(|s| s.session(id))?;
+    let mut session = fitted(d, id, project, held.is_some())?;
+    if held.is_none() && !crate::late::told(d, id, project).await? {
+        return Ok(Ended::NotBegun);
+    }
+    if project.box_name.is_none() {
+        // First: it could still change what is asked about next.
+        crate::warm::gone(d, id).await;
+        crate::left::chat_is_free(d, id).await?;
+        if !may_start(d, id, project).await? {
+            return Ok(Ended::NotBegun);
+        }
+        // Until the answer the user could choose something else.
+        session = fitted(d, id, project, held.is_some())?;
+    }
     let on = project.box_name.as_deref();
     let (mut text, media) = attach::load(message, session.kind, on)?;
     let mut stored = std::collections::HashSet::new();
@@ -856,12 +1272,13 @@ async fn turn(
             .collect();
         if let Some(mut before) = handoff(&events) {
             if crate::carry::just_moved(&events) {
-                before.insert_str(
-                    0,
+                let to = crate::copies::other_folder(&events, project);
+                let to = to.as_deref().unwrap_or(
                     "This conversation was just moved to another computer, together with the \
                      folder's files. Paths differ from the ones mentioned, and files that git \
                      ignores (.env, installed packages, build output) did not come along.\n\n",
                 );
+                before.insert_str(0, to);
             }
             if events
                 .iter()
@@ -875,41 +1292,52 @@ async fn turn(
             }
             text.insert_str(0, &before);
         }
+        if let Some(t) = crate::copies::told(&session) {
+            text.insert_str(0, &t);
+        }
     }
-    let plan = session.options.mode == ChatMode::Plan;
+    if held.is_none() && !again {
+        crate::history::before_turn(d, id).await?;
+    }
     let instructions = d.db(|s| s.instructions(id))?;
+    let mut ahead = None;
     if held.is_none() && !again {
         // The user may be taking something back in this folder.
-        let each = |what: &'static str| {
-            let mut chats = live(d);
-            let Some(l) = chats.get_mut(&id) else {
-                return false;
-            };
-            l.now.waits(Some(what));
-            // Stopped, and not to make room for the next message.
-            !l.stop_requested || !l.waiting.is_empty()
-        };
-        if !crate::acts::wait_for(d, project, each).await {
-            return Ok(Ended::Well);
+        if !crate::acts::wait_for(d, project, |what| waits(d, id, what)).await {
+            return not_begun(d, id, message);
         }
         if let Some(l) = live(d).get_mut(&id) {
             l.now.waits(None);
         }
         let host = on.map(|n| d.db(|s| s.box_named(n))).transpose()?;
-        crate::snapshots::before(d, id, project, host.as_ref(), &message.text).await;
+        if session.kind == SessionKind::Claude && crate::warm::is_ready(d, id).await {
+            ahead = crate::snapshots::ahead(d, id, project, &message.text);
+        }
+        if ahead.is_none() {
+            crate::snapshots::before(d, id, project, host.as_ref(), &message.text).await;
+        }
     }
     let after = match &held {
         Some(h) => h.after_seq,
         None => d.db(|s| s.last_session_seq(id))?,
     };
+    let how = match &held {
+        Some(h) => h.how.clone(),
+        None => talk::How::new(d, &session)?,
+    };
+    let mut hold = None;
     let remote = match &project.box_name {
         Some(name) => {
             let host = d.db(|s| s.box_named(name))?;
             boxes::checked(&host)?;
             let mut r = boxes::remote_for(d, &host, &project.path);
+            r.port = session.port;
             if let Some(l) = &mut r.link {
                 match &held {
-                    Some(h) => (l.id, l.again) = (h.id.clone(), true),
+                    Some(h) => {
+                        (l.id, l.again) = (h.id.clone(), true);
+                        l.or_start = h.may_start();
+                    }
                     None => {
                         l.id = boxes::held_id("chat");
                         let h = Held {
@@ -920,10 +1348,13 @@ async fn turn(
                             options: session.options.clone(),
                             after_seq: after,
                             stopped: false,
+                            taken: false,
+                            marks: true,
+                            rest: false,
                             sent: Vec::new(),
+                            how: how.clone(),
                         };
-                        let h = serde_json::to_string(&h).unwrap_or_default();
-                        d.db(|s| s.set_held(id, Some(&h)))?;
+                        hold = Some(serde_json::to_string(&h).unwrap_or_default());
                     }
                 }
             }
@@ -941,6 +1372,10 @@ async fn turn(
     };
     let agent = crate::agents::of_chat(d, session.kind)?;
     if agent.how == How::Acp {
+        crate::warm::gone(d, id).await;
+        if hold.is_some() {
+            d.db(|s| s.set_held(id, hold.as_deref()))?;
+        }
         let t = crate::acp::Turn {
             agent,
             session: &session,
@@ -955,126 +1390,29 @@ async fn turn(
         };
         return crate::acp::turn(d, t).await;
     }
-    let bad = |e: String| Error::Invalid(mellifer_core::remote::printable(&e, 2000));
-    let cwd = PathBuf::from(&project.path);
-    if agent.how == How::Codex {
-        let mut cfg = codex::RunConfig::new(cwd, text);
-        cfg.resume = session.agent_session.clone();
-        cfg.media = media;
-        cfg.model = session.options.model.clone();
-        cfg.effort = session.options.effort.clone();
-        cfg.developer_instructions = instructions;
-        if plan {
-            cfg.sandbox = "read-only".into();
-        }
-        cfg.codex_bin = match remote {
-            Some(_) => boxes::box_bin(Agent::Codex),
-            None => d.inner.cfg.codex_bin.clone(),
-        };
-        cfg.remote = remote;
-        cfg.partial = true;
-        let mut proc = codex::Run::spawn(&cfg).map_err(|e| bad(e.to_string()))?;
-        set_stopper(d, id, Stopper::Codex(proc.stopper()));
-        while let Some((raw, ev)) = proc.next_raw().await.map_err(|e| bad(e.to_string()))? {
-            if let codex::Event::Other(v) = &ev
-                && link_event(d, id, v)
-            {
-                continue;
-            }
-            track(d, id, &raw);
-            if stored.contains(&raw) {
-                continue;
-            }
-            if let codex::Event::TextDelta(t) = &ev {
-                write_on(d, id, t);
-                continue;
-            }
-            if let codex::Event::ThreadStarted { thread_id } = &ev {
-                d.db(|s| s.set_agent_session(id, thread_id))?;
-            }
-            if exec::keep_codex_event(&ev) {
-                let whole = matches!(ev, codex::Event::Item(codex::Item::AgentMessage { .. }));
-                keep(d, id, &raw, 0.0, whole)?;
-            }
-        }
-        let group = proc.stopper();
-        let out = proc.wait().await.map_err(|e| bad(e.to_string()))?;
-        let _ = group.stop_group();
-        return match out.succeeded() {
-            true => Ok(Ended::Well),
-            false => Err(bad(out
-                .error_text()
-                .unwrap_or_else(|| "codex stopped without an answer".into()))),
-        };
-    }
-    let mut cfg = RunConfig::new(cwd, text);
-    cfg.resume = session.agent_session.clone();
-    cfg.media = media;
-    cfg.add_dirs = attach::folders(message);
-    cfg.model = session.options.model.clone();
-    cfg.effort = session.options.effort.clone();
-    cfg.append_system_prompt = instructions;
-    cfg.max_budget_usd = crate::schedules::budget(d, id)?;
-    if plan {
-        cfg.permission_mode = "plan".into();
-    }
-    cfg.claude_bin = match remote {
-        Some(_) => boxes::box_bin(Agent::Claude),
-        None => d.inner.cfg.claude_bin.clone(),
+    let t = talk::Turn {
+        hold,
+        session: &session,
+        project,
+        text,
+        media,
+        folders: attach::folders(message),
+        instructions,
+        remote,
+        after,
+        how,
+        stored,
+        sent: held.map(|h| h.sent).unwrap_or_default(),
+        ahead: ahead.as_ref(),
     };
-    cfg.remote = remote;
-    cfg.partial = true;
-    let mut proc = ClaudeRun::spawn(&cfg).map_err(|e| bad(e.to_string()))?;
-    set_stopper(d, id, Stopper::Claude(proc.stopper()));
-    let mut limit = limits::Watch::default();
-    while let Some((raw, ev)) = proc.next_raw().await.map_err(|e| bad(e.to_string()))? {
-        limit.see(&ev);
-        if let Event::Other(v) = &ev
-            && link_event(d, id, v)
-        {
-            continue;
-        }
-        track(d, id, &raw);
-        if stored.contains(&raw) {
-            // It ends the text that was being written, here too.
-            if let (Event::Assistant(_), Some(l)) = (&ev, live(d).get_mut(&id)) {
-                l.partial.clear();
-            }
-            continue;
-        }
-        if let Some(t) = text_delta(&ev) {
-            write_on(d, id, t);
-        }
-        // The rest of the streaming: starts, stops, thinking, tool input.
-        if matches!(&ev, Event::Other(v) if v["type"] == "stream_event") {
-            continue;
-        }
-        if let Event::Init(i) = &ev {
-            d.db(|s| s.set_agent_session(id, &i.session_id))?;
-        }
-        let cost = match &ev {
-            Event::Result(r) => {
-                let before = d.db(|s| s.agent_session_total(id, &r.session_id))?;
-                mellifer_core::turn_cost(r.total_cost_usd, before)
-            }
-            _ => 0.0,
-        };
-        if exec::keep_event(&ev) {
-            keep(d, id, &raw, cost, matches!(ev, Event::Assistant(_)))?;
-        }
+    let out = match agent.how {
+        How::Codex => talk::codex(d, t).await,
+        _ => talk::claude(d, t).await,
+    };
+    if let Some(a) = &ahead {
+        a.done().await;
     }
-    let group = proc.stopper();
-    let out = proc.wait().await.map_err(|e| bad(e.to_string()))?;
-    let _ = group.stop_group();
-    if let Some(at) = limit.resume_at(out.result.as_ref(), mellifer_store::now())
-        && let Some(l) = live(d).get_mut(&id)
-    {
-        l.limited = Some(at);
-    }
-    match exec::error_text(&out) {
-        Some(e) => Err(bad(e)),
-        None => Ok(Ended::Well),
-    }
+    out
 }
 
 #[cfg(test)]
@@ -1096,6 +1434,17 @@ mod tests {
         // The end of a long conversation matters most.
         let t = handoff(&[user(&"x".repeat(MAX_HANDOFF)), claude, user("two")]).unwrap();
         assert!(t.contains("from claude") && !t.contains("xxx"));
+    }
+
+    #[test]
+    fn pictures_an_agent_read_are_not_sent() {
+        let mut v = json!({"type": "user", "tool_use_result": {"file": {"base64": "AAAA", "x": 1}},
+            "message": {"content": [{"type": "tool_result", "content": [
+                {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                {"type": "text", "text": "seen", "data": "kept"}]}]}});
+        without_files(&mut v);
+        assert!(!v.to_string().contains("AAAA"));
+        assert!(v.to_string().contains("kept") && v.to_string().contains("seen"));
     }
 
     #[test]

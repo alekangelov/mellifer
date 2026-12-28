@@ -18,7 +18,8 @@ use mellifer_core::{Agent, SessionKind};
 use mellifer_ui::{c, ca, color::*, icon, mono, mono_text, px, rd, sans, text, ts};
 
 use crate::composer::{PICKER, Target};
-use crate::inspect::catcher;
+use crate::context;
+use crate::inspect::{catcher, floating};
 use crate::projects::agent_label;
 use crate::view::{MainView, agent_chip, tip};
 
@@ -299,6 +300,80 @@ impl MainView {
         Some(list)
     }
 
+    /// "Asks first" is set and can't be had here: what happens instead.
+    pub(crate) fn composer_mode_reason(&self) -> Option<Div> {
+        let why = self.mode_reason()?;
+        Some(
+            div()
+                .w_full()
+                .max_w(crate::looks::chat_width())
+                .mx_auto()
+                .mb(px(8.))
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(rd(10.))
+                .border_1()
+                .border_color(c(LINE))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("shield", 13., INK2))
+                .child(
+                    text(format!("{why} It only plans."), 13.5, INK2)
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        )
+    }
+
+    /// What the agent left running goes on after its answer.
+    pub(crate) fn composer_left(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let left = &self.model.session.as_ref()?.left;
+        let t = self.chat_target()?;
+        let id = t.chat.filter(|_| !left.is_empty())?;
+        let line = format!("Still running: {}", left.join(", "));
+        let stop = text("Stop", 12.5, INK)
+            .id("left-stop")
+            .flex_none()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(rd(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(mellifer_ui::hover()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.stop_chat(id, cx);
+            }));
+        Some(
+            div()
+                .w_full()
+                .max_w(crate::looks::chat_width())
+                .h(px(34.))
+                .mx_auto()
+                .mb(px(8.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .rounded(rd(10.))
+                .border_1()
+                .border_color(c(LINE))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("terminal", 13., INK2))
+                .child(
+                    text(line.clone(), 13.5, INK2)
+                        .id("left-line")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .tooltip(tip(line)),
+                )
+                // While it answers, stopping it is what the button in the box does.
+                .children((!t.working).then_some(stop)),
+        )
+    }
+
     /// The usage limit is used up: when the chat goes on, and what else the
     /// user can do.
     pub(crate) fn composer_limit(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -498,36 +573,44 @@ impl MainView {
         if open {
             model = model.child(catcher(cx)).child(self.picker(t, cx));
         }
-        let plan = both || t.options.mode == ChatMode::Plan;
-        let mode = mbtn(div().px(px(10.)))
-            .child(icon(
-                if plan { "review" } else { "pencil" },
-                13.,
-                if plan { SAGE } else { INK2 },
-            ))
-            .child(text(
-                if plan { "Plan only" } else { "Can edit" },
-                13.,
-                if plan { SAGE } else { INK2 },
-            ))
-            .when(plan, |d| d.bg(c(SAGEB)))
+        let now = if both { ChatMode::Plan } else { t.options.mode };
+        let set = now != ChatMode::Edit;
+        let ink = if set { SAGE } else { INK2 };
+        let opened = !both && self.pages.menu.as_deref() == Some(MODES);
+        let mut mode = mbtn(div().px(px(10.)))
+            .child(icon(mode_icon(now), 13., ink))
+            .child(text(now.name(), 13., ink))
+            .when(!both, |d| d.child(icon("chevron-up", 10., ink)))
+            .when(set, |d| d.bg(c(SAGEB)))
+            .when(opened && !set, |d| d.bg(mellifer_ui::selected()))
             .id("mode-button")
-            .cursor_pointer()
-            .tooltip(tip(if both {
-                "Two agents in one folder only read"
-            } else if plan {
-                "Reads and answers, changes nothing (Shift+Tab)"
-            } else {
-                "Works in the folder (Shift+Tab to only plan)"
-            }))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.toggle_mode(cx);
-            }));
+            .relative()
+            .when(!opened, |d| {
+                d.tooltip(tip(match both {
+                    true => "Two agents in one folder only read",
+                    false => "What it may do (Shift+Tab for the next)",
+                }))
+            });
+        if !both {
+            mode = mode
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let items = mode_items(this);
+                    context::toggle(this, MODES.into(), items, cx);
+                }));
+        }
+        if opened {
+            let menu = floating(self, gpui::Anchor::BottomLeft, 340., cx);
+            mode = mode
+                .child(catcher(cx))
+                .child(div().absolute().top(px(-6.)).left(px(0.)).child(menu));
+        }
         let mut out = vec![model.into_any_element()];
-        // One without a plan mode has nothing to switch.
-        if both || plan || self.plans(t.kind) {
+        // One with a single mode has nothing to choose.
+        if both || set || self.modes(t.kind).len() > 1 {
             out.push(mode.into_any_element());
         }
+        out.extend(self.composer_place(t, mbtn, cx));
         out
     }
 
@@ -549,6 +632,30 @@ impl MainView {
             .font_family(mono())
             .child(text("Drop files to attach them to your message", 16., INK2))
     }
+}
+
+/// The menu of what the agent may do.
+const MODES: &str = "chat-mode";
+
+fn mode_icon(m: ChatMode) -> &'static str {
+    match m {
+        ChatMode::Edit => "pencil",
+        ChatMode::Ask => "shield",
+        ChatMode::Plan => "search",
+    }
+}
+
+fn mode_items(v: &MainView) -> Vec<context::Item> {
+    let Some(t) = v.chat_target() else {
+        return Vec::new();
+    };
+    let one = |m: ChatMode| {
+        context::item(m.name(), move |v, _, cx| v.set_mode(m, cx))
+            .icon(mode_icon(m))
+            .note(m.about(t.kind))
+            .picked(m == t.options.mode)
+    };
+    v.modes(t.kind).into_iter().map(one).collect()
 }
 
 #[cfg(test)]

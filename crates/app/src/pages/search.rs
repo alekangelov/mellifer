@@ -106,6 +106,14 @@ struct Line {
     seq: Option<i64>,
 }
 
+/// Open `key`, which may be of a chat that isn't in the sidebar.
+fn go_to(v: &mut MainView, key: String, seq: Option<i64>, cx: &mut Context<MainView>) {
+    match crate::projects::session_id(&key).filter(|_| chat_of(v, &key).is_none()) {
+        Some(id) => super::earlier::show(v, id, seq, cx),
+        None => v.jump_to(key, seq, cx),
+    }
+}
+
 /// The chats to list, those found by their title first, and every line.
 fn listed(v: &MainView) -> (Vec<(String, FoundChat)>, Vec<Line>) {
     let s = &v.pages.lib.search;
@@ -130,8 +138,14 @@ fn listed(v: &MainView) -> (Vec<(String, FoundChat)>, Vec<Line>) {
     titled.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     chats.extend(titled.into_iter().map(|(_, c)| c));
     for f in &s.found.chats {
-        // One in a project that was removed has nothing to open.
-        if let Some(key) = key_of(v, f.session_id).filter(|k| !hides(k)) {
+        // One in a project that was removed has nothing to open. One that was
+        // brought in may not be in the sidebar.
+        let earlier = || {
+            let kind = f.kind.filter(|_| v.project_view(f.project_id).is_some())?;
+            Some(session_key(f.session_id, kind))
+        };
+        let key = key_of(v, f.session_id).or_else(earlier);
+        if let Some(key) = key.filter(|k| !hides(k)) {
             chats.push((key, f.clone()));
         }
     }
@@ -159,7 +173,7 @@ fn key_of(v: &MainView, id: Id) -> Option<String> {
 pub fn open_picked(v: &mut MainView, cx: &mut Context<MainView>) {
     let (_, lines) = listed(v);
     if let Some(l) = lines.get(v.pages.lib.search.sel).cloned() {
-        v.jump_to(l.key, l.seq, cx);
+        go_to(v, l.key, l.seq, cx);
     }
 }
 
@@ -194,8 +208,13 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let mut col = div().w_full().max_w(px(760.)).mx_auto().flex().flex_col();
     let now = now();
     for (key, f) in &chats {
-        let Some((p, x)) = chat_of(v, key) else {
-            continue;
+        let (project, kind, title, last) = match (chat_of(v, key), f.kind) {
+            (Some((p, x)), _) => (p.project.id, x.kind, x.title.clone(), x.updated_at),
+            (None, Some(k)) => {
+                let last = f.hits.first().map_or(0, |h| h.at);
+                (f.project_id, k, f.title.clone(), last)
+            }
+            _ => continue,
         };
         let sel = f.hits.is_empty() && at == s.sel;
         let to = key.clone();
@@ -212,15 +231,13 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .cursor_pointer()
                 .when(sel, |d| d.bg(mellifer_ui::selected()))
                 .hover(|s| s.bg(mellifer_ui::hover()))
-                .child(chat_mark(x.kind))
-                .child(
-                    clipped(text(x.title.clone(), 14., INK)).font_weight(gpui::FontWeight::MEDIUM),
-                )
-                .child(text(v.project_name(p.project.id), 12.5, DIM).flex_none())
+                .child(chat_mark(kind))
+                .child(clipped(text(title, 14., INK)).font_weight(gpui::FontWeight::MEDIUM))
+                .child(text(v.project_name(project), 12.5, DIM).flex_none())
                 .child(div().flex_1())
-                .child(text(moment(x.updated_at, now), 12., DIM).flex_none())
+                .child(text(moment(last, now), 12., DIM).flex_none())
                 .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                    v.jump_to(to.clone(), None, cx);
+                    go_to(v, to.clone(), None, cx);
                 })),
         );
         at += usize::from(f.hits.is_empty());
@@ -229,7 +246,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             let who = if h.mine {
                 "You"
             } else {
-                crate::projects::agent_label(x.kind)
+                crate::projects::agent_label(kind)
             };
             col = col.child(
                 div()
@@ -254,7 +271,7 @@ pub fn render(v: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                             .child(lit(&h.text, &h.marks)),
                     )
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        v.jump_to(to.clone(), Some(seq), cx);
+                        go_to(v, to.clone(), Some(seq), cx);
                     })),
             );
             at += 1;

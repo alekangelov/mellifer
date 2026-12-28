@@ -2,8 +2,8 @@
 //! tables, links and highlighted code. The text can be selected.
 //!
 //! An agent may repeat text it read somewhere, so nothing in it is fetched
-//! (an image is shown as a link) and only https links and files of the
-//! session open. A link shows where it really leads.
+//! (an image is shown as a link) and only https links, `localhost` and files
+//! of the session open. A link shows where it really leads.
 
 use std::path::Path;
 
@@ -156,6 +156,10 @@ fn copy_button(code: SharedString, lang: Option<SharedString>) -> impl IntoEleme
 }
 
 fn follow(main: &WeakEntity<MainView>, url: &str, window: &mut Window, cx: &mut App) {
+    // Before the web: `https://localhost` in a chat on a box is the box.
+    if let Ok(true) = main.update(cx, |v, cx| crate::local_links::open(v, url, cx)) {
+        return;
+    }
     if crate::pages::is_web_url(url) {
         return crate::pages::open_web_url(url, cx);
     }
@@ -171,7 +175,10 @@ fn follow(main: &WeakEntity<MainView>, url: &str, window: &mut Window, cx: &mut 
         match file {
             Some(p) => crate::editor::open(v, &p, window, cx),
             None => {
-                crate::toast::error(v, format!("Not opening {url}: not https or a file here"));
+                crate::toast::error(
+                    v,
+                    format!("Not opening {url}: not https, localhost or a file here"),
+                );
                 cx.notify();
             }
         }

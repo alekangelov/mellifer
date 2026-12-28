@@ -4,6 +4,7 @@ use mellifer_core::{Author, ChatCommand, GoalStatus, GoalTarget, RunStatus, pars
 use mellifer_protocol::files::TransferParams;
 use mellifer_protocol::phone::PhoneOnParams;
 use mellifer_protocol::review;
+use mellifer_protocol::ship;
 use mellifer_protocol::{
     APP_ERROR, AgentOptionsParams, AwayParams, BoxAddParams, BoxAutoPortsParams, BoxConnectParams,
     BoxConnectingParams, BoxForwardParams, BoxNameParams, BoxReleaseParams, BoxRentParams,
@@ -21,8 +22,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    Daemon, Error, box_files, boxes, carry, catalog, chats, connect, ends, lifecycle, phone, ports,
-    rent,
+    Daemon, Error, box_files, boxes, carry, catalog, chats, connect, ends, homes, lifecycle, phone,
+    ports, rent,
 };
 
 pub(crate) type R = Result<Value, RpcError>;
@@ -73,6 +74,24 @@ pub(crate) fn ok<T: Serialize>(v: T) -> R {
     serde_json::to_value(v).map_err(|e| RpcError::new(APP_ERROR, e.to_string()))
 }
 
+/// [`ok`] without a copy of every event: they are most of it.
+fn feed(mut f: mellifer_protocol::SessionFeed) -> R {
+    let events = std::mem::take(&mut f.events);
+    let events: Vec<Value> = events
+        .into_iter()
+        .map(|e| {
+            let mut o = serde_json::Map::new();
+            o.insert("seq".into(), e.seq.into());
+            o.insert("at".into(), e.at.into());
+            o.insert("event".into(), e.event);
+            Value::Object(o)
+        })
+        .collect();
+    let mut v = ok(f)?;
+    v["events"] = events.into();
+    Ok(v)
+}
+
 impl From<Error> for RpcError {
     fn from(e: Error) -> Self {
         RpcError::new(APP_ERROR, e.to_string())
@@ -82,7 +101,14 @@ impl From<Error> for RpcError {
 /// Every method: the box methods that talk to boxes over ssh run here,
 /// everything else goes to [`handle`].
 pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
+    if d.inner.always_on && homes::there::refused(m) {
+        return Err(RpcError::new(
+            APP_ERROR,
+            "This Mellifer runs on a box. Do that on your own computer.",
+        ));
+    }
     match m {
+        _ if m.starts_with("home.") => homes::handle(d, m, p).await,
         method::BOX_ADD => {
             let p: BoxAddParams = params(p)?;
             d.db(|s| s.add_box(p.name.trim(), p.destination.trim()))?;
@@ -128,6 +154,15 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
                     ),
                 ));
             }
+            if homes::is_home(d, &p.name) {
+                return Err(RpcError::new(
+                    APP_ERROR,
+                    format!(
+                        "Mellifer is always on there. Stop using {} for that first.",
+                        p.name
+                    ),
+                ));
+            }
             ports::disconnect(d, &host).await;
             d.db(|s| s.remove_box(&p.name))?;
             ok(true)
@@ -166,10 +201,19 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
                 text: p.text.unwrap_or_default(),
                 attachments: p.attachments,
             };
-            ok(chats::create(d, p.project_id, p.kind, p.options, first)?)
+            ok(chats::create_in(
+                d,
+                p.project_id,
+                p.kind,
+                p.options,
+                first,
+                p.copy,
+                p.beside,
+            )?)
         }
         method::SESSION_SEND => {
             let p: SessionSendParams = params(p)?;
+            crate::history::before_message(d, p.id).await?;
             ok(chats::send(d, p.id, p.message, p.now)?)
         }
         method::SESSION_STOP => {
@@ -203,6 +247,14 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
         review::method::PROOF => ok(crate::prove::follow(d, params(p)?).await?),
         review::method::SECOND_LOOK => ok(crate::second_look::second_look(d, params(p)?).await?),
         review::method::SEND => ok(crate::review::send(d, params(p)?).await?),
+        ship::method::PLAN => ok(crate::ship::plan(d, params(p)?).await?),
+        ship::method::GO => ok(crate::ship::go(d, params(p)?).await?),
+        ship::method::LOOK => ok(crate::ship::look(d, params(p)?).await?),
+        ship::method::FIX => ok(crate::ship::fix(d, params(p)?).await?),
+        ship::method::REMARKS => ok(crate::ship::remarks(d, params(p)?).await?),
+        ship::method::MERGE => ok(crate::ship::merge(d, params(p)?).await?),
+        ship::method::DONT_MERGE => ok(crate::ship::dont_merge(d, params(p)?).await?),
+        ship::method::FORGET => ok(crate::ship::forget(d, params(p)?)?),
         method::FILE_READ => ok(box_files::read(d, params(p)?).await?),
         method::FILE_SAVE => ok(box_files::save(d, params(p)?).await?),
         method::FILE_DIFF => ok(box_files::diff(d, params(p)?).await?),
@@ -238,7 +290,7 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             if p.after_seq == 0 {
                 crate::carry::opened(d, p.id);
             }
-            ok(chats::feed(d, p.id, p.after_seq, p.limit.min(5000))?)
+            feed(chats::feed(d, p.id, p.after_seq, p.limit.min(5000))?)
         }
         method::SESSION_SEEN => {
             let p: SessionSeenParams = params(p)?;
@@ -261,6 +313,22 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             let p: IdParams = params(p)?;
             ok(phone::remove(d, p.id)?)
         }
+        method::KEPT => ok(crate::kept::list(d).await?),
+        method::KEPT_DROP => ok(crate::kept::remove(d, params(p)?).await?),
+        _ if m.starts_with("copy.") => match crate::copies::handle(d, m, &p).await {
+            Some(r) => r,
+            None => handle(d, m, p),
+        },
+        _ if m.starts_with("reach.") => match crate::reach::handle(d, m, &p).await {
+            Some(r) => r,
+            None => handle(d, m, p),
+        },
+        _ if m.starts_with("start.") || m.starts_with("history.") => {
+            match crate::start::handle(d, m, &p).await {
+                Some(r) => r,
+                None => handle(d, m, p),
+            }
+        }
         method::BOX_PRICES => ok(rent::prices(d).await?),
         method::BOX_RENT => {
             let p: BoxRentParams = params(p)?;
@@ -270,7 +338,11 @@ pub async fn handle_async(d: &Daemon, m: &str, p: Value) -> R {
             let p: BoxReleaseParams = params(p)?;
             ok(rent::release(d, p).await?)
         }
-        _ if m.starts_with("agents.") || m == mellifer_protocol::agents::ANSWER => {
+        _ if m.starts_with("agents.")
+            || m == mellifer_protocol::agents::ANSWER
+            || m == mellifer_protocol::agents::FORGET_STARTS
+            || m == mellifer_protocol::agents::ALLOWED_STARTS =>
+        {
             match crate::agents::handle(d, m, &p).await {
                 Some(r) => r,
                 None => handle(d, m, p),
@@ -364,9 +436,11 @@ pub fn status_info(d: &Daemon) -> Result<StatusInfo, Error> {
         projects: chats::views(d)?,
         unread: d.db(|s| s.unread())?,
         library: crate::library::view(d)?,
+        history: crate::history::view(d),
         chats_now: chats::now(d)?,
         runs_now: crate::now::runs(d),
         questions: crate::acp::questions(d),
+        homes: homes::views(d),
     })
 }
 
@@ -378,7 +452,8 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
         }),
         method::CREW_ADD => {
             let p: CrewAddParams = params(p)?;
-            let repo = mellifer_worktree::repo_root(&p.repo)
+            let repo = mellifer_sys::expand_home(&p.repo.to_string_lossy());
+            let repo = mellifer_worktree::repo_root(&repo)
                 .map_err(|e| RpcError::new(APP_ERROR, e.to_string()))?;
             let mut c = NewCrew::new(p.name, repo);
             c.test_cmd = p.test_cmd.filter(|s| !s.trim().is_empty());
@@ -507,9 +582,16 @@ pub fn handle(d: &Daemon, m: &str, p: Value) -> R {
             ok(chat_send(d, &p.crew, &p.text)?)
         }
         method::SHUTDOWN => {
+            // Older callers send nothing with it.
+            let p: mellifer_protocol::ShutdownParams =
+                serde_json::from_value(p).unwrap_or_default();
+            if p.go_on {
+                crate::pause::go_on_later(d);
+            }
             d.request_shutdown();
             ok(true)
         }
+        method::BUSY => ok(crate::pause::busy(d)),
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("unknown method {other:?}"),
@@ -666,4 +748,26 @@ pub fn status(d: &Daemon) -> Result<StatusResult, Error> {
         today_usd,
         keeping_awake,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mellifer_protocol::{EventView, SessionFeed};
+
+    #[test]
+    fn a_feed_sent_without_a_copy_is_the_same() {
+        let event = serde_json::json!({"type": "user", "message": {"content": [1, "two"]}});
+        let f = SessionFeed {
+            events: vec![EventView {
+                seq: 3,
+                at: 7,
+                event,
+            }],
+            partial: "so far".into(),
+            working: true,
+            ..Default::default()
+        };
+        assert_eq!(feed(f.clone()).unwrap(), ok(f).unwrap());
+    }
 }

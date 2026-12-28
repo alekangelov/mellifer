@@ -38,6 +38,8 @@ pub enum Form {
     Ask(crate::projects::Ask),
     /// Prompts, project settings and schedules (library_sheets.rs).
     Library(Box<crate::library_sheets::Open>),
+    /// A chat's own copy of the project (copies.rs).
+    Copy(Box<crate::copies::Open>),
 }
 
 /// New goal (`goalModal`) or Start an agent (`newAgent`).
@@ -636,6 +638,12 @@ fn repo_path(p: &str) -> Result<String, String> {
     if p.is_empty() {
         return Err("Choose the repository's folder: press Browse, or type its path.".into());
     }
+    if let Some(b) = crate::home::here() {
+        return match p.starts_with(['/', '~']) {
+            true => Ok(p.into()),
+            false => Err(format!("Type the folder's path on {b}, like ~/shop.")),
+        };
+    }
     mellifer_sys::canonicalize(&mellifer_sys::expand_home(p))
         .map(|p| p.to_string_lossy().into_owned())
         .map_err(|e| match e.kind() {
@@ -709,6 +717,12 @@ fn open_pull_request(c: &NoPr, draft: bool) -> Result<String, String> {
         }
     };
     let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    if let Some(b) = crate::home::here() {
+        return Err(format!(
+            "The repository is on {b}. Push the branch in a terminal there, and open the pull \
+             request on GitHub."
+        ));
+    }
     if !std::path::Path::new(&c.repo).is_dir() {
         return Err(format!("The repository at {} is gone.", c.repo));
     }
@@ -1345,6 +1359,7 @@ fn submit(v: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
         Some(Form::Pr(_)) => submit_pr(v, window, cx),
         Some(Form::Ask(_)) => submit_ask(v, window, cx),
         Some(Form::Library(_)) => crate::library_sheets::submit(v, window, cx),
+        Some(Form::Copy(_)) => crate::copies::submit(v, window, cx),
         None => {}
     }
 }
@@ -1394,6 +1409,7 @@ pub fn render(v: &MainView, vp: Size<Pixels>, cx: &mut Context<MainView>) -> Opt
             crate::library_sheets::width(o),
             crate::library_sheets::render(v, o, cx),
         ),
+        Form::Copy(o) => (crate::copies::width(o), crate::copies::render(v, o, cx)),
     };
     // `.modal` + `.mbox`.
     let sheet = div()

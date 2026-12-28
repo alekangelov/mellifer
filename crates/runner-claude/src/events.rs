@@ -16,6 +16,10 @@ pub enum Event {
     User(Message),
     /// The final line of a run.
     Result(RunResult),
+    /// It wants to do something its mode doesn't allow, and waits.
+    Ask(Box<crate::talk::Ask>),
+    /// It doesn't wait for this answer any more, by [`crate::talk::Ask::id`].
+    Settled(String),
     /// Anything else (`system/status`, `active_goal`, `autocompact_state`, ...).
     Other(Value),
 }
@@ -150,6 +154,7 @@ impl Event {
             Event::Assistant(m) | Event::User(m) => m.session_id.as_deref(),
             Event::Result(r) => Some(&r.session_id),
             Event::Other(v) => v.get("session_id").and_then(Value::as_str),
+            Event::Ask(_) | Event::Settled(_) => None,
         }
     }
 }

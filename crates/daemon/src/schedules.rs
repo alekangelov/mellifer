@@ -10,6 +10,7 @@ use std::sync::MutexGuard;
 
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone};
 use mellifer_core::library::{Schedule, When};
+use mellifer_core::session::ChatMode;
 use mellifer_core::{Id, SessionKind, SessionState, usd};
 use mellifer_protocol::library::{SchedulePauseParams, method};
 use mellifer_protocol::{ChatMessage, IdParams};
@@ -109,6 +110,11 @@ pub fn save(d: &Daemon, new: Schedule, now: i64) -> Result<Schedule> {
         return bad("A terminal can't be sent a prompt.");
     }
     s.options.check().map_err(Error::Invalid)?;
+    if s.options.mode == ChatMode::Ask {
+        return bad(
+            "Nobody is there to ask when a schedule runs. Choose \"Can edit\" or \"Plan only\".",
+        );
+    }
     s.when.check().map_err(Error::Invalid)?;
     let agent = crate::agents::of_chat(d, s.kind)?;
     if let Some(c) = s.cap_usd {
@@ -301,6 +307,12 @@ pub fn run_due(d: &Daemon, now: i64) -> Result<()> {
         start(d, s, now)?;
     }
     Ok(())
+}
+
+/// Whether what chat `id` answers was sent by a schedule: nobody is there.
+pub(crate) fn sends(d: &Daemon, id: Id) -> Result<bool> {
+    let all = d.db(|s| s.schedules())?;
+    Ok(all.iter().any(|s| s.running && s.last_session == Some(id)))
 }
 
 /// What an answer in chat `id` may still cost, if a schedule asked for it.

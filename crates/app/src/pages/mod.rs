@@ -30,20 +30,24 @@ use crate::view::MainView;
 pub mod access;
 pub mod animations;
 pub mod audit;
+pub mod board;
 pub mod boxes;
 pub mod changes;
 pub mod connect;
 pub mod crews;
+pub mod earlier;
 pub mod goal;
 pub mod phone;
 pub mod project;
 pub mod prompts;
+pub mod reach;
 pub mod review;
 pub mod schedules;
 pub mod search;
 pub mod settings;
 pub mod ship;
 pub mod shortcuts;
+pub mod start;
 pub mod swarm;
 pub mod tasks;
 pub mod team;
@@ -69,10 +73,16 @@ pub enum Page {
     Search,
     Prompts,
     Schedules,
+    /// The first minutes: agents, projects, something to try.
+    Start,
+    /// Chats that were brought in from Claude and Codex.
+    Earlier,
     /// What a goal changed (a chat has a tab for it), and the demo of both.
     Changes,
     /// Every effect side by side, in the demo.
     Animations,
+    /// All chats and goals, by what they wait for.
+    Board,
 }
 
 impl Page {
@@ -85,8 +95,9 @@ impl Page {
     }
 
     /// Rail icons, top to bottom, and the page each one opens.
-    pub const RAIL: [(&'static str, Page); 11] = [
+    pub const RAIL: [(&'static str, Page); 12] = [
         ("sessions", Page::Session),
+        ("board", Page::Board),
         ("search", Page::Search),
         ("clock", Page::Schedules),
         ("inbox", Page::Tasks),
@@ -134,8 +145,11 @@ impl Page {
             Page::Search,
             Page::Prompts,
             Page::Schedules,
+            Page::Start,
+            Page::Earlier,
             Page::Changes,
             Page::Animations,
+            Page::Board,
         ];
         all.into_iter()
             .find(|p| format!("{p:?}").eq_ignore_ascii_case(n))
@@ -161,6 +175,9 @@ pub struct States {
     pub settings: settings::State,
     pub lib: crate::library::State,
     pub phone: phone::State,
+    pub start: start::State,
+    pub earlier: earlier::State,
+    pub reach: reach::State,
     /// The dropdown whose menu is open, by its element id.
     pub menu: Option<SharedString>,
     /// The right-click menu, while `menu` says it is open.
@@ -196,6 +213,8 @@ pub struct Inputs {
     /// Settings › Agents: name and command of one of the user's own.
     pub own_name: Entity<InputState>,
     pub own_command: Entity<InputState>,
+    /// Settings › When you're away.
+    pub reach: reach::Inputs,
     /// The page text box that has keyboard focus, for its focus border.
     pub focused: Option<gpui::EntityId>,
 }
@@ -316,6 +335,7 @@ impl Inputs {
         let lib = crate::library_sheets::Inputs::new(window, cx);
         let form = crate::forms::Inputs::new(window, cx);
         let theme = settings::ThemeInputs::new(window, cx);
+        let reach = reach::Inputs::new(window, cx);
         // The focus border (`.fi:focus`).
         for i in [&name, &search, &invite, &crew_model, &crew_test]
             .into_iter()
@@ -325,6 +345,7 @@ impl Inputs {
             .chain(lib.all())
             .chain(form.all())
             .chain(theme.all())
+            .chain(reach.all())
             .chain([&accent])
         {
             cx.subscribe_in(i, window, |this, state, ev: &InputEvent, _, cx| match ev {
@@ -356,6 +377,7 @@ impl Inputs {
             crew_test,
             agent_find,
             own_name,
+            reach,
             own_command,
             focused: None,
         }
@@ -407,8 +429,11 @@ pub fn render(page: Page, v: &MainView, cx: &mut Context<MainView>) -> AnyElemen
         Page::Search => search::render(v, cx),
         Page::Prompts => prompts::render(v, cx),
         Page::Schedules => schedules::render(v, cx),
+        Page::Start => start::render(v, cx),
+        Page::Earlier => earlier::render(v, cx),
         Page::Changes => changes::render(v, cx),
         Page::Animations => animations::render(v, cx),
+        Page::Board => board::render(v, cx),
     }
 }
 
@@ -1095,6 +1120,7 @@ mod tests {
             on_rail,
             [
                 Page::Session,
+                Page::Board,
                 Page::Search,
                 Page::Schedules,
                 Page::Boxes,

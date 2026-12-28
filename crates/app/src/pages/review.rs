@@ -1926,6 +1926,10 @@ fn load_diff(repo: &Path, branch: &str, runs: &[i64]) -> Result<Vec<FileDiff>, S
 
 /// Live: open goal `id`'s diff over the page `from`.
 pub(crate) fn open_diff(v: &mut MainView, id: i64, from: Page, cx: &mut Context<MainView>) {
+    // The repository is on the box, and only the service there reads it.
+    if crate::home::here().is_some() {
+        return super::changes::open_goal(v, id, cx);
+    }
     let found = v.model.live.as_deref().and_then(|st| {
         let (cv, gv) = find_goal(st, id)?;
         Some((

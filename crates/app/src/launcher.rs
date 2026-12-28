@@ -214,26 +214,16 @@ fn lead(e: impl IntoElement) -> Div {
         .child(e)
 }
 
-/// The pane: `p` with nothing picked in it, or no project at all.
-pub fn render(
-    v: &MainView,
-    p: Option<&ProjectView>,
-    s: &SessionView,
-    cx: &mut Context<MainView>,
-) -> Div {
-    let mut sessions: Vec<&Session> = p.map(|p| p.sessions.iter().collect()).unwrap_or_default();
+/// The pane: `p` with nothing picked in it.
+pub fn render(v: &MainView, p: &ProjectView, s: &SessionView, cx: &mut Context<MainView>) -> Div {
+    let mut sessions: Vec<&Session> = p.sessions.iter().collect();
     // Not what was just deleted and can still be undone.
     sessions.retain(|s| !v.toasts.removals.hides(&session_key(s.id, s.kind)));
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-    let id = p.map(|p| p.project.id).unwrap_or_default();
+    let id = p.project.id;
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"));
-    let (name, path) = match p {
-        Some(p) => (
-            p.project.name.clone(),
-            short(&p.project.path, home.ok().as_deref()),
-        ),
-        None => ("Open a folder to start".into(), String::new()),
-    };
+    let name = p.project.name.clone();
+    let path = short(&p.project.path, home.ok().as_deref());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -244,10 +234,8 @@ pub fn render(
         .max_w(crate::looks::chat_width())
         .mx_auto()
         .flex()
-        .flex_col();
-    if p.is_some() {
-        below = below.child(v.command_row(id, cx));
-    }
+        .flex_col()
+        .child(v.command_row(id, cx));
     for s in sessions
         .iter()
         .filter(|s| s.kind != SessionKind::Terminal)
@@ -266,22 +254,30 @@ pub fn render(
                 })),
         );
     }
-    below = match p {
-        Some(_) => below.child(
+    let earlier = crate::pages::earlier::count(v, Some(id));
+    below = below
+        .when(earlier > 0, |d| {
+            let n = match earlier {
+                1 => "1 earlier chat".to_string(),
+                n => format!("{n} earlier chats"),
+            };
+            d.child(
+                row("project-earlier")
+                    .child(lead(icon("clock", 13., MUTE)))
+                    .child(text(n, 13., MUTE))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        crate::pages::earlier::open(v, Some(id), cx);
+                    })),
+            )
+        })
+        .child(
             row("project-term")
                 .child(lead(icon("terminal", 13., MUTE)))
                 .child(text("New terminal", 13., MUTE))
                 .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                     v.new_terminal(id, cx);
                 })),
-        ),
-        None => below.child(
-            div()
-                .flex()
-                .justify_center()
-                .child(v.open_folder_button(cx)),
-        ),
-    };
+        );
 
     div()
         .size_full()
@@ -302,7 +298,7 @@ pub fn render(
                         .mt(px(20.)),
                 )
                 .when(!path.is_empty(), |d| {
-                    let full = p.map(|p| p.project.path.clone()).unwrap_or_default();
+                    let full = p.project.path.clone();
                     d.child(
                         mono_text(path, 13., DIM)
                             .id("project-path")

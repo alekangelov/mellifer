@@ -5,19 +5,27 @@
 //! `claude` itself, and this crate only runs that unmodified binary.
 
 pub mod events;
+pub mod talk;
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub use mellifer_core::remote::Remote;
+pub use mellifer_core::remote::{BoxProc, Remote};
 use mellifer_core::session::Media;
 
 use mellifer_runner_acp::wire;
-use tokio::io::{AsyncWriteExt, BufReader};
+use talk::{Heard, Then};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+pub use mellifer_runner_acp::wire::OnSend;
+pub use talk::{Ask, Talk, Talker};
 
 pub use events::{Block, Denial, Event, Init, Message, RunResult, parse_line};
 
@@ -51,6 +59,10 @@ pub struct RunConfig {
     /// Run on a box over the user's `ssh` instead of on this machine. The
     /// command line is the same; only the launcher changes.
     pub remote: Option<Remote>,
+    /// `PORT` for it and what it starts here. On a box: [`Remote::port`].
+    pub port: Option<u16>,
+    /// More of the environment, for one that runs here.
+    pub env: Vec<(String, String)>,
     pub prompt: String,
     /// Images and PDFs that go with the prompt.
     pub media: Vec<Media>,
@@ -77,6 +89,9 @@ pub struct RunConfig {
     pub append_system_prompt: Option<String>,
     /// JSON for `--settings` (e.g. sandbox settings).
     pub settings: Option<String>,
+    /// Keep its stdin open, to answer what it asks and to send more. Without
+    /// it the run is one message, and nobody is there.
+    pub talk: Option<Talk>,
     /// Append every raw stdout line to this file.
     pub record_to: Option<PathBuf>,
 }
@@ -104,6 +119,8 @@ impl RunConfig {
             claude_bin: PathBuf::from("claude"),
             cwd: cwd.into(),
             remote: None,
+            port: None,
+            env: Vec::new(),
             prompt: prompt.into(),
             media: Vec::new(),
             add_dirs: Vec::new(),
@@ -119,6 +136,7 @@ impl RunConfig {
             json_schema: None,
             append_system_prompt: None,
             settings: None,
+            talk: None,
             record_to: None,
         }
     }
@@ -160,7 +178,9 @@ impl RunConfig {
             "--permission-mode".into(),
             self.permission_mode.clone(),
         ];
-        if self.unattended {
+        if self.talk.as_ref().is_some_and(|t| t.ask) {
+            a.push("--permission-prompt-tool=stdio".into());
+        } else if self.unattended {
             a.extend(["--permission-prompts".into(), "none".into()]);
         }
         if self.partial {
@@ -211,7 +231,7 @@ impl RunConfig {
         } else {
             MAX_ARG_PROMPT
         };
-        !self.media.is_empty() || self.prompt.len() > max
+        self.talk.is_some() || !self.media.is_empty() || self.prompt.len() > max
     }
 
     /// The line sent when [`RunConfig::on_stdin`].
@@ -226,19 +246,21 @@ impl RunConfig {
         if !self.prompt.is_empty() {
             content.push(serde_json::json!({"type": "text", "text": self.prompt}));
         }
+        if let Some(t) = &self.talk {
+            return talk::message(&t.uuid, content.into()).to_string();
+        }
         let msg = serde_json::json!({
             "type": "user",
             "message": {"role": "user", "content": content},
         });
-        format!("{msg}\n")
+        msg.to_string()
     }
 }
 
-/// What we know about a run on a box: the pid its wrapper printed.
+/// What we know about a run on a box: what its wrapper printed.
 #[derive(Debug, Default)]
 struct RemoteState {
-    pid: Option<u32>,
-    pgid: Option<u32>,
+    proc: Option<BoxProc>,
     /// Stop was asked for before the pid arrived.
     stop_pending: bool,
 }
@@ -253,17 +275,25 @@ fn spawn_ssh(r: &Remote, args: Vec<String>) {
 pub struct Stopper {
     pid: u32,
     remote: Option<(Remote, Arc<Mutex<RemoteState>>)>,
+    talker: Talker,
 }
 
 impl Stopper {
+    /// The process on this computer.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Send SIGINT (never SIGTERM) so the turn ends cleanly and `claude`
     /// still prints its final `result` with the cost so far. On a box this
-    /// is `ssh <box> -- kill -INT <pid>`.
+    /// is [`BoxProc::stop_script`] over ssh.
     pub fn stop(&self) -> Result<()> {
+        // It is told nothing more, and has nobody left to ask.
+        self.talker.end();
         if let Some((r, st)) = &self.remote {
             let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
-            match st.pid {
-                Some(pid) => spawn_ssh(r, r.stop_args(pid)),
+            match &st.proc {
+                Some(p) => spawn_ssh(r, r.stop_args(p)),
                 None => st.stop_pending = true,
             }
             return Ok(());
@@ -277,18 +307,18 @@ impl Stopper {
     pub fn stop_group(&self) -> Result<()> {
         if let Some((r, st)) = &self.remote {
             let st = st.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(g) = st.pgid {
-                spawn_ssh(r, r.stop_group_args(g));
+            if let Some(p) = st.proc.as_ref().filter(|p| p.pgid.is_some()) {
+                spawn_ssh(r, r.stop_group_args(p));
             }
         }
         mellifer_sys::interrupt_group(self.pid).map_err(Error::Signal)
     }
 
-    /// The agent's pid on the box, once its wrapper printed it.
-    pub fn remote_pid(&self) -> Option<u32> {
+    /// The agent on the box, once its wrapper said which it is.
+    pub fn remote_proc(&self) -> Option<BoxProc> {
         self.remote
             .as_ref()
-            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.pid))
+            .and_then(|(_, st)| st.lock().ok().and_then(|s| s.proc.clone()))
     }
 }
 
@@ -322,6 +352,30 @@ pub struct Run {
     result: Option<RunResult>,
     pid: u32,
     remote: Option<(Remote, Arc<Mutex<RemoteState>>)>,
+    talker: Talker,
+    talk: Option<Talk>,
+    course: talk::Course,
+    /// Close its stdin when it said nothing for this long, from then on.
+    patience: Option<(Duration, Instant)>,
+    idle: bool,
+    /// The answer has its `result`, whatever the process does after it.
+    over: bool,
+    /// Read already, and not handed out yet.
+    unread: VecDeque<(String, Event)>,
+    /// When one that gets no other message is told to end, see [`LEAVE`].
+    leave_at: Option<Instant>,
+    told_to_leave: bool,
+}
+
+/// One with a command left in the background never ends by itself (2.1.354).
+/// How long after its result it gets for that, where nobody talks to it again.
+const LEAVE: Duration = Duration::from_secs(3);
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Not said to a link: there the agent goes on without us.
+        self.talker.leave();
+    }
 }
 
 impl Run {
@@ -339,7 +393,11 @@ impl Run {
                     cwd: cfg.cwd.to_string_lossy().into_owned(),
                     ..r.clone()
                 };
-                let (bin, args) = r.launch(&cfg.claude_bin.to_string_lossy(), &cfg.args());
+                let bin = cfg.claude_bin.to_string_lossy();
+                let (bin, args) = match cfg.talk {
+                    Some(_) => r.talk(&bin, &cfg.args()),
+                    None => r.launch(&bin, &cfg.args()),
+                };
                 (bin, args, PathBuf::from("/"))
             }
         };
@@ -358,6 +416,12 @@ impl Run {
             .kill_on_drop(cfg.remote.as_ref().is_some_and(|r| r.link.is_some()));
         // On its own: a Ctrl-C in the user's terminal must not hit runs.
         mellifer_sys::isolate(cmd.as_std_mut());
+        if let Some(p) = cfg.port {
+            cmd.env("PORT", p.to_string());
+        }
+        if cfg.remote.is_none() {
+            cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
+        }
         let mut child = cmd.spawn().map_err(|source| match source.kind() {
             // A folder that is gone gives the same error.
             std::io::ErrorKind::NotFound if cfg.remote.is_none() && dir.is_dir() => {
@@ -369,15 +433,20 @@ impl Run {
             },
         })?;
         let pid = child.id().unwrap_or_default();
-        if let Some(mut stdin) = child.stdin.take() {
-            let line = cfg.message();
+        let talker = Talker::default();
+        talker.starts_in(cfg.cwd.to_string_lossy().into_owned());
+        if let Some(stdin) = child.stdin.take() {
             // Beside the reading: a big image fills the pipe before claude
             // reads it. Closing stdin ends the conversation after this turn.
             // If claude is gone, its exit says why.
-            tokio::spawn(async move {
-                let _ = stdin.write_all(line.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            });
+            let out = wire::writer(stdin);
+            let link = cfg.remote.as_ref().is_some_and(|r| r.link.is_some());
+            match &cfg.talk {
+                Some(t) => talker.begin(out, link, t, &cfg.message()),
+                None => {
+                    let _ = out.send(cfg.message());
+                }
+            }
         }
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -406,7 +475,92 @@ impl Run {
                 };
                 (r, Arc::new(Mutex::new(RemoteState::default())))
             }),
+            talker,
+            talk: cfg.talk.clone(),
+            course: talk::Course::default(),
+            patience: None,
+            idle: false,
+            over: false,
+            unread: VecDeque::new(),
+            leave_at: None,
+            told_to_leave: false,
         })
+    }
+
+    /// Whoever answers what it asks.
+    pub fn talker(&self) -> Talker {
+        self.talker.clone()
+    }
+
+    /// The answer is over and it waits for [`Run::again`]. Only with
+    /// [`Talk::stay`].
+    pub fn is_idle(&self) -> bool {
+        self.idle && self.unread.is_empty()
+    }
+
+    /// The answer is over. Its process may go on for as long as it likes: a
+    /// server it started keeps it there.
+    pub fn is_over(&self) -> bool {
+        self.over && self.unread.is_empty()
+    }
+
+    /// It began something of its own since it was idle: a server it left
+    /// running ended, say. Read on to hear it.
+    pub fn speaks(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
+    /// What it left running, as commands.
+    pub fn left(&self) -> Vec<String> {
+        self.course.left()
+    }
+
+    /// How the answer ended, for one that [`Run::is_over`].
+    pub fn outcome(&self) -> Outcome {
+        let bad = self.result.as_ref().is_none_or(|r| r.is_error);
+        Outcome {
+            session_id: self.session_id.clone(),
+            result: self.result.clone(),
+            exit_code: Some(bad.into()),
+            stderr: String::new(),
+        }
+    }
+
+    /// Close its stdin: it ends when it is done. Read it to the end after
+    /// that.
+    pub fn finish(&mut self) {
+        self.idle = false;
+        self.patience = None;
+        self.talker.end();
+    }
+
+    /// Send the next message to a run that [`Run::is_idle`] or
+    /// [`Run::speaks`]. What it was started with stays: only the prompt, its
+    /// media and its uuid count. False: it is gone.
+    pub fn again(&mut self, cfg: &RunConfig) -> bool {
+        let busy = self.speaks();
+        let Some(t) = cfg.talk.as_ref().filter(|_| self.idle || busy) else {
+            return false;
+        };
+        (self.idle, self.over) = (false, false);
+        self.result = None;
+        self.talker.next(&t.uuid, cfg.message(), busy)
+    }
+
+    /// Read what it said since it is idle. False when it can't be used any
+    /// more: it is gone, or it does something nobody asked for.
+    pub async fn quiet(&mut self) -> bool {
+        while self.unread.is_empty() {
+            let next = tokio::time::timeout(Duration::ZERO, self.next_raw()).await;
+            match next {
+                // The end of its output can come later than its own.
+                Err(_) => return self.idle && matches!(self.child.try_wait(), Ok(None)),
+                Ok(Ok(Some((_, Event::Other(_))))) => {}
+                Ok(Ok(Some(ev))) => self.unread.push_back(ev),
+                Ok(_) => break,
+            }
+        }
+        false
     }
 
     /// The local process: `claude`, or `ssh` for a run on a box.
@@ -415,14 +569,15 @@ impl Run {
     }
 
     /// The agent's pid on the box, once known.
-    pub fn remote_pid(&self) -> Option<u32> {
-        self.stopper().remote_pid()
+    pub fn remote_proc(&self) -> Option<BoxProc> {
+        self.stopper().remote_proc()
     }
 
     pub fn stopper(&self) -> Stopper {
         Stopper {
             pid: self.pid,
             remote: self.remote.clone(),
+            talker: self.talker.clone(),
         }
     }
 
@@ -433,17 +588,16 @@ impl Run {
             return false;
         };
         let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
-        if st.pid.is_some() {
+        if st.proc.is_some() {
             return false;
         }
-        let Some((pid, pgid)) = mellifer_core::remote::parse_pid_line(line) else {
+        let Some(p) = mellifer_core::remote::parse_pid_line(line) else {
             return false;
         };
-        st.pid = Some(pid);
-        st.pgid = pgid;
         if st.stop_pending {
-            spawn_ssh(r, r.stop_args(pid));
+            spawn_ssh(r, r.stop_args(&p));
         }
+        st.proc = Some(p);
         true
     }
 
@@ -460,23 +614,83 @@ impl Run {
 
     /// Like [`Run::next_event`], with the raw JSON line too.
     pub async fn next_raw(&mut self) -> Result<Option<(String, Event)>> {
+        if let Some(ev) = self.unread.pop_front() {
+            return Ok(Some(ev));
+        }
         loop {
-            let Some(line) = self.lines.next().await? else {
+            let leave_at = self.leave_at;
+            let at = self.patience.filter(|_| !self.talker.asking());
+            let line = tokio::select! {
+                line = self.lines.next() => line?,
+                () = until(at.map(|(_, at)| at)), if at.is_some() => {
+                    self.finish();
+                    continue;
+                }
+                () = until(leave_at), if leave_at.is_some() => {
+                    self.leave_at = None;
+                    self.told_to_leave = true;
+                    let _ = self.stopper().stop();
+                    continue;
+                }
+            };
+            let Some(line) = line else {
                 return Ok(None);
             };
+            if let Some((wait, at)) = &mut self.patience {
+                *at = Instant::now() + *wait;
+            }
             if line.trim().is_empty() || self.take_pid_line(&line) {
                 continue;
             }
             if let Some(f) = self.record.as_mut() {
                 writeln!(f, "{line}")?;
             }
-            let ev = parse_line(&line)
+            let mut ev = parse_line(&line)
                 .unwrap_or_else(|_| Event::Other(serde_json::Value::String(line.clone())));
+            if let Event::Other(v) = &ev
+                && v["type"] == "system"
+            {
+                self.course.see(v);
+            }
+            if let Some(t) = &self.talk
+                && let Event::Other(v) = &ev
+                && (v["type"] == "control_request" || v["type"] == "control_cancel_request")
+            {
+                match self.talker.hear(v, t.ask) {
+                    Heard::Ask(a) => ev = Event::Ask(a),
+                    Heard::Back(id) => ev = Event::Settled(id),
+                    Heard::Nothing => {}
+                }
+            }
+            if matches!(ev, Event::Assistant(_) | Event::User(_)) {
+                let v = serde_json::from_str(&line).unwrap_or_default();
+                self.course.follow(&v);
+                self.talker.follow(&v);
+            }
+            if matches!(ev, Event::Init(_) | Event::Assistant(_) | Event::Ask(_)) {
+                (self.idle, self.over, self.leave_at) = (false, false, None);
+            }
             if let Some(id) = ev.session_id() {
                 self.session_id = Some(id.to_string());
             }
             if let Event::Result(r) = &ev {
                 self.result = Some(r.clone());
+                let v = serde_json::from_str(&line).unwrap_or_default();
+                let then = self.course.then(&self.talker, &v, r.is_error);
+                self.over = !matches!(then, Then::Wait(_));
+                self.course.over();
+                if let Some(stay) = self.talk.as_ref().map(|t| t.stay) {
+                    self.patience = None;
+                    match then {
+                        Then::Rest if stay => self.idle = true,
+                        Then::Rest | Then::Close => self.finish(),
+                        Then::Wait(t) => self.patience = Some((t, Instant::now() + t)),
+                    }
+                }
+                // Whoever talks to it decides what becomes of it.
+                if self.talk.is_none() && self.over && !self.course.left().is_empty() {
+                    self.leave_at = Some(Instant::now() + LEAVE);
+                }
             }
             return Ok(Some((line, ev)));
         }
@@ -484,6 +698,7 @@ impl Run {
 
     /// Drain the remaining events and wait for the process to exit.
     pub async fn wait(mut self) -> Result<Outcome> {
+        self.finish();
         while self.next_event().await?.is_some() {}
         let status = self.child.wait().await?;
         let stderr = match self.stderr.take() {
@@ -491,12 +706,20 @@ impl Run {
             None => String::new(),
         };
         Ok(Outcome {
-            session_id: self.session_id,
-            result: self.result,
-            exit_code: status.code(),
+            session_id: self.session_id.take(),
+            result: self.result.take(),
+            exit_code: match self.told_to_leave {
+                // It had said everything.
+                true => Some(0),
+                false => status.code(),
+            },
             stderr,
         })
     }
+}
+
+async fn until(at: Option<Instant>) {
+    tokio::time::sleep_until(at.unwrap_or_else(Instant::now)).await;
 }
 
 /// Run to the end, calling `on_event` for each event.
@@ -566,7 +789,7 @@ mod tests {
         assert_eq!(parts[0]["source"]["media_type"], "image/png");
         assert_eq!(parts[1]["type"], "document");
         assert_eq!(parts[2]["text"], "what is this?");
-        assert_eq!(c.message().matches('\n').count(), 1);
+        assert!(!c.message().contains('\n'));
 
         let long = RunConfig::new("/tmp", "x".repeat(40_000));
         assert!(long.on_stdin());

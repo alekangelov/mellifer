@@ -1,0 +1,69 @@
+[package]
+name = "mellifer-update"
+description = "Installing Mellifer, keeping it up to date, and going back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Looking for a new version and getting it. The small programs that only start
+# the right version do without.
+net = ["dep:ureq", "dep:rustls"]
+# `mellifer-release`, for whoever makes a release. Never shipped.
+release = ["dep:getrandom"]
+
+[lib]
+name = "mellifer_update"
+
+# Installs, puts an update in place, goes back, uninstalls.
+[[bin]]
+name = "mellifer-setup"
+path = "src/bin/setup.rs"
+
+# What the start menu opens: it starts the version that is current.
+[[bin]]
+name = "mellifer-open"
+path = "src/bin/open.rs"
+
+# `mellifer` for a terminal, the same way.
+[[bin]]
+name = "mellifer-command"
+path = "src/bin/command.rs"
+
+[[bin]]
+name = "mellifer-release"
+path = "src/bin/release.rs"
+required-features = ["release"]
+
+# Is its own made-up service and app, so it needs its own `main`.
+[[test]]
+name = "changes"
+harness = false
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+flate2 = "1.1.11"
+getrandom = { version = "0.4.4", optional = true }
+mellifer-protocol = { version = "0.1.0", path = "../protocol" }
+mellifer-sys = { version = "0.1.0", path = "../sys", features = ["setup"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+semver = "1.0.28"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = { version = "0.4.47", default-features = false }
+thiserror = "2.0.21"
+# No compression of answers, no cookies, no proxy secrets in our logs. Trust is
+# what the system trusts, so a company's own certificates work.
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"], optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

@@ -359,8 +359,10 @@ pub fn resume_goal(d: &Daemon, goal: Goal) -> Result<Goal> {
         say(d, g.crew_id, Some(g.id), Author::Crew, &text)?;
         return Ok(g);
     }
-    if broke && let Some(mut r) = repair::load(d, goal.id)? {
-        // The repair asked for now starts when there is budget for it.
+    if retry && let Some(mut r) = repair::load(d, goal.id)? {
+        // Kept with the goal: another look at it (of the merge that is ending,
+        // or of a run) may start the merge before ours below does, and with
+        // the budget used up it starts later.
         r.allowed = true;
         repair::save(d, goal.id, &r)?;
     }
@@ -986,6 +988,10 @@ const FORWARD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(24
 
 pub async fn scheduler(d: Daemon) {
     let mut shutdown = d.shutdown_requested();
+    tokio::select! {
+        _ = crate::left::clear_runs(&d) => {}
+        _ = shutdown.changed() => return,
+    }
     if let Err(e) = resume_merges(&d) {
         eprintln!("melliferd: going on with merges: {e}");
     }
@@ -1076,5 +1082,33 @@ mod tests {
         maybe_merge(&d, 1, true).unwrap();
         maybe_merge(&d, 1, false).unwrap();
         assert_eq!(ending(), Some(true));
+    }
+
+    /// Between "running again" and our own look, the merge that is ending can
+    /// look too, and it knows nothing of the retry. So the goal has to.
+    #[test]
+    fn a_retry_counts_whoever_starts_the_merge() {
+        let (_dir, d) = exec::tests::daemon();
+        d.db(|s| {
+            let crew = s.add_crew(&mellifer_store::NewCrew {
+                name: "web".into(),
+                repo: "/r".into(),
+                test_cmd: None,
+                checkin_minutes: 240,
+                max_parallel: 1,
+                default_budget_usd: 5.0,
+                model: None,
+                agent: Agent::Claude,
+                boxes: vec![],
+                run_mode: RunMode::Local,
+            })?;
+            let g = s.create_goal(crew.id, "g", None, 5.0)?;
+            s.set_goal_status(g.id, GoalStatus::Failed, Some("markers left"))
+        })
+        .unwrap();
+        repair::save(&d, 1, &repair::Repair::default()).unwrap();
+        let g = resume_goal(&d, d.db(|s| s.goal(1)).unwrap()).unwrap();
+        assert_ne!(g.status, GoalStatus::Failed);
+        assert!(repair::load(&d, 1).unwrap().unwrap().allowed);
     }
 }

@@ -54,6 +54,7 @@ pub struct Item {
     pub mark: Option<Mark>,
     /// Its shortcut, from `keys.rs`.
     pub keys: SharedString,
+    pub note: SharedString,
     /// Takes something away: red under the highlight.
     pub danger: bool,
     /// A line above it.
@@ -78,6 +79,12 @@ impl Item {
 
     pub fn keys(mut self, keys: impl Into<SharedString>) -> Self {
         self.keys = keys.into();
+        self
+    }
+
+    /// Words under its label.
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = note.into();
         self
     }
 
@@ -136,6 +143,7 @@ pub fn item(
         label: label.into(),
         mark: None,
         keys: SharedString::default(),
+        note: SharedString::default(),
         danger: false,
         sep: false,
         picked: false,
@@ -236,7 +244,7 @@ pub fn copy(label: &'static str, text: impl Into<String>) -> Item {
     .icon("copy")
 }
 
-fn reveal(path: PathBuf) -> Item {
+pub fn reveal(path: PathBuf) -> Item {
     let label = if cfg!(windows) {
         "Show in Explorer"
     } else if cfg!(target_os = "macos") {
@@ -452,7 +460,12 @@ pub fn project(v: &MainView, id: Option<Id>, key: Option<String>, name: String) 
             .icon("plus"),
         );
     }
-    out.push(item("New terminal", move |v, _, cx| v.new_terminal(id, cx)).icon("terminal"));
+    out.push(
+        item("New terminal", move |v, _, cx| {
+            v.new_terminal_beside(id, None, cx)
+        })
+        .icon("terminal"),
+    );
     out.push(
         item("Project settings", move |v, window, cx| {
             crate::library_sheets::project(v, id, window, cx)
@@ -521,6 +534,14 @@ pub fn session(v: &MainView, key: &str, name: &str, tab: bool) -> Vec<Item> {
     }
     if s.kind.is_chat() {
         out.extend(places(v, id, project));
+    }
+    if s.copy.as_ref().is_some_and(|c| c.is_ready()) {
+        out.push(
+            item("New terminal in its copy", move |v, _, cx| {
+                v.new_terminal_beside(project, Some(id), cx)
+            })
+            .icon("terminal"),
+        );
     }
     // `name` can be cut short to fit a tab.
     let old = s.title.clone();

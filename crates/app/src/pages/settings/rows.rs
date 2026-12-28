@@ -576,15 +576,20 @@ fn drop_scheme(name: &str) -> Result<(), String> {
 /// The cards of a section: a heading, and its rows.
 type Card = (&'static str, &'static [&'static Def]);
 
-static GENERAL: &[Card] = &[(
-    "",
-    &[
-        &prefs::LAUNCH,
-        &prefs::CLOSE,
-        &prefs::AUTOSTART,
-        &prefs::NOTIFY,
-    ],
-)];
+static GENERAL: &[Card] = &[
+    (
+        "",
+        &[
+            &prefs::LAUNCH,
+            &prefs::CLOSE,
+            &prefs::AUTOSTART,
+            &prefs::NOTIFY,
+        ],
+    ),
+    (UPDATES, &[&prefs::LOOK, &prefs::INSTALL]),
+];
+/// This card also says how the updates are.
+const UPDATES: &str = "Updates";
 static LOOKS: &[Card] = &[
     ("", &[&prefs::BACKGROUND, &prefs::ACCENT]),
     (
@@ -701,11 +706,15 @@ pub(super) fn section(
         if !title.is_empty() {
             out = out.child(h3(*title));
         }
-        let rows: Vec<Div> = defs
+        let mut rows: Vec<Div> = defs
             .iter()
             .filter(|d| d.here())
             .map(|d| row(v, d, cx))
             .collect();
+        if *title == UPDATES {
+            rows.insert(0, crate::updates::row(v, cx));
+            rows.extend(crate::updates::more(v, cx));
+        }
         out = out.child(scard(rows));
     }
     out

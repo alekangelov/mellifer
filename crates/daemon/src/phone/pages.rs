@@ -3,9 +3,11 @@
 
 use std::fmt::Write as _;
 
+use mellifer_core::asks::Question;
 use mellifer_core::ends::How;
 use mellifer_core::phone::{accent, cut_off, esc, line, markdown};
 use mellifer_core::said::{self, Said as Part};
+use mellifer_core::session::ChatMode;
 use mellifer_core::{Id, Project, Session, SessionKind, SessionState, stop};
 use mellifer_protocol::{EventView, SessionFeed};
 
@@ -78,12 +80,24 @@ pub(super) fn asset(path: &str) -> Option<(&'static str, Vec<u8>)> {
 
 const MANIFEST: &str = r##"{"name":"Mellifer","short_name":"Mellifer","start_url":"/","scope":"/","display":"standalone","background_color":"#000000","theme_color":"#000000","icons":[{"src":"/icon-180.png","sizes":"180x180","type":"image/png"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}]}"##;
 
+/// What the user set in the app under `key`.
+fn set(d: &Daemon, key: &str) -> Option<String> {
+    let saved = std::fs::read_to_string(d.config().home.join("app-settings.json")).ok()?;
+    let saved = serde_json::from_str::<serde_json::Value>(&saved).ok()?;
+    saved[key].as_str().map(str::to_string)
+}
+
+/// What a new chat may do, as set in the app.
+pub(super) fn new_mode(d: &Daemon) -> ChatMode {
+    let set = set(d, "new_chat_mode");
+    set.and_then(|m| ChatMode::parse(&m)).unwrap_or_default()
+}
+
 /// The accent the user chose in the app.
 fn look(d: &Daemon) -> u32 {
-    let saved = std::fs::read_to_string(d.config().home.join("app-settings.json")).ok();
-    let saved = saved.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let hex = saved.as_ref().and_then(|v| v["accent"].as_str());
+    let hex = set(d, "accent");
     let hex = hex
+        .as_deref()
         .and_then(|h| h.strip_prefix('#'))
         .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
     accent(
@@ -141,6 +155,70 @@ fn hidden(name: &str, value: &str) -> String {
     )
 }
 
+/// What goes with every form of a chat that was made at `at`.
+pub(super) fn keys(csrf: &str, at: i64) -> String {
+    hidden("k", csrf) + &hidden("at", &at.to_string())
+}
+
+/// A question with its answers. All that a yes allows is on the page.
+fn ask(q: &Question, keys: &str, may_allow: bool) -> String {
+    let o = mellifer_core::reach::offer(q);
+    let mut out = format!(
+        "<div class=\"asks\"><b>{}</b>",
+        esc(&line(&asks_for(q), 200))
+    );
+    // With all of it shown this is a part of that.
+    let detail = mellifer_core::reach::lines(&q.detail, 600);
+    if o.whole.is_none() && !detail.is_empty() {
+        let _ = write!(out, "<p>{}</p>", esc(&detail));
+    }
+    let why = match &o.whole {
+        Some(w) => {
+            let _ = write!(out, "<pre>{}</pre>", esc(w));
+            // Under the block and in other letters: no command can write here.
+            for l in o.about.lines() {
+                let _ = write!(out, "<p>{}</p>", esc(l));
+            }
+            if o.once.is_none() {
+                "To allow this, go to your computer."
+            } else if !may_allow {
+                "To allow this, go to your computer: this connection isn't encrypted. Through \
+                 Tailscale it can be allowed here."
+            } else {
+                ""
+            }
+        }
+        None => mellifer_core::reach::why_not(q),
+    };
+    if !why.is_empty() {
+        let _ = write!(out, "<p>{why}</p>");
+    }
+    let _ = write!(
+        out,
+        "<form method=\"post\" action=\"/chat/{}/answer\">{keys}{}",
+        q.session,
+        hidden("q", &q.id)
+    );
+    if o.no.is_some() {
+        out += "<button class=\"big no\" name=\"say\" value=\"no\">No</button>";
+    }
+    if let (Some(w), true) = (o.seen(), o.once.is_some() && may_allow) {
+        out += &hidden("saw", &super::mark(&w));
+        out += "<button class=\"big\" name=\"say\" value=\"once\">Allow once</button>";
+    }
+    out + "</form></div>"
+}
+
+fn asks_for(q: &Question) -> String {
+    use mellifer_core::asks::AskKind;
+    match q.kind {
+        AskKind::Command => "Asks to run a command".into(),
+        AskKind::Edit => "Asks to change files".into(),
+        AskKind::Read => "Asks to read a file".into(),
+        AskKind::Other => q.words(),
+    }
+}
+
 fn error(e: &str) -> String {
     format!("<p class=\"err\" role=\"alert\">{}</p>", esc(e))
 }
@@ -185,6 +263,7 @@ fn row(id: Id, dot: &str, title: &str, below: &str, at: i64) -> String {
 pub(super) fn home(d: &Daemon) -> Result<Page> {
     let st = api::status(d)?;
     let (projects, unread) = (chats::views(d)?, d.db(|s| s.unread())?);
+    let asks = crate::acp::questions(d);
     let mut all: Vec<(&Project, &Session)> = projects
         .iter()
         .flat_map(|p| p.sessions.iter().map(move |s| (&p.project, s)))
@@ -196,6 +275,10 @@ pub(super) fn home(d: &Daemon) -> Result<Page> {
         let end = unread.iter().find(|e| e.session_id == s.id);
         let at = s.updated_at;
         let mut below = place(p, s);
+        if let Some(q) = asks.iter().find(|q| q.session == s.id) {
+            needs += &row(s.id, "ask", &s.title, &line(&q.words(), 200), q.at);
+            continue;
+        }
         match (s.state, end.map(|e| e.how)) {
             (SessionState::Working, _) => {
                 working += &row(s.id, "work", &s.title, &below, at);
@@ -284,13 +367,27 @@ pub(super) fn new_chat(d: &Daemon, csrf: &str, said: &Said) -> Result<Page> {
              <div class=\"seg\"><label><input type=\"radio\" name=\"agent\" value=\"claude\"{}>\
              <span>Claude</span></label><label><input type=\"radio\" name=\"agent\" \
              value=\"codex\"{}><span>Codex</span></label></div>\
-             <button class=\"big\">Start</button>\
+             <button class=\"big\">Start</button><p class=\"help\">{}{}</p>\
              <fieldset><legend>In project</legend>{list}</fieldset></form>",
             hidden("k", csrf),
             said.error.as_deref().map(error).unwrap_or_default(),
             esc(&said.draft),
             on(!codex),
             on(codex),
+            match new_mode(d) {
+                // The agent is chosen on this page, so what is true for each.
+                ChatMode::Edit =>
+                    "Can edit: works in the folder and asks for some things. Change \
+                                   it on your computer.",
+                m => m.about(SessionKind::Claude),
+            },
+            match new_mode(d) {
+                m if crate::agents::fit(d, SessionKind::Codex, false, m) != m => format!(
+                    " {} It starts as \"Plan only\".",
+                    esc(mellifer_core::agents::CANT_ASK)
+                ),
+                _ => String::new(),
+            },
         )
     };
     let body = format!(
@@ -306,7 +403,7 @@ pub(super) fn chat(d: &Daemon, csrf: &str, s: &Session, said: &Said) -> Result<P
     let p = d.db(|x| x.project(s.project_id))?;
     let working = chats::feed(d, s.id, i64::MAX, 1)?.working;
     let who = agent(s.kind);
-    let keys = hidden("k", csrf) + &hidden("at", &s.created_at.to_string());
+    let keys = keys(csrf, s.created_at);
     let stop = format!(
         "<button class=\"halt\" form=\"halt\" formnovalidate aria-label=\"Stop\">{STOP}</button>"
     );
@@ -321,7 +418,11 @@ pub(super) fn chat(d: &Daemon, csrf: &str, s: &Session, said: &Said) -> Result<P
          <button class=\"go\" aria-label=\"Send\">{UP}</button></form></footer>\
          <main class=\"talk\"><div class=\"feed\">",
         esc(&s.title),
-        esc(&place(&p, s)),
+        esc(&format!(
+            "{} · {}",
+            place(&p, s),
+            crate::agents::fit(d, s.kind, p.box_name.is_some(), s.options.mode).name()
+        )),
         said.error.as_deref().map(error).unwrap_or_default(),
         esc(&said.draft),
         if working { stop.as_str() } else { "" },
@@ -340,6 +441,9 @@ pub(super) struct Feed {
     live: Option<(u32, String, bool)>,
     /// What is below the conversation: its number and its text.
     below: Option<(u32, String)>,
+    /// What goes with a form, and whether a yes may be said here.
+    keys: String,
+    may_allow: bool,
 }
 
 impl Feed {
@@ -349,6 +453,17 @@ impl Feed {
             last: 0,
             live: None,
             below: None,
+            keys: String::new(),
+            may_allow: false,
+        }
+    }
+
+    /// With forms to answer the agent's questions.
+    pub fn asks(self, keys: String, may_allow: bool) -> Feed {
+        Feed {
+            keys,
+            may_allow,
+            ..self
         }
     }
 
@@ -449,8 +564,11 @@ impl Feed {
     }
 
     /// What goes on right now, below the conversation.
-    pub fn state(&mut self, f: &SessionFeed) -> String {
+    pub fn state(&mut self, f: &SessionFeed, asks: &[Question]) -> String {
         let mut text = String::new();
+        for q in asks {
+            text += &ask(q, &self.keys, self.may_allow);
+        }
         for w in &f.waiting {
             let _ = write!(
                 text,
@@ -459,8 +577,11 @@ impl Feed {
             );
         }
         let doing = match &f.moving {
-            _ if !f.working => String::new(),
+            _ if !f.working || !asks.is_empty() => String::new(),
             Some(to) => format!("Moving to {to}"),
+            None if f.unsent => {
+                "The box can’t be reached. Your message goes out when it can.".into()
+            }
             None if f.away => "The connection to the box is gone. The agent works on there.".into(),
             None => "Working".into(),
         };
@@ -487,7 +608,8 @@ impl Feed {
     }
 
     /// The agent is done. `resumes` is when it goes on by itself.
-    pub fn end(&mut self, failed: Option<String>, resumes: Option<i64>) -> String {
+    /// `left`: what it left running.
+    pub fn end(&mut self, failed: Option<String>, resumes: Option<i64>, left: &[String]) -> String {
         let mut out = self.close().to_string();
         out += &self.hide(".halt,.below");
         if let Some(e) = failed {
@@ -499,6 +621,10 @@ impl Feed {
             out += &self.note(&format!(
                 "The usage limit is reached. This chat goes on by itself at {at}."
             ));
+        }
+        if !left.is_empty() {
+            out += &self.note(&format!("Still running: {}", left.join(", ")));
+            out += "<button class=\"big no\" form=\"halt\" formnovalidate>Stop it</button>";
         }
         out + "</div></main></body></html>"
     }
@@ -525,6 +651,32 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_is_only_where_nobody_reads_along() {
+        let q: Question = serde_json::from_value(json!({"id": "1:<x>", "agent": "claude",
+            "kind": "command", "command": "rm -rf <dist>", "shell": "Bash", "choices": [
+                {"id": "a", "name": "Always", "means": "always"},
+                {"id": "o", "name": "Yes", "means": "once"},
+                {"id": "n", "name": "No", "means": "no"}]}))
+        .unwrap();
+        let whole = mellifer_core::reach::offer(&q).seen().unwrap();
+        let saw = super::super::mark(&whole);
+        let on = ask(&q, "", true);
+        assert!(on.contains("rm -rf &lt;dist&gt;</pre><p>Shell: Bash</p>") && !on.contains("<x>"));
+        assert!(on.contains("Allow once") && on.contains(&saw));
+        let lan = ask(&q, "", false);
+        assert!(lan.contains("rm -rf") && lan.contains(">No<"));
+        assert!(lan.contains("isn't encrypted") && !lan.contains("Allow once"));
+        assert!(!lan.contains(&saw));
+        let say = |s, saw: &str, may| super::super::choice(&q, s, saw, may);
+        assert_eq!(say("once", &saw, true).as_deref(), Some("o"));
+        assert_eq!(say("once", &saw, false), None);
+        assert_eq!(say("once", "", true), None);
+        assert_eq!(say("always", &saw, true), None);
+        assert_eq!(say("a", &saw, true), None);
+        assert_eq!(say("no", "", false).as_deref(), Some("n"));
+    }
+
+    #[test]
     fn an_answer_grows_and_is_then_replaced_by_the_whole_one() {
         let mut f = Feed::new("N");
         assert_eq!(f.writing(""), "");
@@ -538,7 +690,7 @@ mod tests {
              <div class=\"a\"><p>a &lt;b&gt; <b>c</b></p></div>"
         );
         assert_eq!(f.writing("next"), "<div class=\"a raw v2\">next");
-        assert!(f.end(None, None).starts_with("</div>"));
+        assert!(f.end(None, None, &[]).starts_with("</div>"));
     }
 
     #[test]
@@ -548,14 +700,14 @@ mod tests {
             working: true,
             ..Default::default()
         };
-        assert!(f.state(&now).contains("Working"));
-        assert_eq!(f.state(&now), "");
+        assert!(f.state(&now, &[]).contains("Working"));
+        assert_eq!(f.state(&now, &[]), "");
         f.writing("one ");
         now.waiting.push(Waiting {
             n: 1,
             message: "<i>later</i>".into(),
         });
-        let s = f.state(&now);
+        let s = f.state(&now, &[]);
         assert!(s.starts_with("</div><style nonce=\"N\">.s1{"), "{s}");
         assert!(s.contains("&lt;i&gt;later"), "{s}");
         // It goes on in a new element that is hidden with the first.

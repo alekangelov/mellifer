@@ -294,7 +294,7 @@ pub fn ignore_space(v: &mut MainView, cx: &mut Context<MainView>) {
 }
 
 /// Ask anew: it is about other changes now.
-fn again(l: &mut Look) {
+pub(super) fn again(l: &mut Look) {
     l.stale = true;
     l.follow = None;
 }
@@ -934,7 +934,7 @@ fn opened(
 
 pub fn shut_panel(v: &mut MainView, of: ReviewOf, cx: &mut Context<MainView>) {
     let Some(l) = look(v, of) else { return };
-    if matches!(l.panel, Panel::Commit(_)) && crate::prefs::DIFF_SPACE.on() {
+    if l.picks() && crate::prefs::DIFF_SPACE.on() {
         again(l);
     }
     l.panel = Panel::None;
@@ -1264,22 +1264,43 @@ pub fn commit(v: &mut MainView, of: ReviewOf, anyway: bool, cx: &mut Context<Mai
             l.going.remove(COMMITTING);
         }
         match r {
-            Ok(Committed::Done { commit, left }) => {
+            Ok(Committed::Done {
+                commit,
+                left,
+                more,
+                note,
+            }) => {
                 shut_panel(v, of, cx);
                 if let Some(l) = look(v, of) {
                     l.follow = None;
                 }
                 let short: String = commit.chars().take(7).collect();
                 let mut said = format!("Committed as {short}. Nothing was pushed.");
-                if !left.is_empty() {
-                    let some = left.iter().take(3).map(String::as_str);
+                let named = |all: &[String]| {
+                    let some = all.iter().take(3).map(String::as_str);
                     let mut names = some.collect::<Vec<_>>().join(", ");
-                    if left.len() > 3 {
-                        names += &format!(" and {} more", left.len() - 3);
+                    if all.len() > 3 {
+                        names += &format!(" and {} more", all.len() - 3);
                     }
+                    names
+                };
+                if !left.is_empty() {
+                    let names = named(&left);
                     said += &format!(" Left out, as git was told to ignore it: {names}.");
                 }
-                toast::push(v, said);
+                if !more.is_empty() {
+                    let names = named(&more);
+                    said += &format!(
+                        " A script of this project put something in that you left out: {names}."
+                    );
+                }
+                if !note.is_empty() {
+                    said += " Something went differently than usual: the chat says what.";
+                }
+                match more.is_empty() && note.is_empty() {
+                    true => toast::push(v, said),
+                    false => toast::error(v, said),
+                }
             }
             Ok(Committed::Changed) => changed(v),
             Ok(Committed::Busy) => busy(v, of),

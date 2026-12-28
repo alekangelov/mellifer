@@ -11,10 +11,15 @@ use mellifer_protocol::review::{
     Hunk, LineKind, ProofLook, Review, ReviewComment, ReviewFile, ReviewParams, SeenParams, Since,
     UndoParams, Undone, Why, method,
 };
+use mellifer_protocol::ship::{
+    Check, CheckState, GoParams, Merging, PrRemark, PullRequest, ShipLook, ShipPlan, Shipped,
+    Target, Way, method as out,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::wire;
+use crate::view::MainView;
 
 /// Unchanged lines shown around a change, as git does.
 const AROUND: usize = 3;
@@ -53,6 +58,106 @@ impl Default for Service {
             last: 1,
             sent: false,
         }
+    }
+}
+
+/// The same for `ship.rs`: a pull request that opens, with one failed check.
+pub fn ship(v: &mut MainView, what: &str, p: Value) -> Result<Value, String> {
+    let s = &mut v.pages.changes;
+    let ship = s.ships.entry(0).or_default();
+    match what {
+        out::PLAN => wire(plan()),
+        out::GO => {
+            let p: GoParams = read(p)?;
+            let title = p.pr.map(|p| p.title).unwrap_or_default();
+            let pr = pull_request(title);
+            ship.show(Some(pr.clone()));
+            s.demo.files.clear();
+            wire(Shipped::Done {
+                commit: Some("4e1c9a7d02".into()),
+                left: Vec::new(),
+                branch: p.branch.unwrap_or_default(),
+                pr: Some(Box::new(pr)),
+                page: None,
+                auto_off: false,
+            })
+        }
+        out::FIX | out::REMARKS | out::MERGE | out::DONT_MERGE => {
+            let mut pr = ship.shown().cloned().ok_or("There is no pull request")?;
+            match what {
+                out::REMARKS => pr.remarks.iter_mut().for_each(|r| r.sent = true),
+                out::MERGE => pr.auto = Some(Way::Squash),
+                out::DONT_MERGE => pr.auto = None,
+                _ => {
+                    for c in &mut pr.checks {
+                        if c.state == CheckState::Failed {
+                            c.state = CheckState::Running;
+                        }
+                    }
+                }
+            }
+            ship.show(Some(pr));
+            match what {
+                out::MERGE => wire(Merging::Done),
+                _ => wire(ShipLook::default()),
+            }
+        }
+        _ => wire(true),
+    }
+}
+
+fn plan() -> ShipPlan {
+    ShipPlan {
+        print: "1".into(),
+        branch: Some("main".into()),
+        new_branch: Some("mellifer/fix-the-token-check".into()),
+        why_new: "main is the branch everybody shares.".into(),
+        default_branch: Some("main".into()),
+        remote: "origin".into(),
+        remotes: vec!["origin".into()],
+        place: "github.com/acme/shop".into(),
+        targets: vec![Target {
+            repo: "acme/shop".into(),
+            base: "main".into(),
+            ..Target::default()
+        }],
+        title: "Fix the token check".into(),
+        body: "Expired tokens are refused now, and a session lasts a day.\n\nThe new test fails \
+               without the change."
+            .into(),
+        ..ShipPlan::default()
+    }
+}
+
+fn pull_request(title: String) -> PullRequest {
+    let check = |name: &str, state| Check {
+        name: name.into(),
+        state,
+        ..Check::default()
+    };
+    PullRequest {
+        number: 128,
+        url: "https://github.com/acme/shop/pull/128".into(),
+        title,
+        base: "main".into(),
+        head: "4e1c9a7".into(),
+        checks: vec![
+            check("CI / test (windows)", CheckState::Failed),
+            check("CI / test (linux)", CheckState::Passed),
+            check("CI / clippy", CheckState::Passed),
+        ],
+        remarks: vec![PrRemark {
+            id: "1".into(),
+            by: "mira".into(),
+            path: Some("src/session.rs".into()),
+            line: Some(10),
+            text: "Could this be a constant?".into(),
+            ..PrRemark::default()
+        }],
+        ways: vec![Way::Squash, Way::Merge],
+        can_auto: true,
+        merge_note: "Checks that have to pass have failed.".into(),
+        ..PullRequest::default()
     }
 }
 
@@ -168,6 +273,8 @@ impl Service {
                 wire(Committed::Done {
                     commit: "4e1c9a7d02".into(),
                     left: Vec::new(),
+                    more: Vec::new(),
+                    note: String::new(),
                 })
             }
             _ => Err("Not in the demo".into()),
