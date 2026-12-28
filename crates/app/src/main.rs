@@ -261,6 +261,7 @@ fn report_start(
     window.on_next_frame(move |window, cx| {
         use std::io::Write;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_nanos();
         let first = !file.exists();
         if (first || ready)
             && let Ok(mut f) = std::fs::File::options()
@@ -268,9 +269,13 @@ fn report_start(
                 .append(true)
                 .open(&file)
         {
-            let what = if ready { "ready" } else { "window" };
-            stage(what);
-            let _ = writeln!(f, "{what} {}", now.unwrap_or_default().as_nanos());
+            // The first frame may show it already.
+            for (what, is) in [("window", first), ("ready", ready)] {
+                if is {
+                    stage(what);
+                    let _ = writeln!(f, "{what} {now}");
+                }
+            }
         }
         if !ready {
             let ready = view.read(cx).model.live.is_some();
@@ -448,7 +453,9 @@ fn main() {
                     v
                 });
                 if let Some(file) = std::env::var_os("MELLIFER_STARTED") {
-                    report_start(file.into(), view.clone(), false, window);
+                    // Known before the first frame is laid out, so it is in it.
+                    let ready = view.read(cx).model.live.is_some();
+                    report_start(file.into(), view.clone(), ready, window);
                 }
                 #[cfg(feature = "bench")]
                 view.update(cx, |_, cx| bench::start(window, cx));

@@ -483,6 +483,28 @@ struct Worker {
     stuck: Option<u32>,
 }
 
+/// How many events one connection reads of a long chat, and how many read.
+const PIECE: i64 = 1000;
+const AHEAD: i64 = 8;
+
+/// The events of chat `id` numbered `after + 1` to `after + PIECE`. `None` if
+/// not all of them are there yet, or the service didn't answer.
+fn read_piece(id: i64, after: i64) -> Option<Vec<EventView>> {
+    let ask = json!({"id": id, "after_seq": after, "limit": PIECE});
+    let feed: SessionFeed = connect().ok()?.call(method::SESSION_EVENTS, ask).ok()?;
+    whole_piece(feed.events, after + PIECE)
+}
+
+/// Those up to number `end`, if no more can come before it. Numbers only grow
+/// but some may be missing, so a later one has to be there to be sure.
+fn whole_piece(mut events: Vec<EventView>, end: i64) -> Option<Vec<EventView>> {
+    if events.last()?.seq < end {
+        return None;
+    }
+    events.retain(|e| e.seq <= end);
+    Some(events)
+}
+
 impl Worker {
     fn new(
         shared: Arc<Mutex<Shared>>,
@@ -613,6 +635,40 @@ impl Worker {
             self.streaming = feed.working;
             if n < 500 {
                 return Ok(new);
+            }
+            // A long history: most of it at once, and what is left the usual way.
+            if after == 0 {
+                self.read_ahead(id);
+            }
+        }
+    }
+
+    /// Read on in chat `id` over a few connections at a time. It stops at the
+    /// first piece that is missing or may still grow; `read_chat` goes on there.
+    fn read_ahead(&mut self, id: i64) {
+        loop {
+            let from = self.events.last_seq;
+            let pieces: Vec<_> = (0..AHEAD)
+                .map(|k| from + k * PIECE)
+                .map(|after| std::thread::spawn(move || read_piece(id, after)))
+                .collect();
+            let mut whole = true;
+            let mut used = Vec::new();
+            for p in pieces {
+                // All of them are waited for, so none asks on behind our back.
+                let events = p.join().ok().flatten();
+                match events.filter(|_| whole) {
+                    Some(events) => {
+                        self.events.extend(&events);
+                        used.push(events);
+                    }
+                    None => whole = false,
+                }
+            }
+            // Many thousand small pieces of memory: the chat needn't wait.
+            std::thread::spawn(move || drop(used));
+            if !whole {
+                return;
             }
         }
     }
@@ -2151,6 +2207,27 @@ fn tool_result_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_piece_of_a_chat_is_whole_or_not_used() {
+        let events = |seqs: &[i64]| -> Vec<EventView> {
+            let one = |seq: &i64| EventView {
+                seq: *seq,
+                at: 0,
+                event: Value::Null,
+            };
+            seqs.iter().map(one).collect()
+        };
+        let seqs = |e: Option<Vec<EventView>>| e.map(|e| e.iter().map(|e| e.seq).collect());
+        let whole = |s: &[i64], end| -> Option<Vec<i64>> { seqs(whole_piece(events(s), end)) };
+        assert_eq!(whole(&[1, 2, 3], 3), Some(vec![1, 2, 3]));
+        // Number 3 is missing for good, since 5 is there. 5 is the next one's.
+        assert_eq!(whole(&[1, 2, 5], 3), Some(vec![1, 2]));
+        assert_eq!(whole(&[7], 3), Some(vec![]));
+        // The chat ends here, or its next event is being written.
+        assert_eq!(whole(&[1, 2], 3), None);
+        assert_eq!(whole(&[], 3), None);
+    }
 
     #[test]
     fn a_port_is_told_once() {

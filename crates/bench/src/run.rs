@@ -44,7 +44,8 @@ pub fn connect(home: &Path) -> Result<Client> {
         match Client::connect(&home.join("d.sock")) {
             Ok(c) => return Ok(c),
             Err(e) if Instant::now() > until => bail!("the service doesn't answer: {e}"),
-            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            // Often, or the start of the service is measured in steps of this.
+            Err(_) => std::thread::sleep(Duration::from_micros(500)),
         }
     }
 }
@@ -252,7 +253,7 @@ pub fn usage(pid: u32, wall: Duration) -> Result<Use> {
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
         let p = sys.process(id).with_context(|| format!("{pid} is gone"))?;
-        let mb = |b: u64| b as f64 / 1048576.;
+        let mb = |b: u64| b as f64 / 1e6;
         Ok::<_, anyhow::Error>((
             p.accumulated_cpu_time(),
             mb(p.memory()),

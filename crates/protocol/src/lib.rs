@@ -149,6 +149,17 @@ impl Response {
     }
 }
 
+/// A [`Response`] read straight into what was asked for, without a tree of
+/// all its values in between.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "R: DeserializeOwned"))]
+struct Answer<R> {
+    #[serde(default)]
+    result: Option<R>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+
 // ---- methods ----
 
 pub mod method {
@@ -1066,7 +1077,8 @@ impl Client {
         })?;
         s.set_read_timeout(Some(Duration::from_secs(60)))?;
         Ok(Client {
-            reader: BufReader::new(s.try_clone()?),
+            // A long chat comes in answers of some hundred KB.
+            reader: BufReader::with_capacity(64 << 10, s.try_clone()?),
             writer: s,
             next_id: 1,
         })
@@ -1103,14 +1115,18 @@ impl Client {
         if self.reader.read_line(&mut buf)? == 0 {
             return Err(ClientError::Closed);
         }
-        let resp: Response = serde_json::from_str(&buf)?;
+        let resp: Answer<R> = serde_json::from_str(&buf)?;
         if let Some(e) = resp.error {
             return Err(ClientError::Rpc {
                 code: e.code,
                 message: e.message,
             });
         }
-        Ok(serde_json::from_value(resp.result.unwrap_or(Value::Null))?)
+        match resp.result {
+            Some(r) => Ok(r),
+            // `null` is an answer too, for some.
+            None => Ok(serde_json::from_value(Value::Null)?),
+        }
     }
 }
 

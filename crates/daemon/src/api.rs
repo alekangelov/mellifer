@@ -92,6 +92,57 @@ fn feed(mut f: mellifer_protocol::SessionFeed) -> R {
     Ok(v)
 }
 
+/// The whole answer to `session.events`, as one line. Events are stored as
+/// JSON and go out as they are, not read and written again: a long chat has
+/// thousands. `None`: the usual way answers it, also when something is wrong.
+pub(crate) fn events_line(d: &Daemon, req: &mellifer_protocol::Request) -> Option<String> {
+    if req.method != method::SESSION_EVENTS || req.jsonrpc != "2.0" {
+        return None;
+    }
+    if d.inner.always_on && homes::there::refused(&req.method) {
+        return None;
+    }
+    let id = req.id.as_ref()?;
+    let p: SessionEventsParams = serde_json::from_value(req.params.clone()).ok()?;
+    if p.after_seq == 0 {
+        crate::carry::opened(d, p.id);
+    }
+    let (feed, events) = chats::stored_feed(d, p.id, p.after_seq, p.limit.min(5000)).ok()?;
+    events_answer(id, &feed, &events)
+}
+
+/// `feed` has no events of its own.
+fn events_answer(
+    id: &Value,
+    feed: &mellifer_protocol::SessionFeed,
+    events: &[mellifer_store::StoredEvent],
+) -> Option<String> {
+    use std::fmt::Write;
+    let feed = serde_json::to_string(feed).ok()?;
+    let rest = feed.strip_prefix("{\"events\":[]")?;
+    let size: usize = events.iter().map(|e| e.json.len() + 64).sum();
+    let mut out = String::with_capacity(size + feed.len() + 64);
+    write!(
+        out,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"events\":["
+    )
+    .ok()?;
+    for (i, e) in events.iter().enumerate() {
+        let comma = if i > 0 { "," } else { "" };
+        let (seq, at) = (e.seq, e.at);
+        write!(out, "{comma}{{\"seq\":{seq},\"at\":{at},\"event\":").ok()?;
+        match chats::goes_as_it_is(&e.json) {
+            true => out.push_str(&e.json),
+            false => write!(out, "{}", chats::event_of(&e.json)).ok()?,
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out.push_str(rest);
+    out.push_str("}\n");
+    Some(out)
+}
+
 impl From<Error> for RpcError {
     fn from(e: Error) -> Self {
         RpcError::new(APP_ERROR, e.to_string())
@@ -769,5 +820,56 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(feed(f.clone()).unwrap(), ok(f).unwrap());
+    }
+
+    /// What is stored may be anything. The window has to be able to read the
+    /// answer, and see the same as when each event is read and written again.
+    #[test]
+    fn stored_events_go_out_as_they_would_the_long_way() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let stored = [
+            r#"{"type":"assistant","n":1.5,"t":"a \u00e9 \ud83d\ude00 \"q\" \n"}"#,
+            "{\"two\":\n  \"lines\"}",
+            r#"{"half a pair":"\ud83d"}"#,
+            r#"{"too large":1e999}"#,
+            "no JSON",
+            "",
+            r#"{"source":{"type":"base64","data":"AAAA"},"file":{"base64":"BBBB"}}"#,
+            "null",
+            &deep,
+        ];
+        let events: Vec<_> = stored
+            .iter()
+            .zip(1..)
+            .map(|(json, seq)| mellifer_store::StoredEvent {
+                seq,
+                at: 7,
+                json: json.to_string(),
+            })
+            .collect();
+        let mut f = SessionFeed {
+            partial: "so far".into(),
+            working: true,
+            left: vec!["npm run dev".into()],
+            ..Default::default()
+        };
+        let line = events_answer(&Value::from(4), &f, &events).unwrap();
+        assert_eq!(line.matches('\n').count(), 1, "one line for each answer");
+        assert!(!line.contains("AAAA") && !line.contains("BBBB"));
+        let got: mellifer_protocol::Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(got.id, 4);
+        f.events = events
+            .iter()
+            .map(|e| EventView {
+                seq: e.seq,
+                at: e.at,
+                event: chats::event_of(&e.json),
+            })
+            .collect();
+        assert_eq!(got.result.unwrap(), ok(f).unwrap());
+        // No events, and the commas are still right.
+        let none = events_answer(&Value::from("a"), &SessionFeed::default(), &[]).unwrap();
+        let none: mellifer_protocol::Response = serde_json::from_str(&none).unwrap();
+        assert_eq!(none.result.unwrap(), ok(SessionFeed::default()).unwrap());
     }
 }

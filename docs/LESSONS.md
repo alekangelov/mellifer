@@ -1612,3 +1612,19 @@ on in a new process with the cost right. Not in it: MCP questions of codex, a su
   compiler for its own kind of processor, so each kind is built on its own machine.
 - `rustup toolchain install` also updates rustup itself, in `~/.cargo`, whatever `RUSTUP_HOME` says. Add
   `--no-self-update` when it isn't yours.
+
+## Measuring and speed on Windows (2026-12-28)
+
+- **A timer waits for the next tick of about 15.6 ms**, however short it is (tokio, gpui). `std::thread::sleep(1 ms)`
+  is precise. A benchmark that waits with a timer measures the tick.
+- **Waiting a fixed time between frames doesn't give that rate**: 15 ms, meant as 60 a second, came to 40 on a 120 Hz
+  screen. What moves all the time should ask for the next frame (`Layer::ask` in `ui/src/fx/layer.rs`).
+- sysinfo gives bytes: dividing by 1048576 makes MiB, not MB.
+- The first run of a new program costs about 0.3 s more. Run it once before timing it.
+- Making the D3D11 device takes about 200 ms and 50 MB here (NVIDIA). No code of ours makes the start shorter than that.
+- mimalloc made reading chats faster and the app 50 to 90 MB bigger. Its settings didn't help. The app already asks for
+  the segment heap in its manifest.
+- **Two copies of the source with one `--target-dir` can give the same program**: cargo said "Finished" at once and the
+  old copy was never built. Give each its own, and compare the files before comparing their speed.
+- `events_line` in `daemon/src/api.rs` sends stored JSON without building it. It must stay the same as the long way:
+  `stored_events_go_out_as_they_would_the_long_way` checks that.

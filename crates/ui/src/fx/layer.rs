@@ -1495,8 +1495,10 @@ impl Layer {
             .detach();
             return;
         }
+        // At every refresh of the screen. A wait of 15 ms, meant as 60 a second,
+        // came to every third refresh at 120 Hz: 40 a second.
         let every = if pace == Pace::Smooth && strength() > 1 {
-            Duration::from_millis(15)
+            Duration::ZERO
         } else {
             motion::FRAME
         };

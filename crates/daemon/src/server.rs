@@ -58,6 +58,12 @@ pub enum To {
 impl To {
     /// One line for each line; `None` for a notification.
     async fn answer(&self, line: &str) -> Option<String> {
+        if let Self::Here(d) = self
+            && let Ok(req) = serde_json::from_str::<Request>(line)
+            && let Some(out) = api::events_line(d, &req)
+        {
+            return Some(out);
+        }
         let r = match self {
             Self::Here(d) => handle_line(d, line).await?,
             Self::Home(h) => relay::handle_line(h, line).await?,

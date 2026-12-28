@@ -55,8 +55,8 @@ then `/plugin install mellifer@mellifer`. It needs the `mellifer` CLI on your `P
 
 Mellifer is native Rust, drawn on the graphics card, with no browser inside. It builds only the messages on screen,
 wakes up only when something is new, and keeps no agent running for an idle chat. Measured on one quiet
-Windows PC: the window is up with your chats in 0.32 s, 99 % of frames take under 4 ms while an answer comes in,
-and ten idle chats need 111 MB in all, where one idle `claude` window needs 168 MB. An answer comes no faster than
+Windows PC: the window is up with your chats in 0.31 s, 99 % of frames take under 3 ms while an answer comes in,
+and ten idle chats need 121 MB in all, where one idle `claude` window needs 173 MB. An answer comes no faster than
 from `claude` or `codex` themselves, and their memory comes on top while they work. All numbers, also those where
 Mellifer loses, and the command to check them: `docs/SPEED.md`.
 

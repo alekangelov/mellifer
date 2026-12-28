@@ -242,10 +242,14 @@ impl MainView {
                         });
                     }
                     this.writing = writing;
-                    left
+                    (left, this.want.is_some())
                 });
-                let Ok(again) = go else { break };
+                let Ok((again, wanted)) = go else { break };
                 left = again;
+                // The user waits for a chat they clicked.
+                if wanted && !left {
+                    continue;
+                }
                 // Several panes may have news at once; one frame shows it all.
                 let pause = std::time::Duration::from_millis(if left { 8 } else { 16 });
                 cx.background_executor().timer(pause).await;

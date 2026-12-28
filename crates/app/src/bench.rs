@@ -92,7 +92,7 @@ impl Driver {
             if let Some(f) = got.all.iter().find(|f| f.drawn >= since) {
                 return Ok(ms(f.shown - since));
             }
-            pause(1, cx).await;
+            nap(cx).await;
         }
         Err("no frame came".into())
     }
@@ -129,12 +129,12 @@ impl Driver {
                     if from.elapsed() > Duration::from_secs(60) {
                         return Err(format!("{n} of {want} items after a minute"));
                     }
-                    pause(1, cx).await;
+                    nap(cx).await;
                 }
                 let filled = Instant::now();
                 self.with(cx, |_, _, cx| cx.notify())?;
-                self.shown(filled, cx).await?;
-                Ok(json!(ms(from.elapsed())))
+                let drawn = self.shown(filled, cx).await?;
+                Ok(json!(ms(filled - from) + drawn))
             }
             // Record frames for so many seconds.
             "frames" | "scroll" => {
@@ -317,6 +317,13 @@ impl Driver {
 async fn pause(ms: u64, cx: &AsyncWindowContext) {
     cx.background_executor()
         .timer(Duration::from_millis(ms))
+        .await;
+}
+
+/// About a millisecond. `pause(1)` takes up to 16 on Windows, so everything
+/// that was looked for with it seemed to take a multiple of that.
+async fn nap(cx: &AsyncWindowContext) {
+    cx.background_spawn(async { std::thread::sleep(Duration::from_millis(1)) })
         .await;
 }
 

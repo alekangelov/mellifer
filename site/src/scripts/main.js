@@ -380,14 +380,14 @@ function start() {
         key = 0.36 * ramp(g, 2.82, 3.0) * (1 - ramp(p, 0.72, 0.9)); moon = [HUB[0], HUB[1] + 1, 11]; hush = clamp(1 - ramp(g, 2.84, 2.96) + rest);
       } else {
         // Ten idle chats: ten dim cells. One of them lights up while its
-        // answer streams. And "322 ms to open" takes 322 ms.
+        // answer streams. And "306 ms to open" takes 306 ms.
         fade = 1; key = 0; hush = 1; spill = 0.2; glow = 0.4;
         const there = ramp(g, 4.88, 4.98) * (1 - ramp(g, 5.68, 5.74));
         glow = mix(0.4, 0.14, there);
         if (g > 5.5) opened ||= now; else opened = 0;
         if (opened) ease = 0.05;
         if (there > 0) TEN.forEach((t, k) => {
-          const c = hive.cellAt(...t), up = opened && now - opened > k * 0.0322;
+          const c = hive.cellAt(...t), up = opened && now - opened > k * 0.0306;
           if (c === hub) return;
           warm(c, there * (opened ? (up ? 0.6 : 0.02) : 0.2));
           hive.whiten.set(c, 1);

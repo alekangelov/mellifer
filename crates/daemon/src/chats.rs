@@ -542,13 +542,39 @@ fn handoff(events: &[serde_json::Value]) -> Option<String> {
 
 /// The events after `after_seq` and the text being written after them.
 pub fn feed(d: &Daemon, id: Id, after_seq: i64, limit: u32) -> Result<SessionFeed> {
+    let (mut feed, events) = stored_feed(d, id, after_seq, limit)?;
+    feed.events = events
+        .into_iter()
+        .map(|e| EventView {
+            seq: e.seq,
+            at: e.at,
+            event: event_of(&e.json),
+        })
+        .collect();
+    Ok(feed)
+}
+
+/// A stored event as it is sent. One that is no JSON is `null`.
+pub(crate) fn event_of(json: &str) -> serde_json::Value {
+    let mut v = serde_json::from_str(json).unwrap_or_default();
+    without_files(&mut v);
+    v
+}
+
+/// [`feed`] without its events, and those as they are stored.
+pub(crate) fn stored_feed(
+    d: &Daemon,
+    id: Id,
+    after_seq: i64,
+    limit: u32,
+) -> Result<(SessionFeed, Vec<mellifer_store::StoredEvent>)> {
     d.inner.warm.looked(id);
     // Under the lock `keep` takes, so no text is both stored and partial.
     let chats = live(d);
     let events = d.db(|s| s.session_events(id, after_seq, limit))?;
     let l = chats.get(&id);
     let later = later(d, id)?;
-    let mut feed = SessionFeed {
+    let feed = SessionFeed {
         resumes_at: later.map(|l| l.resume_at),
         events: Vec::new(),
         partial: l.map(|l| l.partial.clone()).unwrap_or_default(),
@@ -562,22 +588,75 @@ pub fn feed(d: &Daemon, id: Id, after_seq: i64, limit: u32) -> Result<SessionFee
         activity: l.map(|l| l.now.now().clone()).unwrap_or_default(),
         left: crate::left::of(d, id),
     };
-    // Reading them takes longest, and every agent that says something waits
-    // for this lock.
-    drop(chats);
-    feed.events = events
-        .into_iter()
-        .map(|e| EventView {
-            seq: e.seq,
-            at: e.at,
-            event: {
-                let mut v = serde_json::from_str(&e.json).unwrap_or_default();
-                without_files(&mut v);
-                v
-            },
-        })
-        .collect();
-    Ok(feed)
+    // Reading the events takes longest, and every agent that says something
+    // waits for the lock on `chats`. So that is left to the caller.
+    Ok((feed, events))
+}
+
+/// Whether a stored event can be sent as it is: one line of JSON that whoever
+/// gets it can read, and no file in it that [`without_files`] would empty.
+///
+/// It reads every value and keeps none. Only skipping over them would let
+/// through what fails on the other side, with all of the chat: half a
+/// surrogate pair, a number that is too large, too many levels.
+pub(crate) fn goes_as_it_is(json: &str) -> bool {
+    !json.as_bytes().contains(&b'\n') && serde_json::from_str::<Plain>(json).is_ok()
+}
+
+/// See [`goes_as_it_is`].
+struct Plain;
+
+type Seen<E> = std::result::Result<Plain, E>;
+
+impl<'de> serde::Deserialize<'de> for Plain {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Seen<D::Error> {
+        d.deserialize_any(Plain)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Plain {
+    type Value = Plain;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON without a file in it")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Seen<E> {
+        Ok(Plain)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Seen<E> {
+        Ok(Plain)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Seen<E> {
+        Ok(Plain)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Seen<E> {
+        Ok(Plain)
+    }
+
+    fn visit_unit<E>(self) -> Seen<E> {
+        Ok(Plain)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Seen<E> {
+        match s {
+            "base64" => Err(E::custom("a file")),
+            _ => Ok(Plain),
+        }
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Seen<A::Error> {
+        while a.next_element::<Plain>()?.is_some() {}
+        Ok(Plain)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Seen<A::Error> {
+        while a.next_entry::<Plain, Plain>()?.is_some() {}
+        Ok(Plain)
+    }
 }
 
 impl Held {
