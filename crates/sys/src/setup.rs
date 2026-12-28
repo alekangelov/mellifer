@@ -322,7 +322,10 @@ mod tests {
         for p in [d.clone(), d.join("a.txt")] {
             let said = rights(&p);
             assert_eq!(said.matches("(A;").count(), 3, "{said}");
-            assert!(said.contains(&my_sid().unwrap()), "{said}");
+            // Windows writes its built-in administrator, number 500, as LA.
+            let me = my_sid().unwrap();
+            let short = me.ends_with("-500") && said.contains(";;;LA)");
+            assert!(said.contains(&me) || short, "{said}");
         }
     }
 

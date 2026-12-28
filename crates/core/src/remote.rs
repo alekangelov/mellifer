@@ -298,15 +298,16 @@ impl BoxProc {
         format!(r#"{SINCE}; [ "$(since {pid})" = "{since}" ] && kill -INT {pid}; true"#)
     }
 
-    /// `kill -INT -- -<pgid>` if somebody in that group is the agent or was
-    /// started by it: whatever the run left behind.
+    /// `kill -INT -<pgid>` if somebody in that group is the agent or was
+    /// started by it: whatever the run left behind. Without `--`: dash, the
+    /// `sh` of Ubuntu and Debian, and busybox refuse it here.
     pub fn stop_group_script(&self) -> String {
         let Self { pid, pgid, since } = self;
         let (Some(g), false) = (pgid, since.is_empty()) else {
             return "true".into();
         };
         format!(
-            r#"{SINCE}; for p in $(ps -eo pid=,pgid= 2>/dev/null | awk '$2 == {g} {{print $1}}'); do if [ "$p" = {pid} ] && [ "$(since {pid})" = "{since}" ] || tr '\000' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qxF "{MARK}={since}"; then kill -INT -- -{g}; break; fi; done 2>/dev/null; true"#
+            r#"{SINCE}; for p in $(ps -eo pid=,pgid= 2>/dev/null | awk '$2 == {g} {{print $1}}'); do if [ "$p" = {pid} ] && [ "$(since {pid})" = "{since}" ] || tr '\000' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qxF "{MARK}={since}"; then kill -INT -{g}; break; fi; done 2>/dev/null; true"#
         )
     }
 }

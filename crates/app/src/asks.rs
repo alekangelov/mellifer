@@ -1351,6 +1351,18 @@ pub mod tests {
         assert_eq!(lines(&gone).len(), 2);
     }
 
+    /// The keys of `keys.rs`, as gpui writes them.
+    const YES: &str = if cfg!(target_os = "macos") {
+        "cmd-alt-y"
+    } else {
+        "alt-y"
+    };
+    const ALWAYS: &str = if cfg!(target_os = "macos") {
+        "cmd-alt-a"
+    } else {
+        "alt-a"
+    };
+
     /// Chat 1 on screen with these questions, in a window of that height.
     fn on_screen(
         cx: &mut gpui::TestAppContext,
@@ -1485,8 +1497,8 @@ pub mod tests {
         for _ in 0..12 {
             click(&mut cx, "answer-once");
             click(&mut cx, "answer-chat");
-            cx.simulate_keystrokes("alt-y");
-            cx.simulate_keystrokes("alt-a");
+            cx.simulate_keystrokes(YES);
+            cx.simulate_keystrokes(ALWAYS);
             key(&mut cx, Means::Once);
             key(&mut cx, Means::Always);
             assert!(answered(&mut cx, &view).is_empty());
@@ -1501,7 +1513,7 @@ pub mod tests {
                 break;
             }
         }
-        cx.simulate_keystrokes("alt-y");
+        cx.simulate_keystrokes(YES);
         assert_eq!(answered(&mut cx, &view), ["1-0"]);
     }
 
@@ -1525,7 +1537,7 @@ pub mod tests {
                 if read {
                     break;
                 }
-                cx.simulate_keystrokes("alt-y");
+                cx.simulate_keystrokes(YES);
                 assert!(answered(&mut cx, &view).is_empty(), "{high}");
                 if low {
                     break;
@@ -1533,7 +1545,7 @@ pub mod tests {
                 click(&mut cx, "ask-more");
                 settle(&mut cx, &view);
             }
-            cx.simulate_keystrokes("alt-y");
+            cx.simulate_keystrokes(YES);
             assert_eq!(answered(&mut cx, &view).is_empty(), low, "{high}");
         }
     }

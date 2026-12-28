@@ -624,6 +624,10 @@ placement in `lifecycle::start_ready`, the remote leg in `exec::exec_inner`.
   `PreferredAuthentications=none` and an empty known_hosts of your own, then compare the fingerprint.
 - An old claude takes `auth status` for a prompt. Look for the words in `claude auth status --help` first.
 
+- **`kill -INT -- -<group>` fails in dash** ("Illegal number: -"), the `sh` of Ubuntu and Debian, and in
+  busybox. Write `kill -INT -<group>`; dash, bash and busybox take it. Our Arch box and macOS have bash as
+  `sh`, so only CI saw that what an agent left on a box went on. Try scripts for boxes with dash as `sh`.
+
 ## Keeping work on boxes alive (2026-12-26, `crates/keep`)
 
 - Windows OpenSSH has no ControlMaster, and a dead connection can look alive for minutes. The link

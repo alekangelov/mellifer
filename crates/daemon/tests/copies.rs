@@ -299,7 +299,9 @@ async fn stop_while_the_setup_runs() {
     // The next message goes on with the same copy, and sets it up first.
     std::fs::write(at.join("go.txt"), "").unwrap();
     let s = e.says(s.id, "two\nput ran.txt x").await;
-    assert_eq!(folder(&s), at);
+    // The temporary folder may be a link, or have a short name.
+    let real = |p: &Path| p.canonicalize().unwrap();
+    assert_eq!(real(&folder(&s)), real(&at));
     assert!(at.join("ran.txt").exists());
     let log = std::fs::read_to_string(at.join("log.txt")).unwrap();
     assert_eq!(log.lines().count(), 2);
