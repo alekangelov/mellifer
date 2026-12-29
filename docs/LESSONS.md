@@ -1337,6 +1337,17 @@ Read from the public docs, the public Agent SDK source and openai/codex; never t
   `debug_selector` with `debug_bounds` for where a button is.
 - claude's question doesn't say in which folder its shell is, and a `cd` stays. `runner-claude/src/talk.rs` (`leaves`)
   notices what may have moved it; from then on the folder isn't named. The hook `CwdChanged` could tell it: not tried.
+- **The real claude writes `cd "<its own folder>" && …` before many of its commands** (2.1.358, Windows). Taken for a
+  move, that left every later question without a folder and without "Always". `core::asks::without_cd` takes such a
+  beginning off. Fakes never did it; `STAYS` in `daemon/tests/fake/agent.rs` does now.
+- In "Asks first" claude asked about each of ten commands that look like reading or hide a script, among them
+  `git log --output=`, `git status > x`, `sort -o`, `find -exec` and `git -c diff.external=`. A script behind
+  `npm run build` (`prebuild`) is asked about as `npm run build`: the card doesn't name it.
+- claude's `result` says where the time went: `request_sent_wall_ms`, `time_to_request_ms`, `ttft_stream_ms`.
+- **What a message to a ready agent waited for here was git**: about 190 ms for the snapshot, almost nothing else. A
+  ready claude gets the message meanwhile now (`snapshots::Ahead`), as it can't change anything before its model
+  speaks. Not for codex, boxes, a new process, or a message that begins with `/`, `!` or `#`, which can run something
+  before the model hears of it.
 - An agent that got a message and died without a word may have done it. Sending it again by ourselves did it twice.
 - A ready agent has its working folder in the project: Windows won't rename or delete that folder until it ends
   (`warm::end_of`).

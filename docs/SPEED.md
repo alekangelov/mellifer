@@ -157,9 +157,35 @@ From sending to the agent having the message, with a pretend agent that starts i
 best, both with a process for each message and with one that stays. On Windows, just as busy, 40 to 60 ms, both ways. **So nothing of our own became faster.** What a
 process that stays saves is the agent's own start and its reading of the session. That is not measured: the only
 real figures are the starts until the first screen above, 208 ms for `claude` and 295 ms for `codex`, and those are
-another way of starting. Time it with the real ones before saying anything about it.
+another way of starting. The real claude is timed in the next part.
 
 It costs memory while it waits: `claude` had 173 MB of its own at rest. That is why at most 3 stay.
+
+## First word: a ready claude here and one in a terminal (2026-12-29)
+
+From Enter to the answer's first word, each time after 10 minutes of pause. Claude 2.1.358 with haiku and medium
+effort, both sides in the same small folder, three chats and three terminals, taking turns. The question was a sum.
+Build 925aa43, Windows, 3 to 16 % load while an answer was measured.
+
+| | Runs | Median | Middle half | Lowest to highest |
+|---|---:|---:|---:|---:|
+| Mellifer | 15 | 0.78 s | 0.74 to 0.86 | 0.70 to 1.10 |
+| `claude` in a terminal | 15 | 0.77 s | 0.73 to 0.81 | 0.71 to 0.87 |
+
+**No clear difference in the median, but Mellifer varies more:** it was faster in 7 of 15 pairs, and its three slowest
+answers (0.94 to 1.10 s) were slower than any of the terminal's. All three came in the first round, where claude thought
+for 31 to 48 tokens before it answered; in the other rounds it didn't. Why is not known.
+
+- Somebody used the PC during 6 of the pairs. With only the 9 others: 0.78 and 0.77 s, the same.
+- Of our 0.78 s about 0.04 s pass before claude has the message, 0.06 s in claude before it asks its model, and 0.6
+  to 0.8 s until the model answers.
+- Drawing is counted on neither side: here the word has reached a client that asks every 40 ms, as the app does;
+  there it has come out of the program.
+- Before 2026-12-27 a message waited about 190 ms for git, which notes how the folder is. Now that happens while the
+  message is on its way. With pauses of a few seconds the median went from 0.97 s (4 runs) to 0.72 s (6 runs); the
+  terminal had 0.79 and 0.77 s then.
+- One model, one folder with one file, short questions, one PC. Codex wasn't measured. In a folder where noting takes
+  over 0.35 s, a message still waits for it.
 
 ## Found, not done yet (2026-12-27)
 
@@ -194,7 +220,7 @@ Ordinary tests without a clock, so they don't fail on a slow machine:
 
 - macOS and Linux. All of this is one Windows PC.
 - A first start after the PC was switched on. "New copy" is a program Windows has not run yet, not a cold disk.
-- Real agents, real networks, chats on boxes.
+- Real agents beyond the first word above, chats on boxes.
 - Memory after days of use, and on the graphics card.
 - The keyboard and the screen themselves: "key to frame" begins when the app gets the key and ends when the frame
   is handed to the graphics card.

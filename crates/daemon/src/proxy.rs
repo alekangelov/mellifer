@@ -784,10 +784,10 @@ mod tests {
         let out = ask(port, "GET / HTTP/1.1\nHost: shop.localhost\n\n").await;
         assert!(out.starts_with("HTTP/1.1 502"), "{out}");
         assert!(out.contains("vite on port 3000 of box hz1"), "{out}");
-        // No forward at all.
-        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p = gone.local_addr().unwrap().port();
-        drop(gone);
+        // No forward at all. The port is held, or another test could get it.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let p = held.local_addr().unwrap().port();
         let port = start(&mut tasks, p).await;
         let out = ask(port, "GET / HTTP/1.1\nHost: shop.localhost\n\n").await;
         assert!(out.contains("is down"), "{out}");
